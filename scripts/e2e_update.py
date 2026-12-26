@@ -11,6 +11,7 @@ import time
 
 from e2e_config import config
 from e2e_viewers import Tty
+from guard import program as program_of
 from harness import BC, PATIENCE, descriptors, until
 
 INSTALL = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "install.sh")
@@ -64,7 +65,7 @@ def update_keeps_programs(bc):
         assert said["restarted"] and said["path"] == mine and said["was"] == said["now"] and said["now"] in run(bc, mine, "--version"), said
         assert os.stat(mine).st_ino != before
         now = json.loads(run(bc, mine, "server", "status"))["pid"]
-        assert now != core and now == said["pid"] and os.readlink(f"/proc/{now}/exe") == mine
+        assert now != core and now == said["pid"] and program_of(now) == os.path.realpath(mine)
         assert json.loads(run(bc, mine, "get", "cat", "--json"))["pid"] == program
         before = os.stat(mine).st_ino
 
@@ -95,9 +96,10 @@ def the_install_script_installs_and_updates(bc):
     """It takes only a file with the published hash, and leaves alone a program that is not bc."""
     place, usual, files = f"{bc.env['HOME']}/.local/bin", f"{bc.env['HOME']}/.local/bin/bc", f"{bc.root}/latest/download"
     os.makedirs(files)
-    arch = {"x86_64": "x86_64", "aarch64": "arm64"}[os.uname().machine]
-    subprocess.run(["tar", "-czf", f"{files}/bc-linux-{arch}.tar.gz", "-C", os.path.dirname(BC), os.path.basename(BC)], check=True)
-    sums = subprocess.run("sha256sum *.tar.gz", shell=True, cwd=files, capture_output=True, text=True, check=True).stdout
+    here = os.uname()
+    system, arch = {"Linux": "linux", "Darwin": "macos"}[here.sysname], {"aarch64": "arm64"}.get(here.machine, here.machine)
+    subprocess.run(["tar", "-czf", f"{files}/bc-{system}-{arch}.tar.gz", "-C", os.path.dirname(BC), os.path.basename(BC)], check=True)
+    sums = subprocess.run("shasum -a 256 *.tar.gz", shell=True, cwd=files, capture_output=True, text=True, check=True).stdout
 
     def install(sums, code=0):
         with open(f"{files}/SHA256SUMS", "w") as out:
@@ -137,7 +139,7 @@ def a_new_bc_installs_itself(bc):
         before = os.stat(custom).st_ino
         said = json.loads(run(bc, new, "update", "--from", new))
         assert said["path"] == custom and said["restarted"] and said["pid"] != core, said
-        assert os.stat(custom).st_ino != before and os.readlink(f"/proc/{said['pid']}/exe") == custom
+        assert os.stat(custom).st_ino != before and program_of(said['pid']) == os.path.realpath(custom)
         assert json.loads(run(bc, custom, "get", "cat"))["pid"] == program
         with open(usual) as kept:
             assert "calculator" in kept.read(), "another program with this name stays"
@@ -244,7 +246,7 @@ def update_finds_other_sessions(bc):
         done = json.loads(at(bc.env["BC_SESSION"], mine, "update", "--all-sessions").stdout)
         assert not done["restarted"] and sorted((o["session"], o["restarted"]) for o in done["others"]) == [("one", True), ("two", True)], done
         for name in ("one", "two"):
-            assert os.readlink(f"/proc/{pid(name, mine)}/exe") == mine
+            assert program_of(pid(name, mine)) == os.path.realpath(mine)
         assert json.loads(at("one", mine, "get", "cat").stdout)["pid"] == cat and pid("foreign", BC) == before["foreign"]
         assert json.loads(at(bc.env["BC_SESSION"], mine, "update", "--all-sessions").stdout)["others"] == []
         os.replace(shutil.copy(BC, f"{bc.root}/newer"), mine)
@@ -253,7 +255,7 @@ def update_finds_other_sessions(bc):
         done = json.loads(at(own, mine, "update").stdout)
         assert done["restarted"] and len(done["others"]) == 2, "this bc is up to date, its core was not"
         now = pid(own, mine)
-        assert now != old and os.readlink(f"/proc/{now}/exe") == mine
+        assert now != old and program_of(now) == os.path.realpath(mine)
         assert not json.loads(at(own, mine, "update", "--version", done["now"]).stdout)["restarted"] and pid(own, mine) == now
     finally:
         for program, session in started:

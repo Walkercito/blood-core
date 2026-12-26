@@ -54,7 +54,7 @@ priv fn placed(size: u64) -> str {
     let mark = "${bc.reach.MARK}${bc.api.VERSION}"
     let mine = "[ ! -e \"$$d/bc\" ] || case \"$$(\"$$d/bc\" --version </dev/null 2>/dev/null)\" in \"${bc.reach.MARK}\"*) ;; *) echo \"another program is at $$d/bc, or a bc that does not run; move it away first\"; exit 1;; esac"
     let checked = "[ \"$$(wc -c <\"$$t\")\" -eq ${size} ] && chmod 755 \"$$t\" && [ \"$$(\"$$t\" --version </dev/null)\" = \"${mark}\" ]"
-    let tidy = "for o in \"$$d\"/${COPY}*; do p=\"$${o##*/${COPY}}\"; p=\"$${p%.old}\"; case \"$$p\" in \"\"|*[!0-9]*) ;; *) [ -d \"/proc/$$p\" ] || rm -f \"$$o\";; esac; done"
+    let tidy = "for o in \"$$d\"/${COPY}*; do p=\"$${o##*/${COPY}}\"; p=\"$${p%.old}\"; case \"$$p\" in \"\"|*[!0-9]*) ;; *) kill -0 \"$$p\" 2>/dev/null || rm -f \"$$o\";; esac; done"
     "sh -c 'exec 2>&1; d=\"$$HOME/${folder}\"; t=\"$$d/${COPY}$$$$\"; ${mine}; ${tidy}; mkdir -p \"$$d\" && head -c ${size} >\"$$t\" && ${checked} && mv -f \"$$t\" \"$$d/bc\" && echo ${READY} && exit 0; rm -f \"$$t\"; echo \"the copy did not arrive whole or does not run there\"; exit 1'"
 }
 

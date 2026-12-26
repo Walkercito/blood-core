@@ -6,7 +6,7 @@ import subprocess
 import time
 
 from e2e_config import config
-from harness import Bc, alive, proc, until
+from harness import Bc, alive, asked, proc, until
 
 
 def variables(bc, name, *names):
@@ -239,7 +239,7 @@ def names_that_begin_with_an_equals_sign_do_no_harm(bc):
     os.makedirs(bc.run, mode=0o700)
     first = subprocess.Popen([bc.bin, "core", f"{bc.run}/core.sock"], env=bc.env)
     until(lambda: first.poll() is not None or os.path.exists(f"{bc.run}/core.sock"), "the core to listen or to end")
-    assert b"=C:=/drive-c" in open(f"/proc/{first.pid}/environ", "rb").read()
+    assert "=C:=/drive-c" in proc(first.pid, "environ")
     assert bc("exec", "--", "sh", "-c", "echo $OF_THE_CORE") == "kept\n"
     bc("server", "restart")
     assert first.wait(10) == 0
@@ -249,7 +249,7 @@ def names_that_begin_with_an_equals_sign_do_no_harm(bc):
 def waits(bc, *args):
     """A `bc wait` whose request is with the core."""
     wait = subprocess.Popen([bc.bin, "wait", *args], env=bc.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-    until(lambda: "unix_stream" in proc(wait.pid, "wchan"), "the wait to be asked")
+    until(lambda: asked(wait.pid), "the wait to be asked")
     return wait
 
 
@@ -272,11 +272,11 @@ def a_wait_goes_on_over_restarts(bc):
     bc("send", "says", "THE")
     bc.reads("says", "THE")
     bc("server", "restart")
-    until(lambda: "unix_stream" in proc(whole.pid, "wchan"), "the wait to be asked again")
-    asked = time.monotonic()
+    until(lambda: asked(whole.pid), "the wait to be asked again")
+    again = time.monotonic()
     bc("send", "says", "-E")
     bc.reads("says", "THE-E")
-    until(lambda: time.monotonic() - asked > 1.1, "the core to live long enough to count as steady")
+    until(lambda: time.monotonic() - again > 1.1, "the core to live long enough to count as steady")
     bc("server", "restart")
     bc("send", "says", "ND")
     assert ended(whole)["reason"] == "output"
@@ -297,7 +297,7 @@ def a_far_wait_goes_on_over_restarts(a):
         for core in (a, b):
             core("server", "restart")
             until(lambda: a.json("machine", "ls")["machines"][0]["state"] == "connected", "the line to come back")
-            until(lambda: all("unix_stream" in proc(one.pid, "wchan") for one in (text, exits)), "the waits to be asked again")
+            until(lambda: all(asked(one.pid) for one in (text, exits)), "the waits to be asked again")
         b("send", "says", "THE-END")
         assert ended(text)["reason"] == "output"
         b("kill", "says")

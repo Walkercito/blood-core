@@ -4,6 +4,7 @@ namespace bc.child
 const LIFE: i32 = 3
 const PR_SET_CHILD_SUBREAPER: i32 = 36
 const F_SETFD: i32 = 2
+const TOKEN_BYTES: u64 = 16
 const MAX_WORDS: u64 = 4096
 
 /// Parents to look through at most: a process that is deeper has no guard to find.
@@ -63,15 +64,22 @@ pub struct Ending {
 pub fn guard(
     leaves: str,
     argv: Vec<str>,
-) needs { std.sys.ProcSys, std.os.Libc, bc.pidfd.Sys, Linux, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Env, std.sys.Clock } fails { std.sys.IoError, std.os.Errno } {
+) needs { std.sys.ProcSys, std.os.Libc, bc.system.Sys, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Env, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, std.os.Errno } {
     let life = std.os.from_raw(LIFE)
     defer std.sys.Net.close_quiet(move life)
     std.os.Libc.fcntl(LIFE, F_SETFD, std.os.FD_CLOEXEC)?
-    Linux.prctl(PR_SET_CHILD_SUBREAPER, 1)?
+    if std.os.target() is .Linux { bc.system.Sys.prctl(PR_SET_CHILD_SUBREAPER, 1)? }
     let poller = std.sys.Poll.open()?
     defer std.sys.Poll.close(mut poller) ?? ()
     let env: Vec<str> = []
-    for (k, v) in std.sys.Env.vars() { env.push("${k}=${v}") }
+    for (k, v) in std.sys.Env.vars() {
+        if std.os.target() is .Linux || k != SCOPE { env.push("${k}=${v}") }
+    }
+    let tokens: Vec<str> = []
+    if std.os.target() is .MacOs {
+        tokens.push(std.enc.hex_str(std.sys.Random.bytes(TOKEN_BYTES)?))
+        env.push("${SCOPE}=${tokens[0]}")
+    }
     let pid = spawn(argv[0], argv, ".", env, [0, 1, 2]) catch {
         std.os.Errno { code } => {
             tell(life, Ending { errno: .Some(code) })
@@ -83,7 +91,7 @@ pub fn guard(
     let status = if done && leaves == DAEMONS {
         end(pid)
         Option<i32>.None
-    } else { sweep(pid, []) }
+    } else { sweep(pid, tokens) }
     tell(life, Ending { status: .Some(status ?? waited(pid)), stopped: !done })
 }
 
@@ -92,8 +100,8 @@ priv fn await(
     mut poller: std.sys.Poller,
     life: std.os.Fd,
     pid: i32,
-) -> bool needs { bc.pidfd.Sys, std.sys.Net, std.sys.Poll } fails { std.sys.IoError, std.os.Errno } {
-    let exit = std.os.from_raw(bc.pidfd.open(pid.to_u32())?)
+) -> bool needs { bc.system.Sys, std.sys.Net, std.sys.Poll } fails { std.sys.IoError, std.os.Errno } {
+    let exit = bc.system.exit_of(pid.to_u32())?
     defer std.sys.Net.close_quiet(move exit)
     std.sys.Poll.register_fd(mut poller, exit.borrow(), PROGRAM, std.sys.Interest.of(.Readable))?
     std.sys.Poll.register_fd(mut poller, life.borrow(), CORE, std.sys.Interest.of(.Readable))?
@@ -107,15 +115,17 @@ priv fn await(
 /// it takes up to three seconds and a core must not wait.
 pub fn leftovers(
     tokens: Vec<str>,
-) needs { std.sys.ProcSys, std.sys.Fs, std.sys.Net, std.sys.Clock } {
+) needs { std.sys.ProcSys, std.sys.Fs, std.sys.Net, std.sys.Clock, bc.system.Sys } {
     if tokens.is_empty() { return }
-    if family(tokens, []).is_empty() { std.sys.Clock.sleep(std.time.millis(SOON_MS)) }
+    if family(0, tokens, []).is_empty() { std.sys.Clock.sleep(std.time.millis(SOON_MS)) }
     let _ = sweep(0, tokens)
 }
 
 /// Whether something of the programs with these tokens still runs.
-pub fn runs(tokens: Vec<str>) -> bool needs { std.sys.Fs, std.sys.Net } {
-    !tokens.is_empty() && !family(tokens, []).is_empty()
+pub fn runs(
+    tokens: Vec<str>,
+) -> bool needs { std.sys.Fs, std.sys.Net, bc.system.Sys } {
+    !tokens.is_empty() && !family(0, tokens, []).is_empty()
 }
 
 /// Ends every descendant, or what `tokens` find if there are any, and returns the status of `pid`, which is one of
@@ -123,11 +133,11 @@ pub fn runs(tokens: Vec<str>) -> bool needs { std.sys.Fs, std.sys.Net } {
 /// command may start those of another session, which are not its own.
 priv fn sweep(pid: i32, tokens: Vec<str>) -> Option<
     i32,
-> needs { std.sys.ProcSys, std.sys.Fs, std.sys.Net, std.sys.Clock } {
+> needs { std.sys.ProcSys, std.sys.Fs, std.sys.Net, std.sys.Clock, bc.system.Sys } {
     let found = Option<i32>.None
     let known: Vec<bc.resume.Being> = []
     for (signal, wait) in STEPS {
-        for one in family(tokens, known) {
+        for one in family(pid, tokens, known) {
             if bc.resume.being(one.to_u32()) is .Some(b) && !known.contains(b) { known.push(b) }
             let _ = std.sys.ProcSys.kill(one, signal)
         }
@@ -135,7 +145,7 @@ priv fn sweep(pid: i32, tokens: Vec<str>) -> Option<
         let look = LOOK_MS
         loop {
             if collect(pid) is .Some(status) { found = .Some(status) }
-            let left = family(tokens, known)
+            let left = family(pid, tokens, known)
             if left.is_empty() { return found }
             if std.sys.Clock.now() >= until { break }
             if signal == std.sys.SIGKILL {
@@ -165,9 +175,10 @@ priv fn collect(pid: i32) -> Option<i32> needs { std.sys.ProcSys } {
 
 /// Every descendant, or what `tokens` find, but a core or a holder and what is beneath those. One of `known` that lost
 /// its parent stays in it.
-priv fn family(tokens: Vec<str>, known: Vec<bc.resume.Being>) -> Vec<
+priv fn family(pid: i32, tokens: Vec<str>, known: Vec<bc.resume.Being>) -> Vec<
     i32,
-> needs { std.sys.Fs, std.sys.Net } {
+> needs { std.sys.Fs, std.sys.Net, bc.system.Sys } {
+    if std.os.target() is .MacOs { return family_there(pid, tokens, known) }
     let all: Vec<i32> = []
     let next = if tokens.is_empty() { children("thread-self") } else { carriers(tokens) }
     for one in known {
@@ -186,6 +197,48 @@ priv fn family(tokens: Vec<str>, known: Vec<bc.resume.Being>) -> Vec<
     }
     all
 }
+
+/// The same on macOS, where nobody becomes the parent of what a program loses. That is found by its session, or by the
+/// token in its environment, which the system hides for its own programs: one of those in a session of its own escapes.
+priv fn family_there(pid: i32, tokens: Vec<str>, known: Vec<bc.resume.Being>) -> Vec<
+    i32,
+> needs { bc.system.Sys } {
+    let me = bc.system.Sys.getpid()
+    let sessions: Vec<i32> = if pid > 0 { [pid] } else { [] }
+    let all: Vec<i32> = []
+    let left: Vec<Relative> = []
+    for one in bc.system.all_pids() {
+        let .Some(facts) = bc.system.facts_of(one) else { continue }
+        if one.to_i32() == me { continue }
+        let env = bc.system.words_of(one).1
+        if env.contains(MARK) { continue }
+        left.push(
+            Relative {
+                pid: one.to_i32(),
+                parent: facts.parent.to_i32(),
+                session: bc.system.Sys.getsid(one.to_i32()) ?? 0,
+                ours: tokens.any({ token => env.contains("${SCOPE}=${token}") })
+                    || known.contains(bc.resume.Being { pid: one, start: facts.start() }),
+            },
+        )
+    }
+    loop {
+        let rest: Vec<Relative> = []
+        let before = all.len()
+        for one in left {
+            if one.ours || one.parent == me || all.contains(one.parent)
+                || sessions.contains(one.session) {
+                all.push(one.pid)
+                if one.session > 0 && !sessions.contains(one.session) { sessions.push(one.session) }
+            } else { rest.push(one) }
+        }
+        if all.len() == before { return all }
+        left = rest
+    }
+}
+
+@derive(Copy)
+struct Relative { pid: i32, parent: i32, session: i32, ours: bool }
 
 priv fn carriers(tokens: Vec<str>) -> Vec<i32> needs { std.sys.Fs } {
     let all: Vec<i32> = []
@@ -206,7 +259,8 @@ priv fn serves(pid: i32) -> bool needs { std.sys.Fs } {
 }
 
 /// Whether this process comes from a program whose guard leaves `leaves`.
-pub fn guarded(leaves: str) -> bool needs { std.sys.Fs } {
+pub fn guarded(leaves: str) -> bool needs { std.sys.Fs, bc.system.Sys } {
+    if std.os.target() is .MacOs { return guarded_there(leaves) }
     let pid = "self"
     for _ in 0..MAX_DEPTH {
         let stat = proc_text("${pid}/stat", MAX_WORDS)
@@ -215,11 +269,23 @@ pub fn guarded(leaves: str) -> bool needs { std.sys.Fs } {
         if fields.len() < 3 || fields[2] == "0" { return false }
         pid = fields[2].clone()
         let words = std.text.split(proc_text("${pid}/cmdline", MAX_WORDS), "\0")
-        if words.len() > 2 && words[0] == "bc" && words[1] == "guard" && words[2] == leaves {
-            return true
-        }
+        if is_guard(words, leaves) { return true }
     }
     false
+}
+
+priv fn guarded_there(leaves: str) -> bool needs { bc.system.Sys } {
+    let pid = bc.system.Sys.getpid().to_u32()
+    for _ in 0..MAX_DEPTH {
+        let .Some(facts) = bc.system.facts_of(pid) else { return false }
+        pid = facts.parent
+        if is_guard(bc.system.words_of(pid).0, leaves) { return true }
+    }
+    false
+}
+
+priv fn is_guard(words: Vec<str>, leaves: str) -> bool {
+    words.len() > 2 && words[0] == "bc" && words[1] == "guard" && words[2] == leaves
 }
 
 priv fn proc_text(of: str, max: u64) -> str needs { std.sys.Fs } {

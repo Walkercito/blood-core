@@ -39,7 +39,9 @@ pub struct Manager {
 /// `.None` also for a session with another runtime directory: that one is apart from the account on purpose.
 pub fn find(
     log: str,
-) -> Option<Manager> needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process } {
+) -> Option<
+    Manager,
+> needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, bc.system.Sys } {
     let root = std.sys.Env.var_non_empty(ISOLATED) ?? ""
     if root != "" && !root.starts_with("/") { return .None }
     let .Some(me) = bc.resume.user() else { return .None }

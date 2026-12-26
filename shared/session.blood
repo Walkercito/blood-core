@@ -25,9 +25,6 @@ const DEFAULT: str = "default"
 const MAX_NAME: u64 = 40
 const MAX_TEMPLATE_NAME: u64 = 200
 
-/// What Linux allows for the path of a socket, without its end.
-pub const MAX_SOCKET: u64 = 107
-
 /// `std.sys.Unix.listen_with_mode` first binds at `<folder>/.bs<8 letters>/s`, which has to fit too.
 const STAGED: u64 = 14
 
@@ -161,9 +158,9 @@ priv fn placed(move s: Session, socket: str) -> Session fails { BadSession } {
     }
     let staged = (std.path.parent(socket) ?? "/").len() + STAGED
     let longest = std.num.max(staged, std.num.max(out.core.len(), out.holder.len()))
-    if longest > MAX_SOCKET {
+    if longest > bc.system.max_socket() {
         fail BadSession {
-            why: "the socket path of session ${out.name} is too long here: ${longest} bytes, and this system allows ${MAX_SOCKET}",
+            why: "the socket path of session ${out.name} is too long here: ${longest} bytes, and this system allows ${bc.system.max_socket()}",
             next: "use a shorter BC_SESSION, or set BC_SOCKET to a shorter path",
         }
     }

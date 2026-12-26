@@ -7,7 +7,7 @@ import stat
 import subprocess
 
 from e2e_resume import app, started
-from harness import BC, alive, proc, until
+from harness import BC, MAC, alive, proc, until
 
 
 def edited(bc, change):
@@ -89,7 +89,7 @@ def no_file_has_the_values_of_a_run(bc):
         for word in (secret, big, "old-secret"):
             assert holds(f"{bc.root}/state", word) + holds(f"{bc.root}/run", word) + holds(seen, word) == []
         assert secret not in proc(bc.core(), "environ") + proc(bc.core(), "cmdline") + proc(bc.holder(), "environ")
-        assert os.stat(f"/proc/{bc.core()}/fd/0").st_size == 0
+        assert MAC or os.stat(f"/proc/{bc.core()}/fd/0").st_size == 0
         assert secret not in str(bc.json("get", "x")) + str(bc.json("ls"))
 
     def renewed():

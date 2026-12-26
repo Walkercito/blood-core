@@ -1,6 +1,6 @@
 Package {
     name: "blood-core",
-    version: "0.1.0",
+    version: "0.1.1",
     entry: "bc.main",
     toolchain: "0.0.22",
     ffi: Ffi {
@@ -15,6 +15,18 @@ Package {
             "dup2",
             "tcgetpgrp",
             "getsid",
+            "getpid",
+            "kill",
+            "renamex_np",
+            "kqueue",
+            "kevent64",
+            "proc_pidinfo",
+            "proc_pidpath",
+            "proc_listallpids",
+            "sysctl",
+            "confstr",
+            "mkstemp",
+            "getsockopt",
             "bq_random",
             "bq_hash",
             "bq_same",
@@ -69,8 +81,10 @@ Package {
             "bq_close",
             "bq_dir_hold",
             "bq_lookup",
+            "bq_account",
+            "bq_computer",
         ],
-        linux: Link {
+        common: Link {
             c_sources: [
                 "link/quic.c",
                 "link/tcp.c",

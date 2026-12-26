@@ -9,7 +9,7 @@ connection or the core ends. A rewrite of
 [herdr-core](https://github.com/herdrdev/herdr-core) in
 [Blood](https://github.com/anomalyco/blood).
 
-[![Version](https://img.shields.io/badge/version-v0.1.0-0f6b5f)](https://github.com/Walkercito/blood-core/tags)
+[![Version](https://img.shields.io/badge/version-v0.1.1-0f6b5f)](https://github.com/Walkercito/blood-core/tags)
 [![CI](https://github.com/Walkercito/blood-core/actions/workflows/ci.yml/badge.svg)](https://github.com/Walkercito/blood-core/actions/workflows/ci.yml)
 [![Tests](https://img.shields.io/badge/tests-436%20unit%20%2B%20455%20scenarios-2ea44f)](scripts/check.sh)
 [![Blood 0.0.22](https://img.shields.io/badge/blood-0.0.22-8b1e1e)](https://github.com/anomalyco/blood/releases/tag/v0.0.22)

@@ -115,7 +115,7 @@ pub fn Core.help(mut c: Core, move io: std.os.Fd, pid: i32) needs { std.sys.Net 
 
 priv fn start_writer(
     mut c: Core,
-) needs { std.os.Libc, std.sys.Net, std.sys.Unix, std.sys.ProcSys } fails { std.sys.IoError } {
+) needs { std.os.Libc, std.sys.Net, std.sys.Unix, std.sys.ProcSys, bc.system.Sys } fails { std.sys.IoError } {
     let (pid, io) = bc.child.writer("bc", [WRITER], [], c.locks) catch {
         std.os.Errno { code } => fail std.sys.io_of(code, "the process that writes"),
         _ => ?,
@@ -410,7 +410,7 @@ priv fn settle_disk(
 /// another one does it all again.
 pub fn Core.part(
     mut c: Core,
-) needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Unix, std.sys.ProcSys, std.sys.Net, std.sys.Poll } {
+) needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Unix, std.sys.ProcSys, std.sys.Net, std.sys.Poll, bc.system.Sys } {
     if untouched(c) { return }
     c.config.refresh()
     let ahead = redo(mut c) && !c.disk.is_empty()

@@ -7,8 +7,15 @@ import signal
 import sys
 
 
+MAC = sys.platform == "darwin"
+if MAC:
+    import mac
+
+
 def proc(pid, name):
     """A file of a process, empty when it is gone or is not ours."""
+    if MAC:
+        return mac.proc(int(pid), name)
     try:
         with open(f"/proc/{pid}/{name}", errors="replace") as f:
             return f.read()
@@ -16,10 +23,31 @@ def proc(pid, name):
         return ""
 
 
+def everything():
+    """The numbers of all processes."""
+    return mac.everything() if MAC else [int(name) for name in os.listdir("/proc") if name.isdigit()]
+
+
+def opened(pid):
+    """What each descriptor of a process is: a path, or a word such as `socket:`."""
+    if MAC:
+        return mac.opened(int(pid))
+    return {fd: os.readlink(f"/proc/{pid}/fd/{fd}") for fd in os.listdir(f"/proc/{pid}/fd")}
+
+
+def program(pid):
+    return mac.program(int(pid)) if MAC else os.readlink(f"/proc/{pid}/exe")
+
+
+def folder(pid):
+    return mac.folder(int(pid)) if MAC else os.readlink(f"/proc/{pid}/cwd")
+
+
 def inside(*roots):
     """The processes whose environment names one of these folders."""
-    pids = map(int, filter(str.isdigit, os.listdir("/proc")))
-    return [pid for pid in pids if (env := proc(pid, "environ")) and any(root in env for root in roots)]
+    if MAC:
+        return mac.inside(roots)
+    return [pid for pid in everything() if (env := proc(pid, "environ")) and any(root in env for root in roots)]
 
 
 def end(roots):

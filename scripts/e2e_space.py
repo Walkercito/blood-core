@@ -11,7 +11,7 @@ from e2e_disk import no_file_changes, own_clerks
 from e2e_families import agent
 from e2e_streams import far_ends_reach_here, free_port, ports_forward, programs_stream, started, streams
 from e2e_viewers import Tty
-from harness import BC, Bc, alive, learn, until
+from harness import BC, Bc, alive, learn, linux_only, until
 
 NET = "ip link set lo up && ip link add d0 type dummy && ip addr add 10.9.0.1/24 dev d0 && ip link set d0 up"
 NAMES = "mount -t tmpfs none /run && printf '127.0.0.1 localhost\\n10.9.0.1 relay.test\\n' > /run/hosts && mount --bind /run/hosts /etc/hosts"
@@ -560,7 +560,7 @@ ALL = [two_cores_work_together, a_member_is_reached_right_after_a_restart, a_loo
        a_relay_is_found_by_its_name, a_closed_port_asks_nobody_in_the_network,
        names_keep_apart, a_message_goes_on_to_a_member, a_parent_waits_for_a_child_at_a_member, one_that_was_away_hears_of_a_revocation,
        a_waiting_invite_outlives_its_core, a_used_invite_is_refused_at_once, a_relay_tells_a_member_that_it_is_out, a_right_that_is_gone_ends_the_file_calls]
-SCENARIOS = [alone(s) for s in ALL]
+SCENARIOS = [linux_only("it has no network namespaces")(alone(s)) for s in ALL]
 
 if __name__ == "__main__":
     with Bc() as core:

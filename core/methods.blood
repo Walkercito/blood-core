@@ -73,7 +73,7 @@ priv fn hello(
 /// has no effect. `.None` means a `Wait` will answer it.
 priv fn dispatch(mut c: Core, seat: u64, id: str, method: str, p: std.json.Cursor) -> Option<
     str,
-> needs { std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Fs, std.os.Libc, std.sys.ProcSys, std.sys.Net, std.sys.Random, std.sys.Unix, bc.native.Quic } fails { bc.api.Refusal, std.json.Bad } {
+> needs { std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Fs, std.os.Libc, std.sys.ProcSys, std.sys.Net, std.sys.Random, std.sys.Unix, bc.native.Quic, bc.system.Sys } fails { bc.api.Refusal, std.json.Bad } {
     let client = c.clients[seat].id
     if c.stopping && !goes_while_stopping(c, method) {
         fail bc.api.refuse("unavailable", "the core is stopping")
@@ -262,7 +262,7 @@ priv fn dispatch(mut c: Core, seat: u64, id: str, method: str, p: std.json.Curso
 
 priv fn status(
     mut c: Core,
-) -> bc.api.Status needs { std.sys.Clock, std.sys.Process, std.os.Libc, std.sys.Fs, std.sys.Env } {
+) -> bc.api.Status needs { std.sys.Clock, std.sys.Process, std.os.Libc, std.sys.Fs, std.sys.Env, bc.system.Sys } {
     let live: u64 = 0
     for t in c.terms { if t.live() { live += 1 } }
     let holder = holder_now(c.holders[0], c.terms)
@@ -471,7 +471,7 @@ priv fn run(
     client: u64,
     request: str,
     a: bc.ask.Run,
-) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Random } fails { bc.api.Refusal } {
+) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Random, bc.system.Sys } fails { bc.api.Refusal } {
     let settings = c.config.read()?
     let program = program_of(c, a, settings)?
     let id = c.next

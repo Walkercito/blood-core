@@ -16,7 +16,7 @@ priv fn request(
     mut c: Core,
     i: u64,
     line: [u8],
-) needs { std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Fs, std.os.Libc, std.sys.ProcSys, std.sys.Net, std.sys.Random, std.sys.Unix, bc.native.Quic } {
+) needs { std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Fs, std.os.Libc, std.sys.ProcSys, std.sys.Net, std.sys.Random, std.sys.Unix, bc.native.Quic, bc.system.Sys } {
     let framed = c.clients[i].framed
     let side = c.clients[i].side
     if side != .Local {
@@ -67,7 +67,7 @@ priv fn reply(mut c: Core, i: u64, framed: bool, id: str, answer: str) {
 /// The answer to one request, when it has one now.
 priv fn done(mut c: Core, i: u64, id: str, method: str, params: std.json.Cursor) -> Option<
     str,
-> needs { std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Fs, std.os.Libc, std.sys.ProcSys, std.sys.Net, std.sys.Random, std.sys.Unix, bc.native.Quic } {
+> needs { std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Fs, std.os.Libc, std.sys.ProcSys, std.sys.Net, std.sys.Random, std.sys.Unix, bc.native.Quic, bc.system.Sys } {
     try { dispatch(mut c, i, id, method, params)?.map { move r => result_line(id, r) } } catch {
         bc.api.Refusal { kind, message, hint } => .Some(
             refusal_line(id, bc.api.Refusal { kind, message, hint }),
@@ -81,7 +81,7 @@ priv fn done(mut c: Core, i: u64, id: str, method: str, params: std.json.Cursor)
 /// Does the requests that waited to know the desktop.
 priv fn do_held(
     mut c: Core,
-) needs { std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Fs, std.os.Libc, std.sys.ProcSys, std.sys.Net, std.sys.Random, std.sys.Unix, bc.native.Quic } {
+) needs { std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Fs, std.os.Libc, std.sys.ProcSys, std.sys.Net, std.sys.Random, std.sys.Unix, bc.native.Quic, bc.system.Sys } {
     if c.desktop.asking && !c.stopping { return }
     for one in std.mem.take(mut c.desktop.held) {
         let .Some(i) = seat(c, one.client) else { continue }

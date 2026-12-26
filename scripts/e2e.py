@@ -51,8 +51,8 @@ STATUS = r"printf '\033]7501;state=working\033\\'; sleep 0.3; printf '\033]7501;
 
 
 def programs_and_restarts(bc):
-    out = bc("run", "sh", "-c", "echo $BC_TERMINAL_ID; pwd; grep SigIgn /proc/self/status; exit 5", code=5)
-    assert out.split() == ["t1", os.getcwd(), "SigIgn:", "0" * 16, *"[bc] t1 exited (exit 5)".split()], out
+    out = bc("run", "sh", "-c", "echo $BC_TERMINAL_ID; pwd; sh -c 'exec ps -o ignored= -p $$'; exit 5", code=5)
+    assert [*out.split()[:2], int(out.split()[2], 16), *out.split()[3:]] == ["t1", os.getcwd(), 0, *"[bc] t1 exited (exit 5)".split()], out
     assert "No such file" in bc("run", "/nope", code=1)
 
     bc("run", "--bg", "--name", "cat", "--label", "a=b", "--cwd", "/tmp", "cat")

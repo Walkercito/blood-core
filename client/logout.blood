@@ -10,7 +10,7 @@ const RETRY_MS: i64 = 50
 /// The tests lead it to false tools, or away from all of them.
 const PROBE: str = "case $${BC_TEST_ISOLATED-} in /*) PATH=$$BC_TEST_ISOLATED/bin:$$PATH ;; ?*) exit 0 ;; esac
 u=$$(id -un); ask() { busctl --timeout=1 get-property org.freedesktop.login1 /org/freedesktop/login1 org.freedesktop.login1.Manager $$1; }
-case $$(cat /proc/self/cgroup) in */user@*) exit 0 ;; */session-*) ;; *) exit 0 ;; esac
+case $$(cat /proc/self/cgroup 2>/dev/null) in */user@*) exit 0 ;; */session-*) ;; *) exit 0 ;; esac
 [ \"$$(ask KillUserProcesses)\" = 'b true' ] || exit 0
 case $$(ask KillExcludeUsers) in *'\"'$$u'\"'*) exit 0 ;; esac
 case $$(ask KillOnlyUsers) in 'as 0'|*'\"'$$u'\"'*) echo $$u ;; esac"

@@ -212,7 +212,7 @@ priv fn too_large(max: u64) -> bc.api.Refusal {
 /// Starts what was asked for since the last step.
 priv fn start_jobs(
     mut c: Core,
-) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Fs, std.os.Libc, std.sys.ProcSys, bc.pidfd.Sys, bc.child.Linux, std.sys.Unix } fails { std.sys.IoError } {
+) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Fs, std.os.Libc, std.sys.ProcSys, bc.system.Sys, std.sys.Unix } fails { std.sys.IoError } {
     let asks: Vec<Ask> = []
     std.mem.swap(mut asks, mut c.asks)
     for ask in asks {

@@ -8,8 +8,7 @@ test "a wait for text goes on when its line breaks, and hears what came meanwhil
         std.os.Libc,
         pty.PtySys,
         std.sys.ProcSys,
-        bc.pidfd.Sys,
-        bc.child.Linux,
+        bc.system.Sys,
     } {
         let s = Sites.two(bc.space.FULL)?
         defer Sites.close(move s)
@@ -52,8 +51,7 @@ test "waits that nobody comes back for end, and leave room for new ones" {
         std.os.Libc,
         pty.PtySys,
         std.sys.ProcSys,
-        bc.pidfd.Sys,
-        bc.child.Linux,
+        bc.system.Sys,
     } {
         let s = Sites.two(bc.space.FULL)?
         defer Sites.close(move s)
@@ -94,8 +92,7 @@ test "a call that changes nothing goes out once more after a cut, and one that c
         std.os.Libc,
         pty.PtySys,
         std.sys.ProcSys,
-        bc.pidfd.Sys,
-        bc.child.Linux,
+        bc.system.Sys,
     } {
         let s = Sites.two(bc.space.FULL)?
         defer Sites.close(move s)
@@ -144,8 +141,7 @@ test "a stream needs the right full, and says exactly what it is for" {
         std.os.Libc,
         pty.PtySys,
         std.sys.ProcSys,
-        bc.pidfd.Sys,
-        bc.child.Linux,
+        bc.system.Sys,
     } {
         let s = Sites.two(rights(.Talk, .Full))?
         defer Sites.close(move s)
@@ -189,8 +185,7 @@ test "streams of a line have a limit, and frames for one that has ended harm nob
         std.os.Libc,
         pty.PtySys,
         std.sys.ProcSys,
-        bc.pidfd.Sys,
-        bc.child.Linux,
+        bc.system.Sys,
     } {
         let s = Sites.two(bc.space.FULL)?
         defer Sites.close(move s)
@@ -218,8 +213,7 @@ test "a line that sends more than its credit is cut, and so is one that gives to
         std.os.Libc,
         pty.PtySys,
         std.sys.ProcSys,
-        bc.pidfd.Sys,
-        bc.child.Linux,
+        bc.system.Sys,
     } {
         let s = Sites.two(bc.space.FULL)?
         defer Sites.close(move s)
@@ -254,8 +248,7 @@ test "a stream ends with the right that it needs, and says why" {
         std.os.Libc,
         pty.PtySys,
         std.sys.ProcSys,
-        bc.pidfd.Sys,
-        bc.child.Linux,
+        bc.system.Sys,
     } {
         let s = Sites.two(bc.space.FULL)?
         defer Sites.close(move s)
@@ -284,8 +277,7 @@ test "a machine without room for a file does not keep its sender for ever" {
         std.os.Libc,
         pty.PtySys,
         std.sys.ProcSys,
-        bc.pidfd.Sys,
-        bc.child.Linux,
+        bc.system.Sys,
     } {
         let s = Sites.two(bc.space.FULL)?
         defer Sites.close(move s)

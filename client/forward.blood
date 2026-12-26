@@ -90,7 +90,7 @@ priv fn port(text: str) -> u16 fails { bc.args.Misuse } {
 pub fn run(
     ask: bc.args.Ask,
     s: bc.session.Session,
-) -> u8 needs { std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Poll, std.sys.Signals, std.os.Libc, bc.pidfd.Sys, std.sys.ProcSys, bc.child.Linux, bc.native.Quic, std.sys.Random } fails { std.sys.IoError, std.json.Bad, bc.api.Refusal, bc.args.Misuse } {
+) -> u8 needs { std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Poll, std.sys.Signals, std.os.Libc, bc.system.Sys, std.sys.ProcSys, bc.native.Quic, std.sys.Random } fails { std.sys.IoError, std.json.Bad, bc.api.Refusal, bc.args.Misuse } {
     if ask.words.len() != 2 || !ask.fields.is_empty() {
         fail bc.args.misuse("forward needs a machine and a port, as 80 or 8080:80")
     }
@@ -201,7 +201,7 @@ fn Relay.admit(
     mut r: Relay,
     params: str,
     s: bc.session.Session,
-) needs { std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Poll, std.os.Libc, bc.pidfd.Sys, std.sys.ProcSys, bc.child.Linux, bc.native.Quic, std.sys.Random } fails { std.sys.IoError, bc.api.Refusal } {
+) needs { std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Poll, std.os.Libc, bc.system.Sys, std.sys.ProcSys, bc.native.Quic, std.sys.Random } fails { std.sys.IoError, bc.api.Refusal } {
     if r.pairs.len() >= MAX_PAIRS { r.find_leavers() }
     if r.must_wait() { return }
     let near = std.sys.Net.accept_nonblocking(r.door) catch {

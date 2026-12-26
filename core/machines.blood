@@ -5,7 +5,6 @@ namespace bc.core
 const MAX_MACHINES: u64 = 256
 const MAX_MACHINE_NAME: u64 = 32
 const MAX_LINKS: u64 = 16777216
-const MAX_SYSTEM_ID: u64 = 256
 
 /// Bytes of the number that tells this core from every other one.
 const CORE_ID_BYTES: u64 = 16
@@ -39,7 +38,7 @@ struct Known {
 struct KeptLinks {
     id: str,
     machines: Vec<Known>,
-    /// `system_id` of the computer that wrote this.
+    /// The number of the computer that wrote this.
     system: str = "",
 }
 
@@ -122,17 +121,6 @@ linear struct Links {
 
 priv fn links_path(dir: str) -> str { "${dir}/machines.json" }
 
-/// The number of this computer, which is new on a copy of its disk. Empty when there is none.
-/// It has one source only: a second one that says something else would look like a copy.
-priv fn system_id() -> str needs { std.sys.Fs } {
-    let found = std.sys.Fs.read_regular_bounded(
-        "/etc/machine-id",
-        MAX_SYSTEM_ID,
-    ) ?? std.bytes.Bytes.new()
-    let id = "${std.text.trim(std.text.from_utf8_lossy(found.view_of()))}"
-    if id == "uninitialized" { "" } else { id }
-}
-
 /// A copy of the disk of computer `was` is another computer, `here`: it gets its own id and none of the terminals of
 /// the first, but keeps its settings. The new record comes last, so what fails halfway is done again.
 priv fn leave_copied(
@@ -168,19 +156,15 @@ priv fn load_links(
     terms: [bc.term.Term],
     next: u32,
     now: u64,
-) -> Links needs { std.sys.Fs, std.os.Libc, std.sys.Random, std.sys.Clock, std.sys.ProcSys, std.sys.Net } fails { std.sys.IoError, std.os.Errno } {
+) -> Links needs { std.sys.Fs, std.os.Libc, std.sys.Random, std.sys.Clock, std.sys.ProcSys, std.sys.Net, bc.system.Sys } fails { std.sys.IoError, std.os.Errno } {
     let kept = recall<KeptLinks>(links_path(dir), MAX_LINKS)? ?? KeptLinks { id: "", machines: [] }
-    let host = std.sys.Fs.read_regular_bounded(
-        "/proc/sys/kernel/hostname",
-        256,
-    ) ?? std.bytes.Bytes.new()
     let new = kept.id == ""
     let links = Links {
         id: if new { std.enc.hex_str(std.sys.Random.bytes(CORE_ID_BYTES)?) } else {
             kept.id.clone()
         },
         system: if system == "" { kept.system.clone() } else { system.clone() },
-        host: named_after(std.text.from_utf8_lossy(host.view_of())),
+        host: named_after(bc.system.host()),
         dir: dir.clone(),
         run: run.clone(),
         machines: [],
@@ -452,7 +436,7 @@ priv fn machine_add(
     mut c: Core,
     client: u64,
     a: bc.ask.MachineAdd,
-) -> str needs { std.sys.Clock, std.sys.ProcSys } fails { bc.api.Refusal } {
+) -> str needs { std.sys.Clock } fails { bc.api.Refusal } {
     let route = bc.reach.Route {
         target: a.target.clone(),
         via: a.via.clone(),

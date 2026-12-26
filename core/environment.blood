@@ -119,6 +119,7 @@ priv fn gone(path: str) -> bool needs { std.os.Libc, std.sys.Fs } {
 
 /// An X server may listen without a file, under the same name.
 priv fn listed(path: str) -> bool needs { std.sys.Fs } {
+    if std.os.target() is .MacOs { return false }
     let all = std.sys.Fs.read_regular_bounded("/proc/net/unix", MAX_SOCKETS) catch {
         std.sys.IoError { .. } => { return true },
     }

@@ -216,12 +216,19 @@ static void from_path(const ngtcp2_path *path, int client, bq_addr *out) {
 }
 
 int32_t bq_udp_tune(int32_t fd, uint32_t buffer) {
-    int probe = IPV6_PMTUDISC_PROBE, probe4 = IP_PMTUDISC_PROBE, size = (int)buffer, on = 1;
+    int size = (int)buffer, on = 1;
     setsockopt(fd, IPPROTO_IPV6, IPV6_RECVPKTINFO, &on, sizeof on);
-    setsockopt(fd, IPPROTO_IP, IP_MTU_DISCOVER, &probe4, sizeof probe4);
     setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &size, sizeof size);
     setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &size, sizeof size);
+#ifdef __APPLE__
+    setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof on);
+    setsockopt(fd, IPPROTO_IP, IP_DONTFRAG, &on, sizeof on);
+    return setsockopt(fd, IPPROTO_IPV6, IPV6_DONTFRAG, &on, sizeof on);
+#else
+    int probe = IPV6_PMTUDISC_PROBE, probe4 = IP_PMTUDISC_PROBE;
+    setsockopt(fd, IPPROTO_IP, IP_MTU_DISCOVER, &probe4, sizeof probe4);
     return setsockopt(fd, IPPROTO_IPV6, IPV6_MTU_DISCOVER, &probe, sizeof probe);
+#endif
 }
 
 uint32_t bq_udp_port(int32_t fd) {
@@ -264,10 +271,10 @@ int64_t bq_udp_recv(int32_t fd, uint8_t *buf, size_t cap, bq_addr *from) {
         .msg_control = &note, .msg_controllen = sizeof note,
     };
     ssize_t n;
-    do n = recvmsg(fd, &msg, MSG_DONTWAIT | MSG_TRUNC);
+    do n = recvmsg(fd, &msg, MSG_DONTWAIT);
     while (n < 0 && errno == EINTR);
     if (n < 0) return errno == EAGAIN ? -1 : 0;
-    if ((size_t)n > cap || sa.sin6_family != AF_INET6) return 0;
+    if ((msg.msg_flags & MSG_TRUNC) || sa.sin6_family != AF_INET6) return 0;
     bq_from_sockaddr(&sa, from);
     for (struct cmsghdr *h = CMSG_FIRSTHDR(&msg); h; h = CMSG_NXTHDR(&msg, h)) {
         if (h->cmsg_level != IPPROTO_IPV6 || h->cmsg_type != IPV6_PKTINFO) continue;

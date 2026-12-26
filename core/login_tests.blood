@@ -43,7 +43,7 @@ test "a login says how programs run, the caller where the core lives" {
 
 test "a login without a path has that of the system" {
     let env = merged(map([("PATH", "")]), map([]), "/late")
-    assert env.lookup("PATH") == .Some("${SYSTEM_PATH}:/late")
+    assert env.lookup("PATH") == .Some("${bc.system.search_path()}:/late")
 }
 
 test "each shell runs as at a login" {

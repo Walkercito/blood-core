@@ -11,7 +11,7 @@ struct Listed { machines: Vec<bc.api.Machine> }
 pub fn run(
     args: [str],
     s: bc.session.Session,
-) -> u8 needs { std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.os.Libc, std.sys.Poll, bc.pidfd.Sys, std.sys.ProcSys, bc.child.Linux, std.sys.Random, bc.native.Quic } fails { std.sys.IoError, std.json.Bad, bc.api.Refusal, bc.args.Misuse } {
+) -> u8 needs { std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.os.Libc, std.sys.Poll, bc.system.Sys, std.sys.ProcSys, std.sys.Random, bc.native.Quic } fails { std.sys.IoError, std.json.Bad, bc.api.Refusal, bc.args.Misuse } {
     let ask = bc.args.parse(args, "machine")?
     ask.only(["--install", "--temp", "--off"])?
     let what = if ask.words.is_empty() { "ls" } else { ask.words[0].clone() }

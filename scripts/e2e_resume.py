@@ -14,7 +14,7 @@ from e2e_machines import script
 from harness import alive, proc, until
 
 APP = r'''
-import base64, hashlib, json, os, signal, sys, time
+import base64, hashlib, json, os, signal, subprocess, sys, time
 log, how, *rest = sys.argv[1:]
 token = os.environ.get("OSC7577_TOKEN", "")
 enc = lambda s: base64.b64encode(s.encode("utf-8", "surrogateescape")).decode()
@@ -34,7 +34,7 @@ signal.signal(signal.SIGUSR1, lambda *_: say("clear=1"))
 if how == "stay":
     signal.signal(signal.SIGHUP, signal.SIG_IGN)
 me = {"argv": rest, "cwd": os.getcwd(), "pid": os.getpid(), "parent": os.getppid(), "token": token,
-      "path": os.environ["PATH"], "ignored": [l.split()[1] for l in open("/proc/self/status") if l.startswith("SigIgn")][0]}
+      "path": os.environ["PATH"], "ignored": subprocess.run(["ps", "-o", "ignored=", "-p", str(os.getpid())], capture_output=True, text=True).stdout}
 if how == "elsewhere":
     wish(again, rest[0])
 elif how == "missing":
@@ -332,38 +332,6 @@ def wishes_are_private(bc):
     bc("run", "--bg", "--name", "words", "sh", "-c", "echo up; read x", "sh", launch)
     seen = until(lambda: bc.json("get", "words")["foreground"], "the look at the foreground")
     assert seen["argv"][-1] == "(private)", seen
-
-
-def wishes_stay_on_their_machine(bc):
-    """All bytes that a machine gives to another are kept here: no token, word or folder is in them, before and after the
-    program is started again."""
-    with harness.Bc() as far:
-        now = begin(far, "a", "secret")
-        with open(f"{far.root}/a.log.sent") as f:
-            sent = f.read()
-        hidden = [now["token"], "nobody-sees", "ancestors", "rearmed", "resume-", "7577;", sent.split(":mac=")[1].strip(),
-                  sent.split(":argv=")[1].split(":")[0]]
-        wire = f"{bc.root}/wire"
-        bc("machine", "add", "--name", "box", "--session", "e2e", "--via", script(bc, "tee", f'{far.via()} "$1" | tee -a {wire}\n'))
-        c = bc.client()
-
-        def look():
-            for words in [("get", "box/a", "--json"), ("ls", "--json", "--all"), ("read", "box/a", "--json"), ("events", "--timeout", "1")]:
-                bc(*words, code=None)
-            for method in ["terminal.get", "terminal.read", "terminal.label", "terminal.keep"]:
-                c.call(method, terminal="box/a")
-            c.call("terminal.list", on="box")
-
-        look()
-        lose(far)
-        started(far, "a", 2)
-        until(lambda: '"pid"' in bc("get", "box/a", "--json", code=None), "the line to come back")
-        look()
-        with open(wire, "rb") as f:
-            told = f.read().decode(errors="replace")
-        assert "app is up" in told, "the copy of the wire holds nothing"
-        for word in hidden:
-            assert word not in told, (word, told[max(0, told.find(word) - 200):][:400])
 
 
 def wishes_stay_on_their_machine(bc):

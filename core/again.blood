@@ -7,7 +7,9 @@ pub const TOKEN: str = "OSC7577_TOKEN"
 struct Restart { argv: Vec<str>, cwd: str, file: str }
 
 /// Whether what programs asked for can be kept safe in the state folder `dir`. Says why not.
-priv fn resumable(dir: str) -> bool needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+priv fn resumable(
+    dir: str,
+) -> bool needs { std.sys.Fs, std.os.Libc, std.sys.Process, bc.system.Sys } {
     let why = if bc.resume.user() is .None {
         "it needs a user without special rights"
     } else if !bc.resume.is_private(dir) { "others may use ${dir}" } else if bc.session.was_open(
@@ -21,7 +23,9 @@ priv fn resumable(dir: str) -> bool needs { std.sys.Fs, std.os.Libc, std.sys.Pro
 
 /// Asked before each use, because the folder may be opened while the core runs. Once open, it stays off: what was
 /// saved may be known or changed.
-priv fn resumes(mut c: Core) -> bool needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+priv fn resumes(
+    mut c: Core,
+) -> bool needs { std.sys.Fs, std.os.Libc, std.sys.Process, bc.system.Sys } {
     if !c.shelf.resumes { return false }
     if resumable(c.shelf.dir) { return true }
     c.shelf.resumes = false
@@ -40,7 +44,7 @@ priv fn stays_ended(id: u32, why: str) needs { std.os.Libc } {
 /// For a new first program: a token that no other had, so that old output says nothing about it.
 priv fn new_resume(mut c: Core) -> Option<
     bc.resume.Resume,
-> needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Random } {
+> needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Random, bc.system.Sys } {
     if !resumes(mut c) { return .None }
     try { Option<bc.resume.Resume>.Some(bc.resume.Resume.new()?) } catch {
         e => {
@@ -66,7 +70,7 @@ priv fn hear_reports(
     mut c: Core,
     i: u64,
     reports: Vec<(u64, std.bytes.Bytes)>,
-) needs { std.sys.Clock, std.sys.Fs, std.os.Libc, std.sys.Process } {
+) needs { std.sys.Clock, std.sys.Fs, std.os.Libc, std.sys.Process, bc.system.Sys } {
     let now_s = wall_ms() / 1000
     for (at, body) in reports {
         if c.terms[i].killed || !c.terms[i].up() { return }
@@ -101,7 +105,10 @@ priv fn hear_reports(
 priv fn has_room(size: u64, more: u64) -> bool { size + more <= MAX_WISHED }
 
 /// Drops what programs asked for that have ended by themselves.
-priv fn watch_owners(mut c: Core, i: u64) needs { std.sys.Clock, std.sys.Fs } {
+priv fn watch_owners(
+    mut c: Core,
+    i: u64,
+) needs { std.sys.Clock, std.sys.Fs, bc.system.Sys } {
     if c.stopping || c.terms[i].killed { return }
     let .Some(next) = c.terms[i].resume.clone() else { return }
     let (changed, waits) = next.watch(wall_ms())
@@ -116,7 +123,7 @@ priv fn watch_owners(mut c: Core, i: u64) needs { std.sys.Clock, std.sys.Fs } {
 /// `.None` when none asked, or when it still runs without its terminal.
 priv fn restart_of(mut c: Core, i: u64, shell: Vec<str>, cwd: str) -> Option<
     Restart,
-> needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Random, std.sys.Env } {
+> needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Random, std.sys.Env, bc.system.Sys } {
     if !resumes(mut c) { return .None }
     let .Some(r) = c.terms[i].resume.clone() else { return .None }
     let id = c.terms[i].id

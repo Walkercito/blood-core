@@ -14,7 +14,9 @@ const KEEPERS: Vec<(str, str)> = [
     ("/mise/installs/", "mise"),
 ]
 
-priv fn holder_now(l: Link, terms: [bc.term.Term]) -> Option<bc.api.Holder> needs { std.sys.Fs } {
+priv fn holder_now(l: Link, terms: [bc.term.Term]) -> Option<
+    bc.api.Holder,
+> needs { std.sys.Fs, bc.system.Sys } {
     let .Some(who) = l.who else { return .None }
     let live: u64 = 0
     for t in terms { if t.live() && l.ids.contains(t.id) { live += 1 } }
@@ -22,14 +24,20 @@ priv fn holder_now(l: Link, terms: [bc.term.Term]) -> Option<bc.api.Holder> need
         bc.api.Holder {
             pid: who.pid,
             instance: who.instance.clone(),
-            current: same_program("/proc/${who.pid}/exe", bc.child.SELF) ?? false,
+            current: runs_this(who.pid, false),
             terminals: live,
         },
     )
 }
 
+/// Whether `pid` runs this very program, or `unsure` when the system does not let it be read.
+fn runs_this(pid: u32, unsure: bool) -> bool needs { std.sys.Fs, bc.system.Sys } {
+    let .Some(file) = bc.system.program_of(pid) else { return false }
+    same_program(file, bc.system.own()) ?? unsure
+}
+
 /// A copy of the same program is the same: an update may put one in the place of the other.
-fn same_program(one: str, other: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn same_program(one: str, other: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
     let a = std.sys.Fs.open(one, .Read)?
     defer std.sys.Fs.close_quiet(move a)
     let b = std.sys.Fs.open(other, .Read)?
@@ -50,11 +58,8 @@ fn same_program(one: str, other: str) -> bool needs { std.sys.Fs } fails { std.s
 }
 
 /// Who brought this program and updates it, or nothing when `bc update` may.
-priv fn installed_by() -> Option<str> needs { std.sys.Fs, std.os.Libc } {
-    let path = std.sys.Fs.read_link(bc.child.SELF) catch {
-        std.sys.IoError { .. } => { return .None },
-    }
-    keeper_of(std.text.strip_suffix(path, DELETED) ?? path)
+priv fn installed_by() -> Option<str> needs { std.sys.Fs, std.os.Libc, bc.system.Sys } {
+    keeper_of(bc.system.own_file()?)
 }
 
 /// The same for the program at `path`.

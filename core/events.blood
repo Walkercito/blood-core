@@ -88,7 +88,7 @@ priv fn subscribe(
     mut c: Core,
     i: u64,
     a: bc.ask.Subscribe,
-) -> str needs { std.sys.Clock, std.sys.Fs } fails { bc.api.Refusal } {
+) -> str needs { std.sys.Clock, std.sys.Fs, bc.system.Sys } fails { bc.api.Refusal } {
     let near = c.clients[i].side != .Local
     let member = c.clients[i].side.member() is .Some(_)
     if member && !a.docs.is_empty() {

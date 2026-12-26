@@ -2,10 +2,15 @@
 #include "native.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <netinet/tcp.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef __APPLE__
+#include <sys/event.h>
+#else
 #include <sys/epoll.h>
+#endif
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -130,9 +135,21 @@ int32_t bq_tcp_seal(void *ptr, void *self, const uint8_t *relay, const uint8_t *
     return 0;
 }
 
+/// A socket that never blocks, that no other program inherits and that raises no SIGPIPE. Passes on -1.
+static int own_socket(int fd) {
+    if (fd < 0) return fd;
+    fcntl(fd, F_SETFL, O_NONBLOCK);
+    fcntl(fd, F_SETFD, FD_CLOEXEC);
+#ifdef SO_NOSIGPIPE
+    int on = 1;
+    setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof on);
+#endif
+    return fd;
+}
+
 void *bq_tcp_dial(const bq_addr *to) {
     struct sockaddr_in6 sa;
-    int fd = socket(AF_INET6, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0), off = 0;
+    int fd = own_socket(socket(AF_INET6, SOCK_STREAM, 0)), off = 0;
     if (fd < 0) return NULL;
     setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &off, sizeof off);
     bq_to_sockaddr(to, &sa);
@@ -149,7 +166,7 @@ void *bq_tcp_dial(const bq_addr *to) {
 int32_t bq_tcp_listen(int32_t udp) {
     struct sockaddr_in6 sa = {0};
     socklen_t len = sizeof sa;
-    int fd = socket(AF_INET6, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0), on = 1, off = 0;
+    int fd = own_socket(socket(AF_INET6, SOCK_STREAM, 0)), on = 1, off = 0;
     if (fd < 0) return -2;
     setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof on);
     setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &off, sizeof off);
@@ -165,7 +182,7 @@ int32_t bq_tcp_listen(int32_t udp) {
 void *bq_tcp_accept(int32_t listener, void *self, bq_addr *from, uint32_t *state) {
     struct sockaddr_in6 sa = {0};
     socklen_t len = sizeof sa;
-    int fd = accept4(listener, (struct sockaddr *)&sa, &len, SOCK_NONBLOCK | SOCK_CLOEXEC);
+    int fd = own_socket(accept(listener, (struct sockaddr *)&sa, &len));
     *state = 1;
     if (fd < 0) {
         if (errno == EAGAIN) *state = 0;
@@ -232,6 +249,30 @@ int64_t bq_tcp_send(void *ptr, const uint8_t *buf, size_t len) {
     return 0;
 }
 
+#ifdef __APPLE__
+int32_t bq_poll_new(void) {
+    int fd = kqueue();
+    if (fd >= 0) fcntl(fd, F_SETFD, FD_CLOEXEC);
+    return fd;
+}
+
+int32_t bq_poll_set(int32_t poll, int32_t fd, uint32_t token, uint32_t in, uint32_t out) {
+    void *data = (void *)(uintptr_t)token;
+    struct kevent e[2];
+    EV_SET(&e[0], fd, EVFILT_READ, EV_ADD | (in ? EV_ENABLE : EV_DISABLE), 0, 0, data);
+    EV_SET(&e[1], fd, EVFILT_WRITE, EV_ADD | (out ? EV_ENABLE : EV_DISABLE), 0, 0, data);
+    return kevent(poll, e, 2, NULL, 0, NULL);
+}
+
+/// One descriptor may come twice, once to read and once to write.
+uint32_t bq_poll_take(int32_t poll, uint32_t *tokens, size_t cap) {
+    static const struct timespec now;
+    struct kevent e[64];
+    int n = kevent(poll, NULL, 0, e, cap < 64 ? (int)cap : 64, &now);
+    for (int i = 0; i < n; i++) tokens[i] = (uint32_t)(uintptr_t)e[i].udata;
+    return n < 0 ? 0 : (uint32_t)n;
+}
+#else
 int32_t bq_poll_new(void) {
     return epoll_create1(EPOLL_CLOEXEC);
 }
@@ -249,6 +290,7 @@ uint32_t bq_poll_take(int32_t poll, uint32_t *tokens, size_t cap) {
     for (int i = 0; i < n; i++) tokens[i] = e[i].data.u32;
     return n < 0 ? 0 : (uint32_t)n;
 }
+#endif
 
 void bq_close(int32_t fd) {
     close(fd);

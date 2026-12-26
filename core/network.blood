@@ -125,9 +125,9 @@ priv fn fingerprint(key: bc.key.Key) -> str {
 }
 
 /// The own name of a new member: as asked, or what the computer is called, made to fit.
-priv fn own_name(asked: Option<str>) -> str needs { std.sys.Fs } {
+priv fn own_name(asked: Option<str>) -> str needs { std.sys.Fs, bc.system.Sys } {
     if asked is .Some(name) { return name.clone() }
-    let out = named_after(proc_line("sys/kernel/hostname"))
+    let out = named_after(bc.system.host())
     if bc.space.is_name(out) { out } else { "core" }
 }
 
@@ -176,7 +176,7 @@ priv fn take_room(
 priv fn network_new(
     mut c: Core,
     a: bc.ask.NetworkNew,
-) -> str needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.os.Libc, bc.native.Quic, std.sys.Env } fails { bc.api.Refusal } {
+) -> str needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.os.Libc, bc.native.Quic, std.sys.Env, bc.system.Sys } fails { bc.api.Refusal } {
     let port = number_of_port(a.port)?
     let recovery = key_of(a.recovery)?
     for r in 0..c.rooms.len() {
@@ -222,7 +222,7 @@ priv fn half_joined(c: Core, space: [u8; 32]) -> Option<str> needs { std.sys.Fs 
 priv fn network_join(
     mut c: Core,
     a: bc.ask.NetworkJoin,
-) -> str needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.os.Libc, bc.native.Quic, std.sys.Env } fails { bc.api.Refusal } {
+) -> str needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.os.Libc, bc.native.Quic, std.sys.Env, bc.system.Sys } fails { bc.api.Refusal } {
     let port = number_of_port(a.port)?
     let card = bc.space.read_card(a.invite) catch { why => fail in_words(why.code, why.message) }
     for r in 0..c.rooms.len() {

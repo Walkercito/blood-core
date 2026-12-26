@@ -86,7 +86,7 @@ test "a first program that was stopped with a signal of its own is not started a
 }
 
 test "a wish outlives its program for two seconds" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.sys.ProcSys, bc.system.Sys } {
         let r = fresh()
         r.note(asks(5, NOW), 100, wants(std.sys.Process.pid(), []))
         assert r.watch(NOW_MS) == (true, true) && r.watch(NOW_MS + 1999) == (false, true)
@@ -96,7 +96,7 @@ test "a wish outlives its program for two seconds" {
 }
 
 test "the wish of a program that runs stays" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.sys.ProcSys, bc.system.Sys } {
         let r = fresh()
         let me = std.sys.Process.pid()
         r.root = being(me)
@@ -106,7 +106,7 @@ test "the wish of a program that runs stays" {
 }
 
 test "only a program at or below the first one of its terminal can ask" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.sys.ProcSys, bc.system.Sys } {
         let me = std.sys.Process.pid()
         let .Here(life) = look(me) else {
             assert false

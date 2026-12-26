@@ -1,10 +1,19 @@
 #pragma once
+#ifdef __APPLE__
+/// Without it the headers of macOS hide `IPV6_PKTINFO`.
+#define __APPLE_USE_RFC_3542
+#endif
 #include <netinet/in.h>
 #include <stdint.h>
 
 #include <bc_pinned.h>
 #include <openssl/evp.h>
 #include <openssl/ssl.h>
+
+/// macOS has no flag for it: there each socket says it once, in `own_socket`.
+#ifndef MSG_NOSIGNAL
+#define MSG_NOSIGNAL 0
+#endif
 
 enum { KEY_LEN = 32 };
 

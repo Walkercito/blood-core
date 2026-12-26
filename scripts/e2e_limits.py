@@ -1,14 +1,13 @@
 """What bc does with too much, with nonsense and after a crash."""
 import json
 import os
-import re
 import signal
 import socket
 import sys
 import threading
 import time
 
-from harness import Client, cpu_s, descriptors, limit_descriptors, memory_mb, until
+from harness import Client, cpu_s, descriptors, limit_descriptors, linux_only, memory_mb, switches, until
 
 MB = 1024 * 1024
 SAVE_GAP_S = 0.5
@@ -150,6 +149,7 @@ def records_stay_loadable(bc):
     assert after == before
 
 
+@linux_only("nobody sets the limits of another process there")
 def no_descriptors_left(bc):
     first = bc.client()
     core, holder = bc.core(), bc.holder()
@@ -270,7 +270,7 @@ def finished_terminals_are_no_work(bc):
         c.send("terminal.run", argv=["seq", "2000"], wait=True)
     for _ in range(100):
         assert c.read()["result"]["exit_code"] == 0
-    sleeps = lambda: int(re.search(r"\nvoluntary\w+:\s+(\d+)", open(f"/proc/{bc.core()}/status").read())[1])
+    sleeps = lambda: switches(bc.core())
     before = sleeps()
     time.sleep(1.5)
     assert sleeps() - before < 50, sleeps() - before

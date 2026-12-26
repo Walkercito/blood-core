@@ -156,7 +156,7 @@ priv fn attach(
     mut c: Core,
     i: u64,
     a: bc.ask.Attach,
-) -> str needs { std.sys.Clock, std.sys.Fs } fails { bc.api.Refusal } {
+) -> str needs { std.sys.Clock, std.sys.Fs, bc.system.Sys } fails { bc.api.Refusal } {
     let t = named(c, a.terminal)?
     let size = bc.holder.Size { rows: a.rows, cols: a.cols }
     let told_sizes = a.resize_notifications && a.observe && !a.size_control
@@ -314,7 +314,7 @@ priv fn receive(
     i: u64,
     head: bc.frame.Head,
     payload: [u8],
-) -> bool needs { std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Fs, std.os.Libc, std.sys.ProcSys, std.sys.Net, std.sys.Random, std.sys.Unix, bc.native.Quic } {
+) -> bool needs { std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Fs, std.os.Libc, std.sys.ProcSys, std.sys.Net, std.sys.Random, std.sys.Unix, bc.native.Quic, bc.system.Sys } {
     let client = c.clients[i].id
     if head.channel == 0 {
         if head.kind != bc.wire.DATA { return false }

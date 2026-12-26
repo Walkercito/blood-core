@@ -18,8 +18,7 @@ pub fn main() -> u8 {
         pty.PtySys,
         bc.group.Sys,
         std.sys.ProcSys,
-        bc.pidfd.Sys,
-        bc.child.Linux,
+        bc.system.Sys,
     } {
         let args = bc.args.settled(std.os.args())
         std.sys.Process.ignore_sigpipe()
@@ -163,7 +162,7 @@ priv fn chosen(
 
 priv fn join(
     s: bc.session.Session,
-) needs { std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Poll, std.os.Libc, std.sys.Env, bc.pidfd.Sys, std.sys.ProcSys, bc.child.Linux, std.sys.Random, bc.native.Quic } fails { std.sys.IoError, bc.api.Refusal } {
+) needs { std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Poll, std.os.Libc, std.sys.Env, bc.system.Sys, std.sys.ProcSys, std.sys.Random, bc.native.Quic } fails { std.sys.IoError, bc.api.Refusal } {
     bc.join.run(bc.server.open(s)?)?
 }
 

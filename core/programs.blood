@@ -13,7 +13,7 @@ priv fn tell<T: std.Json>(mut c: Core, id: u32, kind: u8, what: T) {
 priv fn hear(
     mut c: Core,
     h: u64,
-) needs { std.sys.Clock, std.sys.Fs, std.os.Libc, std.sys.Process } fails { BadHolder } {
+) needs { std.sys.Clock, std.sys.Fs, std.os.Libc, std.sys.Process, bc.system.Sys } fails { BadHolder } {
     if h > 0 && !c.holders[0].met { return }
     let rx = std.bytes.Bytes.new()
     std.mem.swap(mut rx, mut c.holders[h].conn.rx)
@@ -58,7 +58,7 @@ priv fn learn(
     id: u32,
     kind: u8,
     payload: [u8],
-) needs { std.sys.Clock, std.sys.Fs, std.os.Libc, std.sys.Process } fails { std.json.Bad, BadHolder } {
+) needs { std.sys.Clock, std.sys.Fs, std.os.Libc, std.sys.Process, bc.system.Sys } fails { std.json.Bad, BadHolder } {
     if kind == bc.holder.WELCOME {
         let w = welcome(payload)?
         for held in w.terminals {
@@ -221,7 +221,7 @@ priv fn release(mut l: Link, id: u32) {
 priv fn lose_others(
     mut c: Core,
     reason: str,
-) needs { std.sys.Clock, std.os.Libc, std.sys.Fs, std.sys.Process } {
+) needs { std.sys.Clock, std.os.Libc, std.sys.Fs, std.sys.Process, bc.system.Sys } {
     draw_due(mut c)
     shed(mut c)
     let i: u64 = 0
@@ -257,7 +257,7 @@ priv fn meet(
     h: u64,
     id: u32,
     payload: [u8],
-) needs { std.sys.Clock, std.sys.Fs, std.os.Libc, std.sys.Process } fails { BadHolder } {
+) needs { std.sys.Clock, std.sys.Fs, std.os.Libc, std.sys.Process, bc.system.Sys } fails { BadHolder } {
     if payload.len() < 8 { fail BadHolder {} }
     let printed = std.bytes.load_u64_le(payload, 0)
     if printed > MAX_PRINTED { fail BadHolder {} }

@@ -35,7 +35,7 @@ struct Other { session: str, restarted: bool, why: Option<str> = .None, next: Op
 pub fn update(
     wish: Wish,
     s: bc.session.Session,
-) -> u8 needs { std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Stdio, std.sys.Poll, bc.pidfd.Sys, std.sys.ProcSys, bc.child.Linux, std.sys.Random, bc.native.Quic } fails { std.sys.IoError, bc.api.Refusal, bc.args.Misuse } {
+) -> u8 needs { std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Stdio, std.sys.Poll, bc.system.Sys, std.sys.ProcSys, std.sys.Random, bc.native.Quic } fails { std.sys.IoError, bc.api.Refusal, bc.args.Misuse } {
     let me = bc.server.program()?
     let target = Target { path: me.clone(), version: bc.api.VERSION.clone() }
     let now = target.version.clone()
@@ -113,7 +113,7 @@ pub fn update(
 priv fn replace(from: str, target: Target, me: str, wish: Wish, s: bc.session.Session) -> (
     str,
     bool,
-) needs { std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Poll, bc.pidfd.Sys, std.sys.ProcSys, bc.child.Linux, std.sys.Random, bc.native.Quic } fails { std.sys.IoError, bc.api.Refusal } {
+) needs { std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Poll, bc.system.Sys, std.sys.ProcSys, std.sys.Random, bc.native.Quic } fails { std.sys.IoError, bc.api.Refusal } {
     let bytes = std.sys.Fs.read_regular_bounded(from, MAX_PROGRAM)?
     let folder = std.path.parent(target.path) ?? "/"
     let only = std.sys.Fs.open(folder, .Read)?
@@ -176,7 +176,9 @@ priv fn replace(from: str, target: Target, me: str, wish: Wish, s: bc.session.Se
 }
 
 /// Removes what an update left that was killed.
-priv fn tidy(folder: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+priv fn tidy(
+    folder: str,
+) needs { std.sys.Fs, std.sys.Process, std.sys.ProcSys, bc.system.Sys } fails { std.sys.IoError } {
     for one in std.sys.Fs.list(folder)? {
         let rest = std.text.strip_prefix(one.name, COPY) catch {
             std.NotFound { .. } => { continue },
@@ -190,11 +192,8 @@ priv fn tidy(folder: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.
     }
 }
 
-priv fn runs(pid: u32) -> bool needs { std.sys.Fs } {
-    try {
-        let _ = std.sys.Fs.lstat("/proc/${pid}")?
-        true
-    } catch { std.sys.IoError { .. } => false }
+priv fn runs(pid: u32) -> bool needs { std.sys.Fs, std.sys.ProcSys, bc.system.Sys } {
+    !bc.system.is_gone(pid)
 }
 
 /// Whether the core of `s` runs a program that was at `me` before. A core from another place is another
@@ -202,9 +201,9 @@ priv fn runs(pid: u32) -> bool needs { std.sys.Fs } {
 priv fn outdated(
     s: bc.session.Session,
     me: str,
-) -> bool needs { std.sys.Net, std.sys.Unix, std.sys.Fs, std.sys.Clock, bc.native.Quic, std.os.Libc } {
+) -> bool needs { std.sys.Net, std.sys.Unix, std.sys.Fs, std.sys.Clock, bc.native.Quic, std.os.Libc, bc.system.Sys } {
     let .Some(core) = running(s) else { return false }
-    (std.sys.Fs.read_link("/proc/${core.pid}/exe") ?? "") == "${me} (deleted)"
+    bc.system.is_replaced(core.pid, me)
 }
 
 priv fn running(s: bc.session.Session) -> Option<
@@ -245,7 +244,7 @@ priv fn target_of(
     from: str,
     me: str,
     s: bc.session.Session,
-) -> Target needs { std.sys.Net, std.sys.Unix, std.sys.Fs, std.sys.Clock, bc.native.Quic, std.os.Libc, std.sys.Process, std.sys.Env } fails { std.sys.IoError, bc.api.Refusal } {
+) -> Target needs { std.sys.Net, std.sys.Unix, std.sys.Fs, std.sys.Clock, bc.native.Quic, std.os.Libc, std.sys.Process, std.sys.Env, bc.system.Sys } fails { std.sys.IoError, bc.api.Refusal } {
     let target = if std.sys.Fs.resolve(from)? != me {
         Target { path: me.clone(), version: bc.api.VERSION.clone() }
     } else if installed(s, me) is .Some(other) { other } else {
@@ -276,9 +275,11 @@ priv fn installed(
     me: str,
 ) -> Option<
     Target,
-> needs { std.sys.Net, std.sys.Unix, std.sys.Fs, std.sys.Clock, bc.native.Quic, std.os.Libc, std.sys.Process, std.sys.Env } {
+> needs { std.sys.Net, std.sys.Unix, std.sys.Fs, std.sys.Clock, bc.native.Quic, std.os.Libc, std.sys.Process, std.sys.Env, bc.system.Sys } {
     let places: Vec<str> = []
-    if running(s) is .Some(core) { places.push("/proc/${core.pid}/exe") }
+    if running(s) is .Some(core) && bc.system.program_of(core.pid) is .Some(file) {
+        places.push(file)
+    }
     if std.sys.Env.var("HOME") is .Some(home) { places.push("${home}/${bc.reach.PLACE}") }
     for one in places {
         try {
@@ -326,7 +327,7 @@ priv fn version_of(
 /// an answer counts, and one that goes away in that moment has the reason in its log: the next start reads it.
 priv fn trouble(s: bc.session.Session) -> Option<
     str,
-> needs { std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Process, std.sys.Fs, std.os.Libc, std.sys.Env, std.sys.Poll, bc.pidfd.Sys, std.sys.ProcSys, bc.child.Linux, std.sys.Random, bc.native.Quic } {
+> needs { std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Process, std.sys.Fs, std.os.Libc, std.sys.Env, std.sys.Poll, bc.system.Sys, std.sys.ProcSys, std.sys.Random, bc.native.Quic } {
     let before = bc.server.room(s.log) ?? std.u64.MAX
     try {
         bc.cli.renewed(s, false)?

@@ -5,7 +5,8 @@ import signal
 import subprocess
 import time
 
-from harness import BC, alive, proc, until
+from guard import everything, proc, program
+from harness import BC, alive, linux_only, until
 
 DEAF = """
 import os, signal, time
@@ -158,7 +159,7 @@ def the_holder_brings_back_its_core(bc):
         new = until(lambda: next((p for p in bc.processes() if proc(p, "cmdline") == f"{BC}\0core\0{bc.run}/core.sock\0"), None), "a core")
         assert new != core and bc.core() == new
     assert log(bc).count("starting one") == 2, log(bc)
-    kids = [p for p in map(int, filter(str.isdigit, os.listdir("/proc"))) if stat(p)[1] == str(holder)]
+    kids = [p for p in everything() if stat(p)[1] == str(holder)]
     until(lambda: not [p for p in kids if stat(p)[0] == "Z"], "no zombie")
     bc("send", "x", "hello")
     bc.reads("x", "hello\nhello")
@@ -180,7 +181,7 @@ def a_core_comes_back_from_the_file_that_took_its_place(bc):
         os.kill(core, signal.SIGKILL)
         until(lambda: not alive(core), "the core to go")
         core = until(lambda: next((p for p in bc.processes() if proc(p, "cmdline").endswith(f"\0core\0{bc.run}/core.sock\0")), None), "a core")
-        assert os.readlink(f"/proc/{core}/exe") == bc.bin
+        assert program(core) == os.path.realpath(bc.bin)
         until(lambda: bc.json("get", name)["state"] == "live", "the program")
 
 
@@ -210,6 +211,7 @@ def a_holder_of_another_place_starts_no_core(bc):
         held.wait()
 
 
+@linux_only("it does not tell the limits of another process")
 def many_files_may_be_open(bc):
     low = subprocess.run(["sh", "-c", f"ulimit -Sn 256; exec {BC} server start"], env=bc.env, capture_output=True)
     assert low.returncode == 0, low

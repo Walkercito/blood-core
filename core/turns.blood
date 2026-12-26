@@ -37,7 +37,7 @@ priv fn printed(
     mut c: Core,
     i: u64,
     output: [u8],
-) needs { std.sys.Clock, std.sys.Fs, std.os.Libc, std.sys.Process } {
+) needs { std.sys.Clock, std.sys.Fs, std.os.Libc, std.sys.Process, bc.system.Sys } {
     let at = if c.behind || c.draws_from > std.sys.Clock.now() { 0 } else {
         draw_some(mut c, i, output, draws_by(mut c))
     }
@@ -58,7 +58,7 @@ priv fn hold(mut c: Core, i: u64) {
 /// Gives each terminal that is behind its turn, and starts the next time with the one after the last.
 priv fn draw_due(
     mut c: Core,
-) needs { std.sys.Clock, std.sys.Fs, std.os.Libc, std.sys.Process } {
+) needs { std.sys.Clock, std.sys.Fs, std.os.Libc, std.sys.Process, bc.system.Sys } {
     if c.behind && std.sys.Clock.now() >= c.draws_from { draw_waiting(mut c) }
     if c.draws_by == 0 { return }
     let now = std.sys.Clock.now()
@@ -67,7 +67,7 @@ priv fn draw_due(
 
 priv fn draw_waiting(
     mut c: Core,
-) needs { std.sys.Clock, std.sys.Fs, std.os.Libc, std.sys.Process } {
+) needs { std.sys.Clock, std.sys.Fs, std.os.Libc, std.sys.Process, bc.system.Sys } {
     let waiting: u64 = 0
     for t in c.terms { if t.behind() { waiting += 1 } }
     let by = draws_by(mut c)
@@ -88,7 +88,7 @@ priv fn catch_up(
     mut c: Core,
     i: u64,
     by: u64,
-) needs { std.sys.Clock, std.sys.Fs, std.os.Libc, std.sys.Process } {
+) needs { std.sys.Clock, std.sys.Fs, std.os.Libc, std.sys.Process, bc.system.Sys } {
     let output = std.bytes.Bytes.new()
     std.mem.swap(mut output, mut c.terms[i].coming)
     let at = draw_some(mut c, i, output.view_of(), by)
@@ -126,7 +126,7 @@ priv fn draw_some(
     i: u64,
     output: [u8],
     by: u64,
-) -> u64 needs { std.sys.Clock, std.sys.Fs, std.os.Libc, std.sys.Process } {
+) -> u64 needs { std.sys.Clock, std.sys.Fs, std.os.Libc, std.sys.Process, bc.system.Sys } {
     let now = std.sys.Clock.now()
     if now >= by || output.is_empty() && !c.terms[i].repeats() { return 0 }
     c.terms[i].size_reports = size_reports(c, c.terms[i].id)

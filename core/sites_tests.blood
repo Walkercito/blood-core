@@ -30,7 +30,7 @@ priv fn rights(gets: bc.space.Level, gives: bc.space.Level) -> bc.space.Rights {
 /// Two cores in the space `work`: `one`, its admin, and `two`, a member with `has`.
 fn Sites.two(
     has: bc.space.Rights,
-) -> Sites needs { std.sys.Host, bc.native.Quic, std.os.Libc, std.sys.ProcSys, pty.PtySys } fails { std.sys.IoError, bc.space.Refusal, Late, std.os.Errno } {
+) -> Sites needs { std.sys.Host, bc.native.Quic, std.os.Libc, std.sys.ProcSys, pty.PtySys, bc.system.Sys } fails { std.sys.IoError, bc.space.Refusal, Late, std.os.Errno } {
     let home = std.r#test.TempDir.new_in(SHORT, "bc")?
     errdefer std.r#test.TempDir.close_quiet(move home)
     let dirs = ["${home.path()}/one", "${home.path()}/two"]
@@ -55,7 +55,7 @@ fn Sites.close(
 
 fn Site.open(
     dir: str,
-) -> Site needs { std.sys.Host, bc.native.Quic, std.os.Libc, std.sys.ProcSys, pty.PtySys } fails { std.sys.IoError, std.os.Errno } {
+) -> Site needs { std.sys.Host, bc.native.Quic, std.os.Libc, std.sys.ProcSys, pty.PtySys, bc.system.Sys } fails { std.sys.IoError, std.os.Errno } {
     let hold = bc.holder.Holder.open(bc.local.listen("${dir}/h")?)?
     errdefer bc.holder.Holder.close(move hold)
     let core = Core.open(
@@ -130,7 +130,7 @@ priv fn found_and_join(
 /// Every core and holder makes one turn.
 fn Sites.turn(
     mut s: Sites,
-) needs { bc.group.Sys, std.sys.Host, bc.native.Quic, std.os.Libc, std.sys.ProcSys, pty.PtySys, bc.pidfd.Sys, bc.child.Linux } fails { std.sys.IoError, BadHolder } {
+) needs { bc.group.Sys, std.sys.Host, bc.native.Quic, std.os.Libc, std.sys.ProcSys, pty.PtySys, bc.system.Sys } fails { std.sys.IoError, BadHolder } {
     for i in 0..s.all.len() {
         s.all[i].me.flush()
         s.all[i].core.step(.Some(TURN_NS))?
@@ -146,7 +146,7 @@ fn Sites.ask(
     i: u64,
     method: str,
     params: str,
-) -> str needs { bc.group.Sys, std.sys.Host, bc.native.Quic, std.os.Libc, std.sys.ProcSys, pty.PtySys, bc.pidfd.Sys, bc.child.Linux } fails { std.sys.IoError, BadHolder } {
+) -> str needs { bc.group.Sys, std.sys.Host, bc.native.Quic, std.os.Libc, std.sys.ProcSys, pty.PtySys, bc.system.Sys } fails { std.sys.IoError, BadHolder } {
     s.all[i].me.tx.push_str("{\"id\":1,\"method\":\"${method}\",\"params\":${params}}\n")
     let end = std.sys.Clock.now() + LONG_NS
     while std.sys.Clock.now() < end {
@@ -173,7 +173,7 @@ fn Sites.until(
     mut s: Sites,
     i: u64,
     want: |Core| -> bool,
-) -> bool needs { bc.group.Sys, std.sys.Host, bc.native.Quic, std.os.Libc, std.sys.ProcSys, pty.PtySys, bc.pidfd.Sys, bc.child.Linux } fails { std.sys.IoError, BadHolder } {
+) -> bool needs { bc.group.Sys, std.sys.Host, bc.native.Quic, std.os.Libc, std.sys.ProcSys, pty.PtySys, bc.system.Sys } fails { std.sys.IoError, BadHolder } {
     let end = std.sys.Clock.now() + LONG_NS
     while std.sys.Clock.now() < end {
         if want(s.all[i].core) { return true }
@@ -202,7 +202,7 @@ fn Sites.told(s: Sites) -> str {
 /// Both see each other as a machine that is connected; else what they see.
 fn Sites.meet(
     mut s: Sites,
-) -> str needs { bc.group.Sys, std.sys.Host, bc.native.Quic, std.os.Libc, std.sys.ProcSys, pty.PtySys, bc.pidfd.Sys, bc.child.Linux } fails { std.sys.IoError, BadHolder } {
+) -> str needs { bc.group.Sys, std.sys.Host, bc.native.Quic, std.os.Libc, std.sys.ProcSys, pty.PtySys, bc.system.Sys } fails { std.sys.IoError, BadHolder } {
     let met = s.until(0, |c| state_of(c, "two") == "connected")?
         && s.until(1, |c| state_of(c, "one") == "connected")?
     if met { "connected" } else { s.told() }
@@ -221,7 +221,7 @@ fn Sites.press(
     from: Origin,
     method: str,
     params: str,
-) -> u64 needs { std.sys.Host, bc.native.Quic, std.os.Libc, std.sys.ProcSys, pty.PtySys, bc.pidfd.Sys, bc.child.Linux } {
+) -> u64 needs { std.sys.Host, bc.native.Quic, std.os.Libc, std.sys.ProcSys, pty.PtySys, bc.system.Sys } {
     admit(mut s.all[0].core, bc.conn.Conn.carried(), .Member(from), .None)
     let id = s.all[0].core.clients[s.all[0].core.clients.len() - 1].id
     s.press_more(id, method, params)
@@ -234,7 +234,7 @@ fn Sites.press_more(
     id: u64,
     method: str,
     params: str,
-) needs { std.sys.Host, bc.native.Quic, std.os.Libc, std.sys.ProcSys, pty.PtySys, bc.pidfd.Sys, bc.child.Linux } {
+) needs { std.sys.Host, bc.native.Quic, std.os.Libc, std.sys.ProcSys, pty.PtySys, bc.system.Sys } {
     let .Some(i) = seat(s.all[0].core, id) else { return }
     s.all[0].core.clients[i].conn.rx.push_str(
         "{\"id\":1,\"method\":\"${method}\",\"params\":${params}}\n",
@@ -254,7 +254,7 @@ fn Sites.pressed(mut s: Sites, id: u64) -> str {
 fn Sites.answer_to(
     mut s: Sites,
     id: u64,
-) -> str needs { bc.group.Sys, std.sys.Host, bc.native.Quic, std.os.Libc, std.sys.ProcSys, pty.PtySys, bc.pidfd.Sys, bc.child.Linux } fails { std.sys.IoError, BadHolder } {
+) -> str needs { bc.group.Sys, std.sys.Host, bc.native.Quic, std.os.Libc, std.sys.ProcSys, pty.PtySys, bc.system.Sys } fails { std.sys.IoError, BadHolder } {
     let end = std.sys.Clock.now() + LONG_NS
     while std.sys.Clock.now() < end {
         let said = s.pressed(id)
@@ -301,7 +301,7 @@ fn Sites.push(
     channel: u32,
     kind: u8,
     payload: [u8],
-) -> bool needs { std.sys.Host, bc.native.Quic, std.os.Libc, std.sys.ProcSys, pty.PtySys, bc.pidfd.Sys, bc.child.Linux } {
+) -> bool needs { std.sys.Host, bc.native.Quic, std.os.Libc, std.sys.ProcSys, pty.PtySys, bc.system.Sys } {
     let .Some(i) = seat(s.all[0].core, id) else { return false }
     bc.frame.push(mut s.all[0].core.clients[i].conn.rx, channel, kind, payload)
     serve(mut s.all[0].core, i)
@@ -321,7 +321,7 @@ fn Sites.open(
     mut s: Sites,
     id: u64,
     params: str,
-) -> str needs { std.sys.Host, bc.native.Quic, std.os.Libc, std.sys.ProcSys, pty.PtySys, bc.pidfd.Sys, bc.child.Linux } {
+) -> str needs { std.sys.Host, bc.native.Quic, std.os.Libc, std.sys.ProcSys, pty.PtySys, bc.system.Sys } {
     let _ = s.push(
         id,
         0,
@@ -339,7 +339,7 @@ fn Sites.reads_until(
     mut s: Sites,
     id: u64,
     want: str,
-) -> bool needs { bc.group.Sys, std.sys.Host, bc.native.Quic, std.os.Libc, std.sys.ProcSys, pty.PtySys, bc.pidfd.Sys, bc.child.Linux } fails { std.sys.IoError, BadHolder } {
+) -> bool needs { bc.group.Sys, std.sys.Host, bc.native.Quic, std.os.Libc, std.sys.ProcSys, pty.PtySys, bc.system.Sys } fails { std.sys.IoError, BadHolder } {
     let end = std.sys.Clock.now() + LONG_NS
     let said = ""
     while std.sys.Clock.now() < end {
@@ -356,7 +356,7 @@ fn Sites.reads_until(
 fn Sites.fill_places(
     mut s: Sites,
     id: u64,
-) -> u64 needs { std.sys.Host, bc.native.Quic, std.os.Libc, std.sys.ProcSys, pty.PtySys, bc.pidfd.Sys, bc.child.Linux } {
+) -> u64 needs { std.sys.Host, bc.native.Quic, std.os.Libc, std.sys.ProcSys, pty.PtySys, bc.system.Sys } {
     let had = s.all[0].core.transfers.len()
     for k in 10..26 {
         s.press_more(
@@ -371,7 +371,7 @@ fn Sites.fill_places(
 fn Sites.enter(
     mut s: Sites,
     side: Side,
-) -> u64 needs { std.sys.Host, bc.native.Quic, std.os.Libc, std.sys.ProcSys, pty.PtySys, bc.pidfd.Sys, bc.child.Linux } {
+) -> u64 needs { std.sys.Host, bc.native.Quic, std.os.Libc, std.sys.ProcSys, pty.PtySys, bc.system.Sys } {
     admit(mut s.all[0].core, bc.conn.Conn.carried(), side, .None)
     s.all[0].core.clients[s.all[0].core.clients.len() - 1].id
 }

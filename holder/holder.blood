@@ -86,7 +86,7 @@ pub fn Holder.open(
 pub fn Holder.step(
     mut h: Holder,
     timeout_ns: Option<u64>,
-) -> bool needs { std.sys.Poll, std.sys.Net, std.sys.Clock, pty.PtySys, std.os.Libc, bc.pidfd.Sys, bc.group.Sys, std.sys.ProcSys, bc.native.Quic } fails { std.sys.IoError } {
+) -> bool needs { std.sys.Poll, std.sys.Net, std.sys.Clock, pty.PtySys, std.os.Libc, bc.system.Sys, bc.group.Sys, std.sys.ProcSys, bc.native.Quic } fails { std.sys.IoError } {
     settle(mut h)?
     let wait = nearest(h, timeout_ns, std.sys.Clock.now())
     std.sys.Poll.wait(mut h.poller, mut h.events, wait)?
@@ -183,7 +183,7 @@ priv fn drop_core(mut h: Holder) needs { std.sys.Poll, std.sys.Net } {
 /// Reads and obeys the core's frames. A core that breaks the protocol is dropped, not trusted further.
 priv fn hear(
     mut h: Holder,
-) needs { std.sys.Poll, std.sys.Net, pty.PtySys, std.os.Libc, bc.pidfd.Sys, bc.group.Sys, std.sys.ProcSys } {
+) needs { std.sys.Poll, std.sys.Net, pty.PtySys, std.os.Libc, bc.system.Sys, bc.group.Sys, std.sys.ProcSys } {
     if h.core.is_empty() { return }
     let open = h.core[0].fill()
     let rx = std.bytes.Bytes.new()
@@ -209,7 +209,7 @@ priv fn obey(
     id: u32,
     kind: u8,
     payload: [u8],
-) needs { std.sys.Poll, std.sys.Net, pty.PtySys, std.os.Libc, bc.pidfd.Sys, bc.group.Sys, std.sys.ProcSys } fails { std.json.Bad, bc.frame.TooLong } {
+) needs { std.sys.Poll, std.sys.Net, pty.PtySys, std.os.Libc, bc.system.Sys, bc.group.Sys, std.sys.ProcSys } fails { std.json.Bad, bc.frame.TooLong } {
     match kind {
         SPAWN => {
             let ask = std.json.decode_bytes<Spawn>(payload)?
@@ -287,7 +287,7 @@ priv fn spawn(
     mut h: Holder,
     id: u32,
     ask: Spawn,
-) -> u32 needs { std.sys.Poll, std.sys.Net, pty.PtySys, std.os.Libc, bc.pidfd.Sys } fails { std.sys.IoError } {
+) -> u32 needs { std.sys.Poll, std.sys.Net, pty.PtySys, std.os.Libc, bc.system.Sys } fails { std.sys.IoError } {
     let env: Vec<(str, str)> = []
     for v in ask.env { env.push((v.name.clone(), v.value.clone())) }
     let options = pty.SpawnOptions {
@@ -300,7 +300,7 @@ priv fn spawn(
     let fd = child.wait_handle().as_raw_fd() ?? -1
     let exit = try {
         std.os.fcntl_nonblocking(fd, true)?
-        std.os.from_raw(bc.pidfd.open(pid)?)
+        bc.system.exit_of(pid)?
     } catch {
         std.os.Errno { code } => {
             pty.Pty.kill_and_close(move child)

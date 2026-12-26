@@ -32,7 +32,7 @@ pub struct AlreadyRunning { socket: str }
 /// one gets its place as an argument, because the settings can name another by now.
 pub fn run(
     s: bc.session.Session,
-) needs { std.sys.Poll, std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, std.sys.ProcSys, bc.pidfd.Sys, bc.child.Linux, std.sys.Random, std.sys.Signals, bc.native.Quic } fails { std.sys.IoError, std.os.Errno, AlreadyRunning, bc.core.BadHolder, bc.api.Refusal } {
+) needs { std.sys.Poll, std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, std.sys.ProcSys, bc.system.Sys, std.sys.Random, std.sys.Signals, bc.native.Quic } fails { std.sys.IoError, std.os.Errno, AlreadyRunning, bc.core.BadHolder, bc.api.Refusal } {
     if serve(s)? is .Some(next) {
         let words: Vec<str> = ["core", s.core.clone()]
         let env = next.env ?? inherited()
@@ -56,7 +56,7 @@ priv fn forget_runs(why: str) -> std.sys.StdinMode needs { std.os.Libc } {
 /// The socket goes before the last save, which may take a while: a client that comes then shall find the next core.
 priv fn serve(s: bc.session.Session) -> Option<
     bc.core.Successor,
-> needs { std.sys.Poll, std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, std.sys.ProcSys, bc.pidfd.Sys, bc.child.Linux, std.sys.Random, std.sys.Signals, bc.native.Quic } fails { std.sys.IoError, std.os.Errno, AlreadyRunning, bc.core.BadHolder, bc.api.Refusal } {
+> needs { std.sys.Poll, std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, std.sys.ProcSys, bc.system.Sys, std.sys.Random, std.sys.Signals, bc.native.Quic } fails { std.sys.IoError, std.os.Errno, AlreadyRunning, bc.core.BadHolder, bc.api.Refusal } {
     bc.child.raise_files()
     bc.child.spare_nothing()
     let owner = bc.session.private_file(s.owner)?
@@ -113,7 +113,7 @@ priv fn set_aside(
     s: bc.session.Session,
 ) -> Vec<
     (str, bc.conn.Conn),
-> from {} needs { bc.native.Quic, std.sys.Clock, std.sys.Unix, std.sys.Fs, std.sys.Net, std.os.Libc } fails { bc.core.BadHolder } {
+> from {} needs { bc.native.Quic, std.sys.Clock, std.sys.Unix, std.sys.Fs, std.sys.Net, std.os.Libc, bc.system.Sys } fails { bc.core.BadHolder } {
     let older: Vec<(str, bc.conn.Conn)> = []
     errdefer let_go(move older)
     for path in aside(s) {
@@ -123,11 +123,10 @@ priv fn set_aside(
         }
     }
     let .Some(fd) = knock(s.holder) else { return older }
-    if bc.core.who_holds(fd) is .Some(who)
-        && !(bc.core.same_program("/proc/${who.pid}/exe", bc.child.SELF) ?? true) {
+    if bc.core.who_holds(fd) is .Some(who) && !bc.core.runs_this(who.pid, true) {
         let conn = greeted(move fd)?
         let path = "${bc.session.beside(s.core, ASIDE)}${who.pid}${SOCKET}"
-        let moved = path.len() <= bc.session.MAX_SOCKET
+        let moved = path.len() <= bc.system.max_socket()
             && try {
                 std.sys.Fs.rename(s.holder, path)?
                 true
@@ -231,7 +230,7 @@ pub fn wait_for(
 /// A new holder in the place of one that nobody can reach would leave its programs alone for ever.
 priv fn reach_holder(
     s: bc.session.Session,
-) -> std.os.Fd from {} needs { std.sys.Unix, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Env, std.os.Libc, std.sys.Net, bc.native.Quic, std.sys.Random } fails { std.sys.IoError, bc.api.Refusal } {
+) -> std.os.Fd from {} needs { std.sys.Unix, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Env, std.os.Libc, std.sys.Net, bc.native.Quic, std.sys.Random, bc.system.Sys } fails { std.sys.IoError, bc.api.Refusal } {
     if bc.local.spoiled(s.holder) {
         fail bc.api.refuse(
             "unavailable",
@@ -244,7 +243,7 @@ priv fn reach_holder(
 /// The core of `s`, for a command or an app that needs one. One that has to start gets the environment of a login.
 pub fn open(
     s: bc.session.Session,
-) -> std.os.Fd from {} needs { std.sys.Unix, std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Poll, std.sys.Env, bc.pidfd.Sys, std.sys.ProcSys, std.sys.Net, bc.child.Linux, std.sys.Random, bc.native.Quic } fails { std.sys.IoError, bc.api.Refusal } {
+) -> std.os.Fd from {} needs { std.sys.Unix, std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Poll, std.sys.Env, bc.system.Sys, std.sys.ProcSys, std.sys.Net, std.sys.Random, bc.native.Quic } fails { std.sys.IoError, bc.api.Refusal } {
     if knock(s.core) is .Some(fd) { return move fd }
     bc.owner.agree(s)?
     outside_capture()?
@@ -254,7 +253,7 @@ pub fn open(
 /// The core of `s`, for who starts it on purpose: one that has to start gets the environment of the caller.
 pub fn start(
     s: bc.session.Session,
-) -> std.os.Fd from {} needs { std.sys.Unix, std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Poll, std.sys.Env, bc.pidfd.Sys, std.sys.ProcSys, std.sys.Net, bc.child.Linux, std.sys.Random, bc.native.Quic } fails { std.sys.IoError, bc.api.Refusal } {
+) -> std.os.Fd from {} needs { std.sys.Unix, std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Poll, std.sys.Env, bc.system.Sys, std.sys.ProcSys, std.sys.Net, std.sys.Random, bc.native.Quic } fails { std.sys.IoError, bc.api.Refusal } {
     if knock(s.core) is .Some(fd) { return move fd }
     bc.owner.agree(s)?
     outside_capture()?
@@ -268,7 +267,7 @@ pub fn start(
 priv fn begun(
     s: bc.session.Session,
     env: Vec<str>,
-) -> std.os.Fd from {} needs { std.os.Libc, std.sys.Clock, std.sys.Unix, std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Env, bc.native.Quic } fails { std.sys.IoError, bc.api.Refusal } {
+) -> std.os.Fd from {} needs { std.os.Libc, std.sys.Clock, std.sys.Unix, std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Env, bc.native.Quic, bc.system.Sys } fails { std.sys.IoError, bc.api.Refusal } {
     reach(s, s.core, ["core", s.core.clone()], env) catch {
         e => {
             bc.owner.agree(s)?
@@ -279,26 +278,29 @@ priv fn begun(
 
 /// Whether this process started the core at `fd`. Another start can win, and brings its own environment. False also
 /// for a service, which is a child of systemd.
-pub fn is_ours(fd: std.os.Fd) -> bool needs { std.sys.Fs, std.sys.Process, std.os.Libc } {
-    let peer = std.os.unix_peer(fd) catch { std.os.Errno { .. } => { return false } }
-    let .Some(pid) = peer.pid() else { return false }
-    let .Here(core) = bc.resume.look(pid.to_u32()) else { return false }
+pub fn is_ours(
+    fd: std.os.Fd,
+) -> bool needs { std.sys.Fs, std.sys.Process, std.os.Libc, bc.system.Sys } {
+    let .Some(pid) = bc.system.peer_of(fd) else { return false }
+    let .Here(core) = bc.resume.look(pid) else { return false }
     core.parent == std.sys.Process.pid()
 }
 
 /// Whether `pid` answers at `fd`. A program that lost its place to another still waits for it, and would start again
 /// after a stop, when nobody asks for it any more. One that cannot be named may be ours, so it counts as ours, and
 /// so does the child of `pid`: a program around bc may have to put things back when its bc ends.
-priv fn is_from(fd: std.os.Fd, pid: u32) -> bool needs { std.os.Libc, std.sys.Fs } {
-    let peer = std.os.unix_peer(fd) catch { std.os.Errno { .. } => { return true } }
-    let .Some(other) = peer.pid() else { return true }
-    if other.to_u32() == pid { return true }
-    let .Here(core) = bc.resume.look(other.to_u32()) else { return true }
+priv fn is_from(
+    fd: std.os.Fd,
+    pid: u32,
+) -> bool needs { std.os.Libc, std.sys.Fs, bc.system.Sys } {
+    let .Some(other) = bc.system.peer_of(fd) else { return true }
+    if other == pid { return true }
+    let .Here(core) = bc.resume.look(other) else { return true }
     core.parent == pid
 }
 
 /// A startup file that needs a core would wait for the one that waits for this file.
-priv fn outside_capture() needs { std.sys.Env, std.sys.Fs } fails { bc.api.Refusal } {
+priv fn outside_capture() needs { std.sys.Env, std.sys.Fs, bc.system.Sys } fails { bc.api.Refusal } {
     if !bc.login.capturing() { return }
     fail bc.api.advise(
         "unavailable",
@@ -323,7 +325,7 @@ priv fn reach(
     path: str,
     args: [str],
     env: Vec<str>,
-) -> std.os.Fd from {} needs { std.sys.Unix, std.sys.Clock, std.sys.Process, std.sys.Fs, std.os.Libc, std.sys.Random, std.sys.Env, std.sys.Net, bc.native.Quic } fails { std.sys.IoError, bc.api.Refusal } {
+) -> std.os.Fd from {} needs { std.sys.Unix, std.sys.Clock, std.sys.Process, std.sys.Fs, std.os.Libc, std.sys.Random, std.sys.Env, std.sys.Net, bc.native.Quic, bc.system.Sys } fails { std.sys.IoError, bc.api.Refusal } {
     if knock(path) is .Some(fd) { return move fd }
     let shut: Option<std.sys.IoError> = .None
     let before = room(s.log) catch {
@@ -359,7 +361,9 @@ priv fn served(
     args: [str],
     env: Vec<str>,
     input: Option<str>,
-) -> Option<str> needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Random, std.os.Libc } {
+) -> Option<
+    str,
+> needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Random, std.os.Libc, bc.system.Sys } {
     if !bc.core.as_service(s.config) { return .None }
     let .Some(manager) = bc.manager.find(s.log) else {
         bc.login.note(s.log, "there is no systemd of this user, so the ${args[0]} starts without")

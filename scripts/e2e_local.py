@@ -11,7 +11,7 @@ import struct
 import subprocess
 import time
 
-from harness import BC, Bc, alive, cpu_s, until
+from harness import BC, Bc, alive, cpu_s, linux_only, until
 
 SERVER, CLIENT = b"herdr-local-tcp/1 server\0", b"herdr-local-tcp/1 client\0"
 STATUS = b'{"id":1,"method":"server.status","params":{}}\n'
@@ -136,7 +136,7 @@ def terminals_live_over_tcp(a):
 
 
 # A sandbox as some agents have it: socket(AF_UNIX) is refused, everything else goes on.
-SOCKET = {"x86_64": 41, "aarch64": 198}[platform.machine()]
+SOCKET = {"x86_64": 41, "aarch64": 198}.get(platform.machine())
 ALLOW, REFUSE = 0x7FFF0000, 0x00050000 | 1
 RULES = [(0x20, 0, 0, 0), (0x15, 0, 3, SOCKET), (0x20, 0, 0, 16), (0x15, 0, 1, socket.AF_UNIX),
          (0x06, 0, 0, REFUSE), (0x06, 0, 0, ALLOW)]
@@ -150,6 +150,7 @@ def no_unix_sockets():
     assert libc.prctl(38, 1, 0, 0, 0) == 0 and libc.prctl(22, 2, program, 0, 0) == 0, ctypes.get_errno()
 
 
+@linux_only("it has no seccomp")
 def a_sandbox_without_unix_sockets_is_no_hurdle(a):
     def inside(*args):
         done = subprocess.run([BC, *args], capture_output=True, text=True, timeout=20, env=a.env,

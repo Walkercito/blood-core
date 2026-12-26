@@ -153,7 +153,7 @@ test "the start of a process is read behind any name" {
 }
 
 test "a program that stands in front is found with its start" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, bc.system.Sys } {
         let me = std.sys.Process.pid()
         let start = start_of(proc_line("${me}/stat"))
         assert start is .Some(at) && at > 0

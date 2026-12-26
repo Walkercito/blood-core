@@ -4,6 +4,9 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 export PATH="$HOME/.blood/bin:$PATH:$HOME/.local/bin"
 
+# A Mac has no timeout.
+command -v timeout >/dev/null || timeout() { perl -e 'alarm shift; exec @ARGV' "$@"; }
+
 logs=$(mktemp -d)
 trap 'rm -rf "$logs"' EXIT
 
@@ -31,14 +34,14 @@ hostile() {
 }
 # Runs the steps at the same time, and then shows what each one said.
 together() {
-    local step failed=0
-    declare -A jobs
+    local step at=0 failed=0 jobs=()
     for step in "$@"; do
         case $step in hostile) hostile ;; build) scripts/build.sh ;; *) blood "$step" ;; esac >"$logs/$step" 2>&1 &
-        jobs[$step]=$!
+        jobs+=($!)
     done
     for step in "$@"; do
-        wait "${jobs[$step]}" || failed=1
+        wait "${jobs[at]}" || failed=1
+        at=$((at + 1))
         cat "$logs/$step"
     done
     return "$failed"

@@ -1,0 +1,512 @@
+namespace bc.system
+
+/// What Linux and macOS each do in their own way. Everything else asks here and does not know which one it runs on.
+/// `syscall` stands for calls that not every C library has a name for.
+pub extern service Sys {
+    fn getrlimit(what: i32, mut now: Limit) -> i32 fails { std.os.Errno } = "getrlimit"
+    fn setrlimit(what: i32, wanted: Limit) -> i32 fails { std.os.Errno } = "setrlimit"
+    fn chdir(path: std.ffi.CStr) -> i32 fails { std.os.Errno } = "chdir"
+    fn dup2(from: i32, to: i32) -> i32 fails { std.os.Errno } = "dup2"
+    @target(os = "linux")
+    fn pidfd_open(call: i64, ...pid: i64, flags: i64) -> i64 fails { std.os.Errno } = "syscall"
+    @target(os = "linux")
+    fn renameat2(
+        call: i64,
+        ...from_dir: i64,
+        from: std.ffi.CStr,
+        to_dir: i64,
+        to: std.ffi.CStr,
+        flags: i64,
+    ) -> i64 fails { std.os.Errno } = "syscall"
+    @target(os = "linux")
+    fn memfd_create(name: std.ffi.CStr, flags: u32) -> i32 fails { std.os.Errno } = "memfd_create"
+    @target(os = "linux")
+    fn prctl(option: i32, ...value: u64) -> i32 fails { std.os.Errno } = "prctl"
+    @target(os = "linux")
+    fn mallopt(what: i32, value: i32) -> i32 = "mallopt"
+    @target(os = "macos")
+    fn getpid() -> i32 = "getpid"
+    fn probe(pid: i32, signal: i32) -> i32 fails { std.os.Errno } = "kill"
+    @target(os = "macos")
+    fn getsid(pid: i32) -> i32 fails { std.os.Errno } = "getsid"
+    @target(os = "macos")
+    fn renamex_np(
+        from: std.ffi.CStr,
+        to: std.ffi.CStr,
+        flags: u32,
+    ) -> i32 fails { std.os.Errno } = "renamex_np"
+    @target(os = "macos")
+    fn kqueue() -> i32 fails { std.os.Errno } = "kqueue"
+    @target(os = "macos")
+    fn kevent64(
+        queue: i32,
+        change: std.os.Kevent64,
+        changes: i32,
+        mut event: std.os.Kevent64,
+        events: i32,
+        flags: u32,
+        timeout: u64,
+    ) -> i32 fails { std.os.Errno } = "kevent64"
+    @target(os = "macos")
+    fn proc_facts(
+        pid: i32,
+        flavor: i32,
+        arg: u64,
+        mut out: Facts,
+        size: i32,
+    ) -> i32 = "proc_pidinfo"
+    @target(os = "macos")
+    fn proc_bytes(pid: i32, flavor: i32, arg: u64, mut out: [u8]) -> i32 = "proc_pidinfo"
+    @target(os = "macos")
+    fn proc_pidpath(pid: i32, mut out: [u8]) -> i32 = "proc_pidpath"
+    @target(os = "macos")
+    fn proc_listallpids(mut out: [u8]) -> i32 = "proc_listallpids"
+    @target(os = "macos")
+    fn sysctl(
+        name: [i32],
+        @ptr mut out: [u8],
+        mut len: Length,
+        new: u64,
+        new_len: u64,
+    ) -> i32 fails { std.os.Errno } = "sysctl"
+    @target(os = "macos")
+    fn confstr(name: i32, mut out: [u8]) -> u64 = "confstr"
+    @target(os = "macos")
+    fn mkstemp(@ptr mut template: [u8]) -> i32 fails { std.os.Errno } = "mkstemp"
+    @target(os = "macos")
+    fn account(mut out: [u8]) -> u32 = "bq_account"
+    @target(os = "macos")
+    fn computer(mut out: [u8]) -> u32 = "bq_computer"
+    @target(os = "macos")
+    fn getsockopt(
+        fd: i32,
+        level: i32,
+        name: i32,
+        mut value: Number,
+        mut len: Number,
+    ) -> i32 fails { std.os.Errno } = "getsockopt"
+}
+
+/// What the kernel calls `rlimit`.
+@derive(Copy)
+@repr(C)
+pub struct Limit { soft: u64, hard: u64 }
+
+@derive(Copy)
+@repr(C)
+pub struct Length { value: u64 }
+
+@derive(Copy)
+@repr(C)
+pub struct Number { value: i32 }
+
+/// `proc_bsdinfo` of macOS. `group` is that of the process, `front` the one that has its terminal.
+@derive(Copy)
+@repr(C)
+pub struct Facts {
+    flags: u32 = 0,
+    status: u32 = 0,
+    exit: u32 = 0,
+    pid: u32 = 0,
+    parent: u32 = 0,
+    uid: u32 = 0,
+    gid: u32 = 0,
+    real: u32 = 0,
+    real_gid: u32 = 0,
+    saved: u32 = 0,
+    saved_gid: u32 = 0,
+    unused: u32 = 0,
+    short: [u8; 16] = [0; 16],
+    long: [u8; 32] = [0; 32],
+    files: u32 = 0,
+    group: u32 = 0,
+    jobs: u32 = 0,
+    terminal: u32 = 0,
+    front: u32 = 0,
+    nice: i32 = 0,
+    seconds: u64 = 0,
+    micros: u64 = 0,
+}
+
+/// `pidfd_open` has this number on every Linux architecture.
+const PIDFD_OPEN: i64 = 434
+const MFD_CLOEXEC: u32 = 1
+const F_SETFD: i32 = 2
+
+/// `AT_FDCWD`, `RENAME_NOREPLACE` and, on macOS, `RENAME_EXCL`.
+const HERE: i64 = -100
+const NO_REPLACE: i64 = 1
+const NO_REPLACE_THERE: u32 = 4
+
+const EVFILT_PROC: i16 = -5
+const EVFILT_USER: i16 = -10
+const EV_ADD: u16 = 1
+const NOTE_EXIT: u32 = 0x80000000
+const NOTE_TRIGGER: u32 = 0x01000000
+
+/// Flavors of `proc_pidinfo`, the sizes of what they give, and where in it a file or a folder is.
+const FACTS: i32 = 3
+const FACTS_SIZE: i32 = 136
+
+/// Asks also for one that has ended and waits for its parent.
+const LEFT_TOO: u64 = 1
+const REGION: i32 = 8
+const REGION_SIZE: u64 = 1272
+const REGION_DEV: u64 = 96
+const REGION_INODE: u64 = 104
+const REGION_PATH: u64 = 248
+const FOLDERS: i32 = 9
+const FOLDERS_SIZE: u64 = 2352
+const FOLDERS_PATH: u64 = 152
+const BRIEF: i32 = 13
+const BRIEF_SIZE: u64 = 64
+const BRIEF_NAME: u64 = 16
+const NAME_SIZE: u64 = 16
+const ZOMBIE: u32 = 5
+
+/// `CTL_KERN`, `KERN_HOSTNAME` and `KERN_PROCARGS2`, and the most that a process can start with.
+const KERN: i32 = 1
+const HOSTNAME: i32 = 10
+const ARGUMENTS: i32 = 49
+const MAX_ARGUMENTS: u64 = 1048576
+const MAX_PATH: u64 = 4096
+const MAX_NAME: u64 = 256
+const MAX_ACCOUNTS: u64 = 4194304
+const PID_SIZE: u64 = 4
+
+/// More than the system can have at a time.
+const MAX_PIDS: u64 = 131072
+const USER_TEMP: i32 = 65537
+const SOL_LOCAL: i32 = 0
+const LOCAL_PEERPID: i32 = 2
+
+/// What Linux adds to the file of a program that was replaced since it started.
+const DELETED: str = " (deleted)"
+
+/// A descriptor that turns readable when `pid` exits. A pid that is not of an own child, not yet waited for,
+/// may be another's by now: ask again who it is. On macOS it is readable at once for one that has exited already.
+pub fn exit_of(pid: u32) -> std.os.Fd needs { Sys, std.sys.Net } fails { std.os.Errno } {
+    if std.os.target() is .MacOs {
+        let queue = std.os.from_raw(Sys.kqueue()?)
+        errdefer std.sys.Net.close_quiet(move queue)
+        let exits = std.os.Kevent64 {
+            fflags: NOTE_EXIT,
+            ..std.os.Kevent64.change(pid.to_u64(), EVFILT_PROC, EV_ADD, 0),
+        }
+        ask_queue(queue, exits) catch {
+            std.os.Errno { code } => {
+                if code != std.os.ESRCH { fail std.os.Errno { code } }
+                let now = std.os.Kevent64.change(1, EVFILT_USER, EV_ADD, 0)
+                ask_queue(queue, now)?
+                ask_queue(queue, std.os.Kevent64 { flags: 0, fflags: NOTE_TRIGGER, ..now })?
+            },
+        }
+        return queue
+    }
+    std.os.from_raw(Sys.pidfd_open(PIDFD_OPEN, pid.to_i64(), 0)?.to_i32())
+}
+
+priv fn ask_queue(
+    queue: std.os.Fd,
+    change: std.os.Kevent64,
+) needs { Sys } fails { std.os.Errno } {
+    let none = std.os.Kevent64.zero()
+    let _ = Sys.kevent64(queue.borrow().raw_fd(), change, 1, mut none, 0, 0, 0)?
+}
+
+/// Gives a file a new name that no file may have yet.
+pub fn rename_new(
+    from: str,
+    to: str,
+) needs { Sys, std.mem.Arena } fails { std.os.Errno, std.Malformed } {
+    let (from, to) = (std.ffi.CStr.from_str(from)?, std.ffi.CStr.from_str(to)?)
+    if std.os.target() is .MacOs {
+        let _ = Sys.renamex_np(from, to, NO_REPLACE_THERE)?
+        return
+    }
+    let _ = Sys.renameat2(rename_call()?, HERE, from, HERE, to, NO_REPLACE)?
+}
+
+/// Not every C library that this program may meet has a name for this call.
+priv fn rename_call() -> i64 fails { std.os.Errno } {
+    match std.os.host_arch_raw() {
+        .Some(.X86_64) => 316,
+        .Some(.Aarch64) => 276,
+        _ => fail std.os.Errno { code: std.os.ENOSYS },
+    }
+}
+
+/// This very program, as something to start or to open: on Linux also after an update has replaced its file.
+pub fn own() -> str needs { Sys } {
+    if std.os.target() is .MacOs { return path_of(Sys.getpid()) ?? "" }
+    "/proc/self/exe"
+}
+
+/// The file that `pid` was started from, wherever that went since.
+pub fn file_of(pid: u32) -> Option<str> needs { Sys, std.sys.Fs } {
+    if std.os.target() is .MacOs { return path_of(pid.to_i32()) }
+    let file = link("/proc/${pid}/exe")?
+    .Some(std.text.strip_suffix(file, DELETED) ?? file)
+}
+
+/// The same for this program.
+pub fn own_file() -> Option<str> needs { Sys, std.sys.Fs } {
+    if std.os.target() is .MacOs { return path_of(Sys.getpid()) }
+    let file = link("/proc/self/exe")?
+    .Some(std.text.strip_suffix(file, DELETED) ?? file)
+}
+
+/// What to open for the very program that `pid` runs. macOS keeps none for a file that was replaced.
+pub fn program_of(pid: u32) -> Option<str> needs { Sys, std.sys.Fs } {
+    if std.os.target() is .MacOs {
+        let image = told(pid, REGION, REGION_SIZE)?
+        let path = text_at(image, REGION_PATH, REGION_SIZE)
+        return if is_at(image, path) { .Some(path) } else { .None }
+    }
+    .Some("/proc/${pid}/exe")
+}
+
+/// Whether `pid` runs a program that was at `path` before, and another is there now.
+pub fn is_replaced(pid: u32, path: str) -> bool needs { Sys, std.sys.Fs } {
+    if std.os.target() is .MacOs {
+        let .Some(image) = told(pid, REGION, REGION_SIZE) else { return false }
+        return text_at(image, REGION_PATH, REGION_SIZE) == path && !is_at(image, path)
+    }
+    link("/proc/${pid}/exe") == .Some("${path}${DELETED}")
+}
+
+/// The folder of a process. The kernel gives it whole, without links in it.
+pub fn folder_of(pid: u32) -> Option<str> needs { Sys, std.sys.Fs } {
+    if std.os.target() is .MacOs {
+        let path = text_at(told(pid, FOLDERS, FOLDERS_SIZE)?, FOLDERS_PATH, FOLDERS_SIZE)
+        return if path == "" { .None } else { .Some(path) }
+    }
+    link("/proc/${pid}/cwd")
+}
+
+/// The name of this machine.
+pub fn host() -> str needs { Sys, std.sys.Fs } {
+    if std.os.target() is .MacOs {
+        let name = asked([KERN, HOSTNAME], MAX_NAME)
+        return text_at(name, 0, name.len())
+    }
+    let read = std.sys.Fs.read_regular_bounded("/proc/sys/kernel/hostname", MAX_NAME) catch {
+        std.sys.IoError { .. } => { return "" },
+    }
+    std.text.trim_end(std.text.from_utf8_lossy(read.view_of()))
+}
+
+/// Who is at the other end of a socket.
+pub fn peer_of(fd: std.os.Fd) -> Option<u32> needs { Sys, std.os.Libc } {
+    if std.os.target() is .MacOs {
+        let pid = Number { value: 0 }
+        let len = Number { value: PID_SIZE.to_i32() }
+        let _ = Sys.getsockopt(
+            fd.borrow().raw_fd(),
+            SOL_LOCAL,
+            LOCAL_PEERPID,
+            mut pid,
+            mut len,
+        ) catch { std.os.Errno { .. } => { return .None } }
+        return if pid.value > 0 { .Some(pid.value.to_u32()) } else { .None }
+    }
+    let peer = std.os.unix_peer(fd) catch { std.os.Errno { .. } => { return .None } }
+    .Some(peer.pid()?.to_u32())
+}
+
+/// A pipe whose ends no other program inherits by itself: the end to read, then the end to write.
+pub fn pipe() -> (
+    std.os.Fd,
+    std.os.Fd,
+) needs { std.sys.ProcSys, std.os.Libc, std.sys.Net } fails { std.os.Errno } {
+    let ends = std.sys.PipePair { read: -1, write: -1 }
+    if std.os.target() is .MacOs { std.sys.ProcSys.pipe(mut ends)? } else {
+        std.sys.ProcSys.pipe2(mut ends, std.os.O_CLOEXEC)?
+    }
+    let (read, write) = (std.os.from_raw(ends.read), std.os.from_raw(ends.write))
+    errdefer std.sys.Net.close_quiet(move read)
+    errdefer std.sys.Net.close_quiet(move write)
+    if std.os.target() is .MacOs {
+        std.os.Libc.fcntl(ends.read, F_SETFD, std.os.FD_CLOEXEC)?
+        std.os.Libc.fcntl(ends.write, F_SETFD, std.os.FD_CLOEXEC)?
+    }
+    (move read, move write)
+}
+
+/// A file without a name, to read and to write, that nobody else can open. In memory on Linux, where `name` says what
+/// it is; on macOS in the folder that only this user can see.
+pub fn unnamed(
+    name: std.ffi.CStr,
+) -> std.os.Fd needs { Sys, std.os.Libc, std.sys.Net, std.sys.Fs } fails { std.os.Errno, std.sys.IoError } {
+    if std.os.target() is .MacOs {
+        let path = std.bytes.of_str("${own_temp()}/bc.XXXXXX\0")
+        let raw = Sys.mkstemp(mut path)?
+        let fd = std.os.from_raw(raw)
+        errdefer std.sys.Net.close_quiet(move fd)
+        std.os.Libc.fcntl(raw, F_SETFD, std.os.FD_CLOEXEC)?
+        std.sys.Fs.remove(std.text.from_utf8_lossy(path[0..path.len() - 1]))?
+        return fd
+    }
+    std.os.from_raw(Sys.memfd_create(name, MFD_CLOEXEC)?)
+}
+
+/// The accounts as `/etc/passwd` has them: all on Linux, on macOS only that of this user.
+pub fn accounts() -> str needs { Sys, std.sys.Fs } {
+    if std.os.target() is .MacOs {
+        let line = std.Vec.filled(MAX_PATH, 0u8)
+        return text_at(line, 0, Sys.account(mut line.view_of_mut()).to_u64())
+    }
+    let all = std.sys.Fs.read_regular_bounded("/etc/passwd", MAX_ACCOUNTS) catch {
+        std.sys.IoError { .. } => { return "" },
+    }
+    std.text.from_utf8_lossy(all.view_of())
+}
+
+/// The number of this computer, which is new on a copy of its disk. Empty when there is none.
+pub fn computer() -> str needs { Sys, std.sys.Fs } {
+    if std.os.target() is .MacOs {
+        let id = std.Vec.filled(MAX_NAME, 0u8)
+        return text_at(id, 0, Sys.computer(mut id.view_of_mut()).to_u64())
+    }
+    let found = std.sys.Fs.read_regular_bounded("/etc/machine-id", MAX_NAME) catch {
+        std.sys.IoError { .. } => { return "" },
+    }
+    let id = std.text.trim(std.text.from_utf8_lossy(found.view_of()))
+    if id == "uninitialized" { "" } else { "$id" }
+}
+
+/// Where programs are, before any startup file says more.
+pub fn search_path() -> str {
+    if std.os.target() is .MacOs { return "/usr/bin:/bin:/usr/sbin:/sbin" }
+    "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+}
+
+/// What the system allows for the path of a socket, without its end.
+pub fn max_socket() -> u64 { if std.os.target() is .MacOs { 103 } else { 107 } }
+
+/// The folder for temporary files. macOS has one for each user.
+pub fn own_temp() -> str needs { Sys } {
+    if !(std.os.target() is .MacOs) { return "/tmp" }
+    let path = std.Vec.filled(MAX_PATH, 0u8)
+    let len = Sys.confstr(USER_TEMP, mut path.view_of_mut())
+    let found = if len == 0 || len > MAX_PATH { "" } else { text_at(path, 0, len) }
+    if found == "" { "/tmp" } else { std.text.strip_suffix(found, "/") ?? found }
+}
+
+/// What the kernel says about one of this user's processes. The system keeps those of others to itself.
+pub fn facts_of(pid: u32) -> Option<Facts> needs { Sys } {
+    let facts = Facts {}
+    if Sys.proc_facts(pid.to_i32(), FACTS, 0, mut facts, FACTS_SIZE) != FACTS_SIZE {
+        return .None
+    }
+    if facts.status == ZOMBIE { .None } else { .Some(facts) }
+}
+
+/// Whether there is no such process. On macOS also when it only left something for its parent.
+pub fn is_gone(pid: u32) -> bool needs { Sys } {
+    let _ = Sys.probe(pid.to_i32(), 0) catch {
+        std.os.Errno { code } => { return code == std.os.ESRCH },
+    }
+    if std.os.target() is .MacOs {
+        let facts = Facts {}
+        return Sys.proc_facts(pid.to_i32(), FACTS, LEFT_TOO, mut facts, FACTS_SIZE) == FACTS_SIZE
+            && facts.status == ZOMBIE
+    }
+    false
+}
+
+pub fn Facts.name(f: Facts) -> str {
+    let long = std.text.from_utf8_lossy(up_to_nul(f.long))
+    if long == "" { std.text.from_utf8_lossy(up_to_nul(f.short)) } else { long }
+}
+
+/// In microseconds since 1970.
+pub fn Facts.start(f: Facts) -> u64 { f.seconds * 1000000 + f.micros }
+
+/// The name of any process, also of another user's.
+pub fn name_of(pid: u32) -> str needs { Sys } {
+    let .Some(brief) = told(pid, BRIEF, BRIEF_SIZE) else { return "" }
+    text_at(brief, BRIEF_NAME, BRIEF_NAME + NAME_SIZE)
+}
+
+/// The arguments and the environment that one of this user's processes started with. The system hides the environment
+/// of its own programs.
+pub fn words_of(pid: u32) -> (Vec<str>, Vec<str>) needs { Sys } {
+    let all = asked([KERN, ARGUMENTS, pid.to_i32()], MAX_ARGUMENTS)
+    if all.len() < PID_SIZE { return ([], []) }
+    let left = u32_at(all, 0).to_u64()
+    let at = std.bytes.find_byte(all.view_of(), PID_SIZE, all.len(), 0)
+    while at < all.len() && all[at] == 0 { at += 1 }
+    let argv: Vec<str> = []
+    let env: Vec<str> = []
+    while at < all.len() {
+        let end = std.bytes.find_byte(all.view_of(), at, all.len(), 0)
+        let word = std.text.from_utf8_lossy(all.view_range(at, end))
+        at = end + 1
+        if argv.len() < left { argv.push(word) } else if word == "" { break } else {
+            env.push(word)
+        }
+    }
+    (argv, env)
+}
+
+pub fn all_pids() -> Vec<u32> needs { Sys } {
+    let list = std.Vec.filled(MAX_PIDS * PID_SIZE, 0u8)
+    let n = Sys.proc_listallpids(mut list.view_of_mut())
+    let pids: Vec<u32> = []
+    if n > 0 {
+        for i in 0..std.num.min(n.to_u64(), MAX_PIDS) { pids.push(u32_at(list, i * PID_SIZE)) }
+    }
+    pids
+}
+
+priv fn path_of(pid: i32) -> Option<str> needs { Sys } {
+    let path = std.Vec.filled(MAX_PATH, 0u8)
+    if Sys.proc_pidpath(pid, mut path.view_of_mut()) <= 0 { return .None }
+    .Some(text_at(path, 0, MAX_PATH))
+}
+
+/// Whether the file that a program runs from is still at `path`.
+priv fn is_at(image: Vec<u8>, path: str) -> bool needs { std.sys.Fs } {
+    let now = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => { return false } }
+    let inode = u32_at(image, REGION_INODE).to_u64()
+        | u32_at(image, REGION_INODE + 4).to_u64() << 32
+    now.inode == inode && now.dev & 0xffffffff == u32_at(image, REGION_DEV).to_u64()
+}
+
+/// All that `proc_pidinfo` has of one kind, or nothing when it says less.
+priv fn told(pid: u32, flavor: i32, size: u64) -> Option<Vec<u8>> needs { Sys } {
+    let out = std.Vec.filled(size, 0u8)
+    if Sys.proc_bytes(pid.to_i32(), flavor, 0, mut out.view_of_mut()) != size.to_i32() {
+        return .None
+    }
+    .Some(out)
+}
+
+priv fn asked(name: [i32], max: u64) -> Vec<u8> needs { Sys } {
+    let out = std.Vec.filled(max, 0u8)
+    let len = Length { value: max }
+    let _ = Sys.sysctl(name, mut out.view_of_mut(), mut len, 0, 0) catch {
+        std.os.Errno { .. } => { return [] },
+    }
+    out.truncate(len.value)
+    out
+}
+
+priv fn u32_at(all: Vec<u8>, at: u64) -> u32 {
+    let value: u32 = 0
+    for i in 0..PID_SIZE { value = value | all[at + i].to_u32() << (i * 8).to_u32() }
+    value
+}
+
+priv fn text_at(all: Vec<u8>, from: u64, to: u64) -> str {
+    std.text.from_utf8_lossy(up_to_nul(all.view_range(from, to)))
+}
+
+priv fn up_to_nul(all: [u8]) -> [u8] from { all } {
+    all[0..std.bytes.find_byte(all, 0, all.len(), 0)]
+}
+
+priv fn link(path: str) -> Option<str> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.read_link(path)?) } catch { std.sys.IoError { .. } => .None }
+}
