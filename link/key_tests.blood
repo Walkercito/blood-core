@@ -1,0 +1,40 @@
+namespace bc.key
+
+test "a signature holds for its message and its key only" {
+    provide { std.sys.Host, bc.native.Quic } {
+        let seed = Seed.new()
+        let text: Vec<u8> = [1, 2, 3]
+        let signature = seed.sign(text)
+        assert seed.key().verify(text, signature)
+        assert !Seed.new().key().verify(text, signature)
+        let other: Vec<u8> = [1, 2, 4]
+        assert !seed.key().verify(other, signature)
+    }
+}
+
+test "a key file is private and comes back" {
+    provide { std.sys.Host, bc.native.Quic } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = "${dir.path()}/key"
+        let seed = Seed.new()
+        seed.keep(path)?
+        assert std.sys.Fs.lstat(path)?.mode.to_u32() & 511 == bc.session.PRIVATE_FILE
+        assert Seed.load(path)?.key() == seed.key()
+        let short = "${dir.path()}/short"
+        bc.session.replace_private(short, [1, 2, 3], .Some(.Stable))?
+        assert refused(short)?
+        let shared = "${dir.path()}/shared"
+        let open = std.sys.AtomicFile.create(shared, 416)?
+        std.sys.AtomicFile.write_all(open, seed.raw) ?? ()
+        std.sys.AtomicFile.commit(move open)?
+        assert refused(shared)?
+    }
+}
+
+fn refused(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    try {
+        let _ = Seed.load(path)?
+        false
+    } catch { BadKeyFile { .. } => true, _ => ? }
+}

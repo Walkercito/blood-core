@@ -1,0 +1,372 @@
+/// Packets over TCP, for networks that let no UDP through.
+///
+/// A carrier brings the same sealed packets to a relay as UDP does. Its address is one more made-up address of the
+/// peer, so nothing above knows the difference. The TLS around it proves nothing about the client and gives no secrecy
+/// that the connection inside does not have: it is there because firewalls drop what they cannot name.
+namespace bc.quic
+
+const UDP: u32 = 0
+const LISTENER: u32 = 1
+const CARRIERS: u32 = 2
+const ACCEPT_BATCH: u64 = 16
+const READS: u64 = 4
+
+/// One TLS record, so nothing stays behind where the poller does not see it.
+const CHUNK: u64 = 16384
+
+/// A longer queue would only make packets old: the sender inside finds out by loss, as on any other network.
+const QUEUE: u64 = 65536
+const MAX_CARRIERS: u64 = MAX_CONNS + MAX_KNOCKS
+
+/// For the proxy, TLS and the handshake inside together.
+const CARRIER_NS: u64 = 15 * SECOND_NS
+
+/// How long a carrier stays after its connection went to a better path.
+const UNUSED_NS: u64 = 2 * SECOND_NS
+const MAX_ANSWER: u64 = 16384
+const HEAD_END: str = "\r\n\r\n"
+
+@derive(Copy, Eq)
+priv enum Stage { Asking, Open }
+
+priv struct Carrier {
+    tcp: Option<std.ffi.MutPtr<u8>>,
+    tag: u32,
+    /// Where the TCP connection ends; a proxy hides who is behind it.
+    place: bc.native.Addr,
+    stage: Stage,
+    relay: bc.key.Key,
+    name: str,
+    /// What the proxy has to hear first.
+    ask: std.bytes.Bytes,
+    inbox: std.bytes.Bytes,
+    out: std.bytes.Bytes,
+    /// The poller tells when there is room to write.
+    waits: bool,
+    broken: bool,
+    why: str,
+    born: u64,
+    /// A member uses it. The others count as strangers do.
+    proven: bool,
+    used: u64,
+}
+
+@derive(Copy, Eq, Show)
+pub enum Listening { Yes, PortTaken, Impossible }
+
+pub fn is_carried(a: bc.native.Addr) -> bool { a.ip[0] == 1 && a.ip[1] == 1 }
+
+/// No network routes such an address, so nobody can send a packet from one.
+pub fn is_made_up(a: bc.native.Addr) -> bool { a.ip[0] == 1 }
+
+priv fn carried(i: u64, tag: u32) -> bc.native.Addr {
+    let ip = [0u8; 16]
+    ip[0] = 1
+    ip[1] = 1
+    std.bytes.store_u32_be_slice(mut ip, 4, tag)
+    bc.native.Addr { ip, scope: 0, port: i.to_u32() + 1, near: ANY }
+}
+
+priv fn carrier_at(carriers: Vec<Carrier>, a: bc.native.Addr) -> Option<u64> {
+    if !is_carried(a) || a.port == 0 { return .None }
+    let i = a.port.to_u64() - 1
+    if i < carriers.len() && carriers[i].tcp is .Some(_)
+        && carriers[i].tag == std.bytes.load_u32_be(a.ip, 4) { .Some(i) } else { .None }
+}
+
+/// Clients whose network blocks UDP reach this core at the same port by TCP.
+pub fn Link.listen(mut l: Link) -> Listening needs { bc.native.Quic } {
+    let fd = bc.native.Quic.tcp_listen(l.fd.borrow().raw_fd())
+    if fd < 0 { return if fd == -1 { .PortTaken } else { .Impossible } }
+    l.listener = .Some(fd)
+    if bc.native.Quic.poll_set(l.poll, fd, LISTENER, 1, 0) == 0 { .Yes } else { .Impossible }
+}
+
+/// The address for `dial` of a relay that is reached by TCP at `at`. With a proxy, `at` is the proxy and `ask` the
+/// request that it has to grant first. `name` is what firewalls see as the name of the relay, and can be empty.
+pub fn Link.carry(
+    mut l: Link,
+    relay: bc.key.Key,
+    at: bc.native.Addr,
+    ask: str,
+    name: str,
+    now: u64,
+) -> Option<bc.native.Addr> needs { bc.native.Quic } {
+    let i = berth(mut l, now)?
+    let tcp = bc.native.Quic.tcp_dial(at)?
+    let c = carrier(tcp, at, now)
+    c.relay = relay
+    c.name = name.clone()
+    if ask == "" {
+        if !seal(l.me, mut c) {
+            bc.native.Quic.tcp_free(tcp)
+            return .None
+        }
+    } else {
+        c.stage = .Asking
+        c.ask.push_bytes(std.bytes.of_str(ask).view_of())
+    }
+    moor(mut l, i, move c)
+}
+
+priv fn carrier(
+    tcp: std.ffi.MutPtr<u8>,
+    place: bc.native.Addr,
+    now: u64,
+) -> Carrier needs { bc.native.Quic } {
+    let raw = [0u8; 4]
+    bc.native.Quic.random(mut raw)
+    Carrier {
+        tcp: .Some(tcp),
+        tag: std.bytes.load_u32_be(raw, 0),
+        place,
+        stage: .Open,
+        relay: bc.key.Key { raw: [0; 32] },
+        name: "",
+        ask: std.bytes.Bytes.new(),
+        inbox: std.bytes.Bytes.new(),
+        out: std.bytes.Bytes.new(),
+        waits: false,
+        broken: false,
+        why: "the TCP connection broke",
+        born: now,
+        proven: false,
+        used: now,
+    }
+}
+
+priv fn seal(me: std.ffi.MutPtr<u8>, mut c: Carrier) -> bool needs { bc.native.Quic } {
+    let .Some(tcp) = c.tcp else { return false }
+    bc.native.Quic.tcp_seal(tcp, me, c.relay.raw, std.bytes.of_str(c.name).view_of()) == 0
+}
+
+/// A free slot. One that was used within the last second is not free, so quick callers cannot get more than their share.
+priv fn berth(mut l: Link, now: u64) -> Option<u64> {
+    for i in 0..l.carriers.len() {
+        if l.carriers[i].tcp is .None && now >= l.carriers[i].born + SECOND_NS { return .Some(i) }
+    }
+    if l.carriers.len() < MAX_CARRIERS { .Some(l.carriers.len()) } else { .None }
+}
+
+priv fn moor(mut l: Link, i: u64, move c: Carrier) -> Option<
+    bc.native.Addr,
+> needs { bc.native.Quic } {
+    let tcp = c.tcp?
+    let at = carried(i, c.tag)
+    if i == l.carriers.len() { l.carriers.push(move c) } else { l.carriers[i] = move c }
+    l.carriers[i].waits = bc.native.Quic.tcp_waits(tcp) != 0
+    let _ = bc.native.Quic.poll_set(
+        l.poll,
+        bc.native.Quic.tcp_fd(tcp),
+        CARRIERS + i.to_u32(),
+        1,
+        if l.carriers[i].waits { 1 } else { 0 },
+    )
+    .Some(at)
+}
+
+priv fn accept_carriers(mut l: Link, listener: i32, now: u64) needs { bc.native.Quic } {
+    for _ in 0..ACCEPT_BATCH {
+        let from = NOWHERE
+        let state = 0u32
+        let tcp = bc.native.Quic.tcp_accept(listener, l.me, mut from, mut state)
+        if state == 2 {
+            let _ = bc.native.Quic.poll_set(l.poll, listener, LISTENER, 0, 0)
+            l.deaf_until = .Some(now + SECOND_NS)
+        }
+        if state != 1 { return }
+        let .Some(t) = tcp else { continue }
+        let taken: Vec<Place> = []
+        for c in l.carriers {
+            if !c.proven && (c.tcp is .Some(_) || now < c.born + SECOND_NS) {
+                taken.push(l.place_of(c.place))
+            }
+        }
+        let i: Option<u64> = if has_room(MAX_KNOCKS, taken, l.place_of(from)) {
+            berth(mut l, now)
+        } else { .None }
+        if i is .Some(free) {
+            let _ = moor(mut l, free, carrier(t, from, now))
+        } else { bc.native.Quic.tcp_free(t) }
+    }
+}
+
+/// Every packet leaves here. `false`: the UDP socket is full. A carrier that is full loses the packet.
+priv fn ship(
+    fd: i32,
+    mut carriers: Vec<Carrier>,
+    packet: [u8],
+    to: bc.native.Addr,
+) -> bool needs { bc.native.Quic } {
+    if !is_carried(to) { return bc.native.Quic.udp_send(fd, packet, to) == 0 }
+    let .Some(i) = carrier_at(carriers, to) else { return true }
+    if carriers[i].out.len() + 2 + packet.len() > QUEUE { return true }
+    carriers[i].out.push_u16_be(packet.len().to_u16())
+    carriers[i].out.push_bytes(packet)
+    if carriers[i].out.len() >= CHUNK && !carriers[i].waits { push(mut carriers[i]) }
+    true
+}
+
+priv fn push(mut c: Carrier) needs { bc.native.Quic } {
+    let .Some(tcp) = c.tcp else { return }
+    let well = if c.stage == .Asking { drain(tcp, mut c.ask) } else { drain(tcp, mut c.out) }
+    if !well { c.broken = true }
+}
+
+priv fn drain(tcp: std.ffi.MutPtr<u8>, mut from: std.bytes.Bytes) -> bool needs { bc.native.Quic } {
+    while from.len() > 0 {
+        let n = bc.native.Quic.tcp_send(tcp, from.view_range(0, std.num.min(from.len(), CHUNK)))
+        if n < 0 { return false }
+        if n == 0 { break }
+        from.consume(n.to_u64())
+    }
+    true
+}
+
+/// Tells the poller when a carrier began or stopped to wait for room.
+priv fn watch_carrier(poll: i32, i: u64, mut c: Carrier) needs { bc.native.Quic } {
+    let .Some(tcp) = c.tcp else { return }
+    let waits = bc.native.Quic.tcp_waits(tcp) != 0
+    if waits == c.waits { return }
+    c.waits = waits
+    let _ = bc.native.Quic.poll_set(
+        poll,
+        bc.native.Quic.tcp_fd(tcp),
+        CARRIERS + i.to_u32(),
+        1,
+        if waits { 1 } else { 0 },
+    )
+}
+
+priv fn flush_carriers(mut l: Link) needs { bc.native.Quic } {
+    for i in 0..l.carriers.len() {
+        if l.carriers[i].waits { continue }
+        push(mut l.carriers[i])
+        watch_carrier(l.poll, i, mut l.carriers[i])
+    }
+}
+
+/// The poller found it readable, or writable when it waited for that.
+priv fn run_carrier(mut l: Link, i: u64, now: u64) needs { bc.native.Quic } {
+    if i >= l.carriers.len() { return }
+    push(mut l.carriers[i])
+    for _ in 0..READS {
+        let .Some(tcp) = l.carriers[i].tcp else { return }
+        if l.carriers[i].broken { return }
+        let n = bc.native.Quic.tcp_recv(tcp, mut l.chunk.slice_mut(0, CHUNK))
+        if n < 0 {
+            l.carriers[i].broken = true
+            return
+        }
+        if n == 0 { break }
+        l.carriers[i].inbox.push_bytes(l.chunk.view_range(0, n.to_u64()))
+        if l.carriers[i].stage == .Open { unload(mut l, i, now) } else {
+            hear_proxy(l.me, mut l.carriers[i])
+        }
+    }
+    watch_carrier(l.poll, i, mut l.carriers[i])
+}
+
+priv fn unload(mut l: Link, i: u64, now: u64) needs { bc.native.Quic } {
+    let inbox = std.mem.replace(mut l.carriers[i].inbox, std.bytes.Bytes.new())
+    let from = carried(i, l.carriers[i].tag)
+    let at: u64 = 0
+    while at + 2 <= inbox.len() {
+        let size = inbox.byte(at).to_u64() * 256 + inbox.byte(at + 1).to_u64()
+        if size == 0 || size > bc.native.MAX_PACKET {
+            l.carriers[i].broken = true
+            return
+        }
+        if at + 2 + size > inbox.len() { break }
+        receive(mut l, inbox.view_range(at + 2, at + 2 + size), from, now)
+        at += 2 + size
+    }
+    inbox.consume(at)
+    l.carriers[i].inbox = inbox
+}
+
+/// The relay does not speak first, so what follows a granted request comes from a proxy that is wrong.
+priv fn hear_proxy(me: std.ffi.MutPtr<u8>, mut c: Carrier) needs { bc.native.Quic } {
+    let size = c.inbox.len()
+    let at = std.bytes.find(c.inbox.view_of(), 0, size, std.bytes.of_str(HEAD_END).view_of())
+    if at == size {
+        if size > MAX_ANSWER { c.broken = true }
+        return
+    }
+    let code = proxy_code(c.inbox.view_of())
+    if code != 200 {
+        c.why = if code == 0 { "the proxy does not speak HTTP" } else { "the proxy said ${code}" }
+    }
+    if code != 200 || at + HEAD_END.len != size || !seal(me, mut c) {
+        c.broken = true
+        return
+    }
+    c.inbox.clear()
+    c.stage = .Open
+    push(mut c)
+}
+
+/// 0: this is not an answer of HTTP/1.
+priv fn proxy_code(answer: [u8]) -> u64 {
+    let start = std.bytes.of_str("HTTP/1.")
+    if answer.len() < 12 || answer[0..7] != start.view_of() || answer[8] != 32 { return 0 }
+    let code: u64 = 0
+    for b in answer[9..12] {
+        if b < 48 || b > 57 { return 0 }
+        code = code * 10 + (b - 48).to_u64()
+    }
+    code
+}
+
+/// Ends the carriers that broke or that nobody uses, and at once every connection that has no other path.
+priv fn settle_carriers(mut l: Link, now: u64) needs { bc.native.Quic } {
+    if l.deaf_until is .Some(t) && now >= t && l.listener is .Some(fd) {
+        l.deaf_until = .None
+        let _ = bc.native.Quic.poll_set(l.poll, fd, LISTENER, 1, 0)
+    }
+    let check = !l.carriers.is_empty() && now >= l.carriers_checked + SECOND_NS
+    if check {
+        l.carriers_checked = now
+        for s in l.slots {
+            if s.phase != .Member || s.conn is .None { continue }
+            let .Some(c) = s.conn else { continue }
+            if carrier_at(l.carriers, peer_of(c).1) is .Some(i) {
+                l.carriers[i].proven = true
+                l.carriers[i].used = now
+            }
+        }
+    }
+    for i in 0..l.carriers.len() {
+        let c = l.carriers[i]
+        let late = if c.proven { now >= c.used + UNUSED_NS } else { now >= c.born + CARRIER_NS }
+        if l.carriers[i].broken || late { sink(mut l, i) }
+    }
+}
+
+priv fn sink(mut l: Link, i: u64) needs { bc.native.Quic } {
+    let .Some(tcp) = l.carriers[i].tcp else { return }
+    let at = carried(i, l.carriers[i].tag)
+    for k in 0..l.slots.len() {
+        let .Some(c) = l.slots[k].conn else { continue }
+        if l.slots[k].phase == .Ended || peer_of(c).1 != at { continue }
+        bc.native.Quic.lost(c, std.bytes.of_str(l.carriers[i].why).view_of())
+        l.slots[k].news = true
+    }
+    bc.native.Quic.tcp_free(tcp)
+    l.carriers[i].tcp = .None
+    l.carriers[i].broken = false
+    l.carriers[i].waits = false
+    l.carriers[i].ask = std.bytes.Bytes.new()
+    l.carriers[i].inbox = std.bytes.Bytes.new()
+    l.carriers[i].out = std.bytes.Bytes.new()
+}
+
+/// When `settle_carriers` has work, if nothing arrives before.
+priv fn carriers_deadline(l: Link, now: u64) -> u64 {
+    let at = if l.deaf_until is .Some(t) { t } else { NEVER }
+    for c in l.carriers {
+        if c.broken { return now }
+        if c.tcp is .Some(_) { at = std.num.min(at, l.carriers_checked + SECOND_NS) }
+    }
+    at
+}

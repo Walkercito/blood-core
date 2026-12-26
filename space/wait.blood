@@ -1,0 +1,102 @@
+/// A better `Recover` whose past is not all here. The log of now stays until everything is there, because a peer can
+/// name a `Recover` and keep back what it goes on from.
+namespace bc.space
+
+/// Only what the recovery key pointed at has a place here: an entry must be named by one that is here already. So
+/// nobody else can fill or spoil it, all peers can add to the same copy, and one that holds back stops nobody.
+pub struct Waiting {
+    pub rank: Rank,
+    priv parts: Vec<Entry>,
+    priv at: std.Map<Id, u64>,
+    priv wanted: std.Set<Id>,
+    priv room: u64,
+}
+
+/// `None` when this is no `Recover` of this space, or not a better one.
+pub fn Log.await_past(l: Log, raw: [u8]) -> Option<Waiting> needs { bc.native.Quic } {
+    if raw.len() == 0 || raw[0] != RECOVER { return .None }
+    let entry = read_entry(raw)?
+    if entry.space != l.id || entry.author != l.recovery || entry.rank() <= l.rank() {
+        return .None
+    }
+    let w = Waiting {
+        rank: entry.rank(),
+        parts: [],
+        at: std.Map.new(),
+        wanted: std.Set.new(),
+        room: l.limits.ordinary + l.limits.removals + 1,
+    }
+    w.put(l, move entry)
+    .Some(move w)
+}
+
+pub fn Waiting.wants(w: Waiting, id: [u8; 32]) -> bool { w.wanted.contains(Id { raw: id }) }
+
+/// More than a log can hold, or nothing that a log can begin with: it never becomes one.
+pub fn Waiting.is_lost(w: Waiting) -> bool { w.parts.len() > w.room }
+
+pub fn Waiting.is_whole(w: Waiting) -> bool { w.wanted.is_empty() }
+
+/// `raw` must be the text of a wanted id. False: the recovery key pointed at something that is no entry.
+pub fn Waiting.take(mut w: Waiting, l: Log, raw: [u8]) -> bool needs { bc.native.Quic } {
+    let .Some(entry) = read_entry(raw) else { return false }
+    let _ = w.wanted.remove(Id { raw: entry.id })
+    w.put(l, move entry)
+    true
+}
+
+priv fn Waiting.put(mut w: Waiting, l: Log, move entry: Entry) {
+    let parents = entry.parents.clone()
+    w.add(move entry)
+    for p in parents {
+        if w.at.contains(Id { raw: p }) { continue }
+        let .Some(i) = l.find(p) else {
+            w.wanted.insert(Id { raw: p })
+            continue
+        }
+        for k in l.views[i].seen.to_vec() { w.add(l.entries[k].clone()) }
+        w.add(l.entries[i].clone())
+    }
+}
+
+priv fn Waiting.add(mut w: Waiting, move entry: Entry) {
+    let id = Id { raw: entry.id }
+    if w.at.contains(id) { return }
+    let _ = w.wanted.remove(id)
+    w.at.insert(id, w.parts.len())
+    w.parts.push(move entry)
+}
+
+/// The log that goes on from this `Recover`; `None` when its past is not a valid log.
+pub fn Waiting.build(w: Waiting, l: Log) -> Option<Log> {
+    let log = Log.begin(l.entries[0].clone(), l.limits) ?? return .None
+    for i in w.in_order() {
+        if log.knows(w.parts[i].id) { continue }
+        let taken = log.join(w.parts[i].clone()) ?? return .None
+        if taken == .Old { return .None }
+    }
+    if log.rank() == w.rank { .Some(move log) } else { .None }
+}
+
+/// Parents first. A hash cannot name its own future, so there is no circle.
+priv fn Waiting.in_order(w: Waiting) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let done = std.BitSet.new()
+    let path: Vec<(u64, u64)> = [(0, 0)]
+    while path.len() > 0 {
+        let (i, next) = path[path.len() - 1]
+        if next == w.parts[i].parents.len() {
+            if !done.get(i) {
+                done.set(i)
+                out.push(i)
+            }
+            path.truncate(path.len() - 1)
+            continue
+        }
+        path[path.len() - 1] = (i, next + 1)
+        if w.at.lookup(Id { raw: w.parts[i].parents[next] }) is .Some(p) {
+            if !done.get(p) { path.push((p, 0)) }
+        }
+    }
+    out
+}

@@ -1,0 +1,830 @@
+namespace bc.core
+
+/// On top of the time that a request may take over there: the way, and a slow answer.
+const GRACE_NS: u64 = 5000 * MS
+
+/// For the fields that the way adds to a request.
+const FRAME_SPARE: u64 = 4096
+const MAX_KIND: u64 = 40
+
+/// Machines behind the next one that an address can name. Two cores that know each other could pass a longer one to and fro.
+const MAX_HOPS: u64 = 8
+
+/// A request to another core that is not answered yet. It waits here until the line is up.
+struct Call {
+    id: u64 = 0,
+    /// `Machine.n`.
+    machine: u64,
+    /// Who waits for the answer; `NOBODY` for this core itself.
+    client: u64 = NOBODY,
+    request: str = "",
+    method: str,
+    kind: Kind = .Pass,
+    /// The params, but for those that depend on when it is sent and on the name of this core over there.
+    parts: Vec<str> = [],
+    /// A file in base64. It goes in pieces, so that other calls get through on a slow line.
+    cargo: str = "",
+    /// Terminals here, or empty.
+    caller: str = "",
+    parent: str = "",
+    /// Who calls through this core, as `passed_on` names it, or empty.
+    behind: str = "",
+    /// The terminal over there that it is about, as its caller called it.
+    there: str = "",
+    /// As for a `Wait`: whether a message to the caller ends it, and who sent one.
+    listens: bool = false,
+    mail: Option<str> = .None,
+    /// When the time that its caller gave is over.
+    until: Option<u64> = .None,
+    sent: bool = false,
+    /// It was sent before, and its line broke.
+    again: bool = false,
+    /// What the core over there calls a wait for output, so that it can go on after a cut.
+    mark: str = "",
+    sent_at: u64 = 0,
+    /// When this core stops waiting for the answer.
+    deadline: Option<u64> = .None,
+    /// A piece that got no answer in time. No other goes out behind it.
+    late: bool = false,
+    /// It was refused for now, and goes out again then.
+    retry_at: Option<u64> = .None,
+    /// When it was sent first, if it was refused for now.
+    begun: Option<u64> = .None,
+}
+
+enum Kind {
+    Pass,
+    /// The events of the other core, which are also its sign of life.
+    Follow,
+    /// A run whose caller wants the end too. The waiting is a request of its own, because only that can
+    /// survive the line.
+    Start,
+    Whole(Option<bc.api.FirstMessage>),
+    /// The relay with this number gets the stream.
+    Attach(u64),
+    /// The tunnel with this number.
+    Tunnel(u64),
+    /// The last lines of a child there, for a note.
+    Look,
+    /// A file of so many raw bytes, in one call.
+    Put(u64),
+    /// A step of a put.
+    Piece(Parcel),
+}
+
+priv fn part(name: str, value: str) -> str { "\"${name}\":${std.json.encode(value)}" }
+
+/// The members of `p` without those in `drop`. A key can be written in many ways and more than once, and each
+/// reader takes another one: so a key is read first, may come once, and is written anew.
+priv fn parts_of(p: std.json.Cursor, drop: [str]) -> Vec<str> fails { std.json.Bad } {
+    let parts: Vec<str> = []
+    let seen = std.Map<str, bool>.new()
+    let rest = p
+    while rest.next_field()? is .Some(f) {
+        let key = f.key_str()?
+        if seen.contains(key) {
+            fail std.json.Bad { at: 0, field: .Some(key), expected: "given once", found: .Null }
+        }
+        seen.insert(key.clone(), true)
+        let dropped = false
+        for d in drop { if d == key { dropped = true } }
+        if !dropped {
+            parts.push("${std.json.encode(key)}:${std.text.from_utf8_lossy(f.value.raw()?)}")
+        }
+    }
+    parts
+}
+
+/// The cursor does not say which param was wrong; the records of `bc.ask` do.
+priv fn word(p: std.json.Cursor, name: str) -> Option<str> fails { std.json.Bad } {
+    p.opt_str(name) catch {
+        std.json.Bad { at, expected, found, .. } => fail std.json.Bad {
+            at,
+            field: .Some(name.clone()),
+            expected,
+            found,
+        },
+    }
+}
+
+/// The id of this core and its name mean this machine, so an address that another one was told works here too.
+/// A machine that has the name of this one goes first: it can be reached in no other way.
+priv fn is_here(c: Core, name: str) -> bool {
+    name == c.links.id || name == c.links.host && c.links.at(name) is .None
+}
+
+priv fn dialed_machine(c: Core, name: str) -> u64 fails { bc.api.Refusal } {
+    let m = known_machine(c, name)?
+    let known = c.links.machines[m].known
+    if known.member is .None && !known.dials() { fail known.no_way("machine_unknown") }
+    m
+}
+
+/// The machine that a request is for, and the terminal there. `.None` when it is for this core. A core that came over ssh is
+/// a shell of this user, so it may also go on from here to a terminal of a third machine. The others have rights here only.
+priv fn destination(c: Core, side: Side, row: Method, p: std.json.Cursor) -> Option<
+    (u64, str),
+> fails { bc.api.Refusal, std.json.Bad } {
+    let on = word(p, "on")?
+    let want = if row.reach == .Address { word(p, "terminal")? ?? "" } else { "" }
+    if on is .None && !std.text.contains(want, "/") { return .None }
+    if side != .Local && (side != .Peer || on is .Some(_)) {
+        fail bc.api.refuse("denied", "another machine reaches only this one")
+    }
+    if on is .Some(name) {
+        if is_here(c, name) { return .None }
+        if row.reach == .Followed { return .None }
+        if row.reach != .On {
+            fail bc.api.advise(
+                "invalid_params",
+                "${row.name} takes no on",
+                "a terminal of another machine is <machine>/t3",
+            )
+        }
+        return .Some((dialed_machine(c, name)?, ""))
+    }
+    let cut = std.text.split_once(want, "/") catch { std.NotFound { .. } => return .None }
+    if is_here(c, cut.before) { return .None }
+    let m = known_machine(c, cut.before)?
+    let hops = std.text.split(cut.after, "/")
+    let empty = false
+    for hop in hops { if hop.is_empty() { empty = true } }
+    if empty || hops.len() > MAX_HOPS {
+        fail bc.api.refuse("not_found", "no terminal ${bc.api.clip(bc.api.clean(want), MAX_NAME)}")
+    }
+    .Some((m, cut.after.clone()))
+}
+
+/// Passes a request on to machine `m`. What it gets back answers it. A file for a machine behind that one goes whole, because
+/// the steps of a put name no terminal: it has to be there within the time for one answer.
+priv fn relay(
+    mut c: Core,
+    client: u64,
+    request: str,
+    row: Method,
+    m: u64,
+    bare: str,
+    p: std.json.Cursor,
+) needs { std.sys.Clock, std.sys.Fs, std.os.Libc } fails { bc.api.Refusal, std.json.Bad } {
+    let asked = p.opt_f64("timeout")?
+    let stays = row.name == "terminal.run" && p.bool_or("wait", false)?
+    let waits = row.name == "terminal.wait" || p.bool_or("wait", false)?
+        || p.opt_field("output")? is .Some(_)
+    let one = Call {
+        machine: c.links.machines[m].n,
+        client,
+        request: request.clone(),
+        method: row.name.clone(),
+        listens: waits && !stays,
+        until: if waits { patience(mut c, asked)? } else { timeout(asked)? },
+    }
+    let drop: Vec<str> = ["on", "terminal", "caller", "parent", "timeout"]
+    if stays {
+        one.kind = .Start
+        drop.push("wait")
+        drop.push("env")
+    }
+    let size = if row.name == "terminal.put" {
+        decoded_size(p.field("data")?.as_str()?, MAX_PIECE)?
+    } else { 0 }
+    let pieces = !is_chain(bare) && !goes_whole(c, m, size)
+    if row.name == "terminal.put" && !is_chain(bare) { one.kind = .Put(size) }
+    if pieces { drop.push("data") }
+    if row.name == "terminal.wait" {
+        for own in ["mark", "again"] { drop.push(own.clone()) }
+        one.mark = mark_of(p.str_or("mark", "")?)?
+        one.again = p.bool_or("again", false)? && !one.mark.is_empty()
+    }
+    one.parts = parts_of(p, drop)?
+    if stays {
+        let env = if p.get_field("env")? is .Some(raw) {
+            raw.decode<std.Map<str, str>>()?
+        } else { std.Map<str, str>.new() }
+        one.parts.push("\"env\":${std.json.encode(without_pager(env))}")
+    }
+    if pieces { in_pieces(mut c, mut one, p, size)? }
+    if !bare.is_empty() {
+        one.parts.push(part("terminal", bare))
+        one.there = bare.clone()
+    }
+    let caller = p.str_or("caller", "")?
+    for t in c.terms { if t.live() && t.info.address == caller { one.caller = caller.clone() } }
+    if !caller.is_empty() { one.behind = passed_on(c, client, m, caller) }
+    if row.name != "terminal.run" && is_script(caller) {
+        one.caller = caller.clone()
+    }
+    if p.opt_str("parent")? is .Some(want) {
+        let name = c.links.machines[m].known.name.clone()
+        let home = "${name}/"
+        let there = if want.starts_with(home) { want[home.len()..want.len()].clone() } else {
+            want.clone()
+        }
+        one.parts.push(part("parent", there))
+    } else if row.name == "terminal.run" && !p.bool_or("no_parent", false)? {
+        one.parent = one.caller.clone()
+    }
+    let line: u64 = FRAME_SPARE
+    for text in one.parts { line += text.len() + 1 }
+    if line > bc.frame.MAX_PAYLOAD {
+        fail bc.api.refuse(
+            "invalid_params",
+            "a request to another machine has at most ${(bc.frame.MAX_PAYLOAD - FRAME_SPARE) / 1024} KiB",
+        )
+    }
+    submit(mut c, m, move one)?
+}
+
+priv fn passable(c: Core, m: u64, method: str) fails { bc.api.Refusal } {
+    if !c.links.machines[m].known.dials()
+        && (c.links.machines[m].known.member is .Some(_) || !method_named(method)?.guest) {
+        fail c.links.machines[m].known.no_way("denied")
+    }
+    let state = c.links.machines[m].state.clone()
+    if state != "connected" && state != "connecting" { fail not_there(c.links.machines[m]) }
+    if method.starts_with("terminal.put") && method != "terminal.put_finish" && stuck(c, m) {
+        fail piece_late(c, m, "an earlier")
+    }
+    if line_full(c, m) {
+        fail bc.api.advise(
+            "busy",
+            "the line to ${c.links.machines[m].known.name} is full",
+            "try again in a moment",
+        )
+    }
+}
+
+/// Sends a call, once the right that goes with it is on disk.
+priv fn submit(
+    mut c: Core,
+    m: u64,
+    move one: Call,
+) needs { std.sys.Clock, std.sys.Fs, std.os.Libc } fails { bc.api.Refusal } {
+    passable(c, m, one.method)?
+    if !one.parent.is_empty() && (grant(mut c, m, one.parent) || right_waits(c, m, one.parent)) {
+        let (client, request, parent) = (one.client, one.request.clone(), one.parent.clone())
+        return owe(mut c, Owed { client, request, then: .Pass(move one, parent) })
+    }
+    pass_on(mut c, m, move one)?
+}
+
+/// Sends a call now, or keeps it for a line that is on its way.
+priv fn pass_on(
+    mut c: Core,
+    m: u64,
+    move one: Call,
+) needs { std.sys.Clock, std.sys.Fs, std.os.Libc } fails { bc.api.Refusal } {
+    passable(c, m, one.method)?
+    c.config.refresh()
+    let chunk = one.is_chunk()
+    c.links.calls.push(one)
+    if chunk { send_piece_to(mut c, m) } else if c.links.machines[m].state == "connected" {
+        transmit(mut c, m, c.links.calls.len() - 1)
+    }
+}
+
+/// The connection for calls to it. To a machine that only calls here that is its own, where it answers little; it stays
+/// that until the way that a person gave has led to the same core.
+fn Machine.way(m: Machine) -> u64 { if m.known.dials() && !m.untried { m.line } else { m.peer } }
+
+priv fn line_full(c: Core, m: u64) -> bool {
+    let .Some(i) = seat(c, c.links.machines[m].way()) else { return false }
+    c.clients[i].conn.backlog() >= MAX_BACKLOG
+}
+
+priv fn not_there(m: Machine) -> bc.api.Refusal {
+    let name = m.known.name
+    if m.known.is_shut() { return m.known.no_way("denied") }
+    if m.known.member is .Some(_) {
+        let why = if m.why is .Some(w) { ": ${w.message}" } else { "" }
+        let hint = if m.why is .Some(w) { w.hint ?? "bc space ls" } else { "bc space ls" }
+        return bc.api.advise(
+            "unavailable",
+            "${name} is not connected$why; nothing was sent",
+            hint,
+        )
+    }
+    if !m.known.dials() {
+        return bc.api.advise(
+            "unavailable",
+            "${name} is not connected",
+            "it calls this machine: try again when bc machine ls shows it connected",
+        )
+    }
+    let .Some(why) = m.why else {
+        return bc.api.advise(
+            "unavailable",
+            "${name} is not connected",
+            "bc machine connect ${name}",
+        )
+    }
+    bc.api.Refusal {
+        kind: "unavailable",
+        message: "${name} is not connected: ${why.message}",
+        hint: .Some(why.hint.clone() ?? "bc machine connect ${name}"),
+    }
+}
+
+/// Puts call `k` on the line of machine `m`, which is there.
+priv fn transmit(mut c: Core, m: u64, k: u64) needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    c.links.next_call += 1
+    let id = c.links.next_call
+    let cargo = std.mem.replace(mut c.links.calls[k].cargo, "")
+    let one = c.links.calls[k].clone()
+    if one.is_chunk() && one.kind is .Piece(p) {
+        let end = std.num.min(p.at + p.size / 3 * 4, cargo.len())
+        one.parts.push("\"offset\":${p.at / 4 * 3}")
+        one.parts.push("\"data\":\"${cargo[p.at..end]}\"")
+        c.links.calls[k].kind = .Piece(Parcel { id: p.id.clone(), at: end, size: p.size })
+    }
+    c.links.calls[k].cargo = cargo
+    let me = c.links.machines[m].known.calls_me.clone()
+    let caller = if one.caller.is_empty() { one.behind } else { one.caller }
+    if !caller.is_empty() { one.parts.push(part("caller", "${me}/${caller}")) }
+    if !one.parent.is_empty() { one.parts.push(part("parent", "${me}/${one.parent}")) }
+    if one.until is .Some(at) {
+        one.parts.push(
+            "\"timeout\":${std.json.encode((if at > now { (at - now) / MS } else { 0 }).to_f64() / 1000.0)}",
+        )
+    }
+    if !c.links.machines[m].marks && !one.again {
+        one.mark = ""
+        c.links.calls[k].mark = ""
+    }
+    if one.seeks_text() && one.mark.is_empty() && c.links.machines[m].marks {
+        one.mark = "$now-$id"
+        c.links.calls[k].mark = one.mark.clone()
+    }
+    if !one.mark.is_empty() {
+        one.parts.push(part("mark", one.mark))
+        one.parts.push("\"again\":${one.again}")
+    }
+    let far = if one.until is .Some(at) { std.num.max(at, now) } else { now }
+    let endless = one.until is .None
+        && (method_named(one.method) catch { bc.api.Refusal { .. } => { return } }).waits
+    c.links.calls[k].id = id
+    c.links.calls[k].sent = true
+    c.links.calls[k].sent_at = now
+    c.links.calls[k].retry_at = .None
+    c.links.calls[k].deadline = if endless { .None } else if one.again && !one.is_wait() {
+        one.deadline
+    } else {
+        .Some(far + c.config.last.machine_ns + (if one.until is .Some(_) { GRACE_NS } else { 0 }))
+    }
+    tell_machine(mut c, m, request_line(id, one.method, "{${std.text.join(one.parts, ",")}}"))
+    if one.mail is .Some(from) { call_back(mut c, m, id, "\"message\":${std.json.encode(from)},") }
+}
+
+priv fn calls_for_mail(mut c: Core, caller: str, from: str) -> bool {
+    for k in 0..c.links.calls.len() {
+        if c.links.calls[k].caller != caller || !c.links.calls[k].listens
+            || c.links.calls[k].mail is .Some(_) { continue }
+        call_mail(mut c, k, from)
+        return true
+    }
+    false
+}
+
+/// Ends the wait `k` on another machine with a message from `from`.
+priv fn call_mail(mut c: Core, k: u64, from: str) {
+    let one = c.links.calls[k].clone()
+    c.links.calls[k].mail = .Some(from.clone())
+    if one.sent && c.links.by_number(one.machine) is .Some(m) {
+        call_back(mut c, m, one.id, "\"message\":${std.json.encode(from)},")
+    }
+}
+
+priv fn tell_machine(mut c: Core, m: u64, line: str) {
+    if seat(c, c.links.machines[m].way()) is .Some(i) {
+        c.clients[i].put(0, bc.wire.DATA, std.bytes.of_str(line).view_of())
+    }
+}
+
+/// The line is up: what waited for it goes out.
+priv fn transmit_waiting(mut c: Core, m: u64) needs { std.sys.Clock } {
+    let n = c.links.machines[m].n
+    for k in 0..c.links.calls.len() {
+        if c.links.calls[k].machine == n && !c.links.calls[k].sent { transmit(mut c, m, k) }
+    }
+}
+
+/// What machine `m` answers. An id that nobody waits for is ignored: its caller may have gone.
+priv fn answered(
+    mut c: Core,
+    m: u64,
+    line: [u8],
+) needs { std.sys.Clock, std.sys.Fs, std.os.Libc } fails { std.json.Bad } {
+    if std.bytes.find_byte_opt(line, '\n') is .Some(_) { fail not_valid() }
+    let doc = std.json.Cursor.new(line)
+    let id = doc.opt_u64("id")? ?? 0
+    let n = c.links.machines[m].n
+    let at = c.links.calls.len()
+    for k in 0..c.links.calls.len() {
+        if c.links.calls[k].sent && c.links.calls[k].id == id && c.links.calls[k].machine == n {
+            at = k
+        }
+    }
+    let .Some(one) = c.links.calls.try_remove(at) else { return }
+    if one.kind is .Follow {
+        c.links.machines[m].quickest = std.sys.Clock.now() - one.sent_at
+        let .Some(result) = doc.get_field("result")? else {
+            give_up(mut c, m, not_bc(c.links.machines[m].known.name.clone()))
+            return
+        }
+        followed(mut c, m, result)?
+        return
+    }
+    if one.kind is .Piece(_) && one.client == NOBODY {
+        send_piece_to(mut c, m)
+        return
+    }
+    let name = c.links.machines[m].known.name.clone()
+    let said: Option<str> = try {
+        if doc.get_field("error")? is .Some(e) {
+            let why = far_refusal(name, e)?
+            fail if why.kind == "lost" && one.seeks_text() { lost(one, name, why) } else { why }
+        }
+        concluded(mut c, m, mut one, doc.field("result")?)?
+    } catch {
+        bc.api.Refusal { kind, message, hint } => {
+            let begun = one.begun ?? one.sent_at
+            if one.method == "terminal.put_begin" && message == "${name}: $NO_ROOM"
+                && std.sys.Clock.now() < begun + ROOM_LIMIT_NS {
+                c.links.calls.push(
+                    Call {
+                        sent: false,
+                        deadline: .None,
+                        retry_at: .Some(std.sys.Clock.now() + ROOM_NS),
+                        begun: .Some(begun),
+                        ..one,
+                    },
+                )
+                return
+            }
+            disappoint(mut c, one, bc.api.Refusal { kind, message, hint })
+            .None
+        },
+        std.json.Bad { .. } => {
+            disappoint(
+                mut c,
+                one,
+                lost(
+                    one,
+                    name,
+                    bc.api.refuse(
+                        "unavailable",
+                        "${name} sent an answer that bc does not understand",
+                    ),
+                ),
+            )
+            .None
+        },
+    }
+    if !one.parent.is_empty() { prune_kin(mut c, m) }
+    if one.is_chunk() { send_piece_to(mut c, m) }
+    if said is .Some(answer) { reply_to(mut c, one.client, one.request, answer) }
+}
+
+/// The answer for the caller of `one`, or `.None` when it has to wait for more.
+priv fn concluded(mut c: Core, m: u64, mut one: Call, result: std.json.Cursor) -> Option<
+    str,
+> needs { std.sys.Clock, std.sys.Fs, std.os.Libc } fails { bc.api.Refusal, std.json.Bad } {
+    let names = c.links.machines[m].names(one.there)
+    match one.kind {
+        .Start => {
+            let first: Option<bc.api.FirstMessage> = if result.get_field("first_message")? is .Some(
+                raw,
+            ) {
+                std.json.decode<Option<bc.api.FirstMessage>>(
+                    bc.api.calm(std.json.encode(raw.decode<Option<bc.api.FirstMessage>>()?)),
+                )?
+            } else { .None }
+            let info = names.terminal(result.decode<bc.api.Terminal>()?)?
+            if first is .Some(f) && (!f.sent || f.started == .Some(false)) {
+                return .Some(
+                    result_line(
+                        one.request,
+                        std.json.encode(
+                            bc.api.Finished {
+                                terminal: bc.api.Terminal { first_message: first, ..info },
+                                output: "",
+                            },
+                        ),
+                    ),
+                )
+            }
+            let there = bare(info.address)
+            submit(
+                mut c,
+                m,
+                Call {
+                    machine: one.machine,
+                    client: one.client,
+                    request: one.request.clone(),
+                    method: "terminal.wait",
+                    kind: .Whole(first.clone()),
+                    parts: [
+                        part("terminal", there),
+                        part("whole", if first is .Some(_) { "turn" } else { "exit" }),
+                    ],
+                    caller: one.caller.clone(),
+                    listens: first is .Some(_),
+                    until: one.until,
+                    there,
+                },
+            )?
+            .None
+        },
+        .Whole(first) => {
+            let done = names.finished(result.decode<bc.api.Finished>()?)?
+            done.terminal.first_message = first.clone()
+            acquaint(mut c, m, one)
+            .Some(result_line(one.request, bc.api.calm(std.json.encode(done))))
+        },
+        .Attach(n) => relayed(mut c, m, one, n, result)?,
+        .Tunnel(n) => tunneled(mut c, m, one, n, result)?,
+        .Piece(done) => next_piece(mut c, m, mut one, done, result)?,
+        .Put(size) => {
+            let _ = measured(
+                mut c,
+                m,
+                if size > FIRST_PIECE { size } else { 0 },
+                std.sys.Clock.now() - one.sent_at,
+            )
+            .Some(result_line(one.request, names.answer(one.method, result)?))
+        },
+        .Look => {
+            looked(mut c, m, one.there, result.decode<bc.api.ReadResult>()?.text)
+            .None
+        },
+        _ => {
+            let answer = names.answer(one.method, result)?
+            acquaint(mut c, m, one)
+            if one.method == "terminal.run" && result.opt_str("terminal")? is .Some(there) {
+                told_between(mut c, "${c.links.machines[m].known.name}/$there", one.caller)
+            }
+            .Some(result_line(one.request, answer))
+        },
+    }
+}
+
+/// An error of another core. Its words are shown to people, and its kind may only be a word.
+priv fn far_refusal(name: str, e: std.json.Cursor) -> bc.api.Refusal fails { std.json.Bad } {
+    let message = "${name}: ${bc.api.clip(bc.api.clean(e.str_or("message", "it refused the request")?), MAX_WHY)}"
+    let kind = "unavailable"
+    let hint: Option<str> = .None
+    if (e.get_field("data")? ?? e).decode<Option<std.json.Value>>()? is .Some(_)
+        && e.get_field("data")? is .Some(raw) && raw.kind()? == .Object {
+        let given = raw.str_or("kind", "")?
+        if good_kind(given) { kind = given }
+        if raw.opt_str("hint")? is .Some(h) { hint = .Some(bc.api.clip(bc.api.clean(h), MAX_WHY)) }
+    }
+    bc.api.Refusal { kind, message, hint }
+}
+
+priv fn good_kind(kind: str) -> bool {
+    for i in 0..kind.len() {
+        let b = kind.byte(i)
+        if (b < 'a' || b > 'z') && b != '_' { return false }
+    }
+    kind.len() > 0 && kind.len() <= MAX_KIND
+}
+
+fn Call.is_look(one: Call) -> bool { one.kind is .Pass && only_looks(one.method) }
+
+fn Call.is_wait(one: Call) -> bool { one.method == "terminal.wait" }
+
+/// Whether the core over there looks for a text. A new wait begins at a new place, so only the first one is good.
+fn Call.seeks_text(one: Call) -> bool {
+    if !one.is_wait() { return false }
+    for text in one.parts { if text.starts_with("\"output\":\"") { return true } }
+    false
+}
+
+/// What to tell a caller whose request got lost with its line. `why` is right for a request that changed nothing.
+priv fn lost(one: Call, name: str, why: bc.api.Refusal) -> bc.api.Refusal {
+    if (one.sent || one.again) && one.seeks_text() {
+        return text_lost(why.message, "${name}/${one.there}")
+    }
+    if !one.sent
+        || (method_named(one.method) catch { bc.api.Refusal { .. } => return why.clone() }).safe {
+        return why.clone()
+    }
+    bc.api.advise(
+        "lost",
+        "${why.message}; it may have happened there",
+        "look first (bc ls, bc read ${name}/<t>), then repeat it if it did not",
+    )
+}
+
+/// Tells the caller of `one` that there will be no answer.
+priv fn disappoint(mut c: Core, one: Call, why: bc.api.Refusal) {
+    abandon(mut c, one)
+    if one.kind is .Attach(n) { unrelayed(mut c, one, n, why) }
+    if one.kind is .Tunnel(_) { drop_tunnel(mut c, one.client) }
+    if one.kind is .Look && c.links.by_number(one.machine) is .Some(m) {
+        looked(mut c, m, one.there, "")
+    }
+    if one.client != NOBODY {
+        reply_to(mut c, one.client, one.request, refusal_line(one.request, why))
+    }
+}
+
+/// Whether it goes out again over the next line. What changes nothing does so once, before its first deadline.
+fn Call.lasts(one: Call) -> bool {
+    if one.is_wait() { return !(one.sent && one.seeks_text() && one.mark.is_empty()) }
+    if one.kind is .Attach(_) { return one.client == NOBODY }
+    one.kind is .Pass && !one.again
+        && (method_named(one.method) catch { bc.api.Refusal { .. } => return false }).safe
+}
+
+/// The line of machine `m` is gone, or the machine itself when it is unknown now. The callers that cannot go on with the
+/// next line hear of it now. What goes out again has a limit for that, also when the program there may take as long as it
+/// likes: else a machine that does not come back holds its caller for ever.
+priv fn lose_calls(mut c: Core, m: u64, why: bc.api.Refusal) needs { std.sys.Clock } {
+    let n = c.links.machines[m].n
+    let name = c.links.machines[m].known.name.clone()
+    let shut = c.links.machines[m].known.is_shut()
+    let removed = shut || why.kind == "machine_unknown"
+    let why = if shut { c.links.machines[m].known.no_way("denied") } else { why.clone() }
+    let all: Vec<Call> = std.mem.replace(mut c.links.calls, [])
+    for one in move all {
+        if one.machine != n || !removed && !one.sent && !one.is_chunk() {
+            c.links.calls.push(one)
+            continue
+        }
+        if one.kind is .Follow || one.kind is .Look { continue }
+        if one.lasts() && !removed {
+            let deadline = one.deadline ?? std.sys.Clock.now() + c.config.last.machine_ns
+            c.links.calls.push(Call { sent: false, again: true, deadline: .Some(deadline), ..one })
+            continue
+        }
+        disappoint(mut c, one, lost(one, name, why))
+    }
+}
+
+/// The line did not come. What was already accepted there keeps waiting for a better one.
+priv fn refuse_unsent(mut c: Core, m: u64) {
+    let n = c.links.machines[m].n
+    let shut = c.links.machines[m].known.is_shut()
+    let why = not_there(c.links.machines[m])
+    let all: Vec<Call> = std.mem.replace(mut c.links.calls, [])
+    for one in move all {
+        if one.machine != n || one.sent || one.again && !shut { c.links.calls.push(one) } else {
+            disappoint(mut c, one, why)
+        }
+    }
+}
+
+fn Call.ends(one: Call) -> Option<u64> {
+    if one.sent || one.again && !one.is_wait() { one.deadline } else if one.again {
+        one.until
+    } else {
+        .None
+    }
+}
+
+priv fn line_up(c: Core, one: Call) -> bool {
+    c.links.by_number(one.machine) is .Some(m) && c.links.machines[m].state == "connected"
+}
+
+/// Answers the calls that waited too long. The other core forgets them too.
+priv fn calls_due(mut c: Core, now: u64) needs { std.sys.Clock } {
+    let k: u64 = 0
+    while k < c.links.calls.len() {
+        if c.links.calls[k].retry_at is .Some(at) && at <= now && line_up(c, c.links.calls[k])
+            && c.links.by_number(c.links.calls[k].machine) is .Some(m) { transmit(mut c, m, k) }
+        if !(c.links.calls[k].ends() is .Some(at) && at <= now) {
+            k += 1
+            continue
+        }
+        if c.links.calls[k].is_chunk() && c.links.by_number(c.links.calls[k].machine) is .Some(m) {
+            piece_due(mut c, m, k, now)
+            k = 0
+            continue
+        }
+        let .Some(one) = c.links.calls.try_remove(k) else { return }
+        let .Some(m) = c.links.by_number(one.machine) else { continue }
+        let name = c.links.machines[m].known.name.clone()
+        if one.kind is .Follow {
+            give_up(mut c, m, bc.api.refuse("unreachable", "${name} did not answer in time"))
+            continue
+        }
+        if one.sent { call_back(mut c, m, one.id, "") }
+        if one.kind is .Put(_) { c.links.machines[m].carries = FIRST_PIECE }
+        disappoint(
+            mut c,
+            one,
+            lost(
+                one,
+                name,
+                bc.api.refuse(
+                    "unavailable",
+                    if one.sent { "${name} did not answer in time" } else {
+                        "the line to ${name} did not come back in time"
+                    },
+                ),
+            ),
+        )
+    }
+}
+
+/// Tells the other core that nobody waits for the answer to `id`, or, with `more`, why it should come now.
+priv fn call_back(mut c: Core, m: u64, id: u64, more: str) {
+    tell_machine(
+        mut c,
+        m,
+        "{\"jsonrpc\":\"2.0\",\"method\":\"$$/cancelRequest\",\"params\":{${more}\"id\":${id}}}",
+    )
+}
+
+/// `client` has left, or takes back one request: nobody waits for those answers. With `keep` a wait for output goes on
+/// over there, because the core that asked may come back for it.
+priv fn drop_calls(mut c: Core, client: u64, request: Option<str>, keep: bool) {
+    c.owed.retain { o =>
+        !(o.then is .Pass(_, _)) || o.client != client || request is .Some(r) && r != o.request
+    }
+    let k: u64 = 0
+    while k < c.links.calls.len() {
+        if c.links.calls[k].client != client || request is .Some(r) && r != c.links.calls[k].request {
+            k += 1
+            continue
+        }
+        if c.links.calls[k].is_chunk() && c.links.calls[k].sent {
+            abandon(mut c, forsaken(mut c, k))
+            continue
+        }
+        let .Some(one) = c.links.calls.try_remove(k) else { return }
+        if one.sent && c.links.by_number(one.machine) is .Some(m) {
+            call_back(
+                mut c,
+                m,
+                one.id,
+                if keep && !one.mark.is_empty() { "\"keep\":true," } else { "" },
+            )
+        }
+        abandon(mut c, one)
+    }
+}
+
+/// `caller` came from the core behind `client` and goes on to machine `m`. A name in the path promises that an answer can
+/// come back over it: `m` calls this core, and this core calls that one. Else the id of that core stands there.
+priv fn passed_on(c: Core, client: u64, m: u64, caller: str) -> str {
+    let .Some(from) = c.links.behind(client) else { return "" }
+    let known = c.links.machines[from].known
+    let returns = known.dials() && seat(c, c.links.machines[m].peer) is .Some(i)
+        && c.clients[i].side == .Peer
+    "${if returns { known.name } else { known.id }}/${bare(caller)}"
+}
+
+/// The core that calls speaks of its own terminals as `<its name here>/t5`, of those that call through it as
+/// `<its name here>/box/t5`, and never for others.
+priv fn peer_params(
+    c: Core,
+    client: u64,
+    p: std.json.Cursor,
+) -> str fails { bc.api.Refusal, std.json.Bad } {
+    let parts = parts_of(p, ["caller", "parent"])?
+    let caller = p.str_or("caller", "")?
+    if guest_name(c, client) is .Some(name) && caller.starts_with("${name}/")
+        && good_caller(bare(caller)) {
+        parts.push(part("caller", caller))
+    }
+    if p.opt_str("parent")? is .Some(parent) {
+        if std.text.contains(parent, "/") && !from_peer(c, client, parent) {
+            fail bc.api.refuse(
+                "denied",
+                "a parent is a terminal here or one of the core that calls",
+            )
+        }
+        parts.push(part("parent", parent))
+    }
+    "{${std.text.join(parts, ",")}}"
+}
+
+/// Whether `address` is a terminal of the core behind `client`.
+priv fn from_peer(c: Core, client: u64, address: str) -> bool {
+    let .Some(name) = guest_name(c, client) else { return false }
+    address.starts_with("${name}/") && number(address[name.len() + 1..address.len()]) is .Some(_)
+}
+
+/// The name here of the machine that asks as `client`.
+priv fn guest_name(c: Core, client: u64) -> Option<str> {
+    if c.clients[seat(c, client)?].side.member() is .Some(from) { return name_of(c, from) }
+    let m = c.links.behind(client)?
+    if c.links.machines[m].peer == client { .Some(c.links.machines[m].known.name.clone()) } else {
+        .None
+    }
+}
+
+/// What another core may name behind its own name as the one who asks.
+priv fn good_caller(said: str) -> bool { good_path(said) || is_script(said) }
+
+/// Whether `caller` is a shell or a script, as our command line names it: only this may stand behind our name there.
+priv fn is_script(caller: str) -> bool {
+    if !caller.starts_with(bc.api.SCRIPT) || caller.len() > MAX_CALLER / 2 { return false }
+    for i in bc.api.SCRIPT.len()..caller.len() {
+        if (caller.byte(i) < '0' || caller.byte(i) > '9') && caller.byte(i) != ':' { return false }
+    }
+    true
+}

@@ -1,0 +1,462 @@
+namespace bc.core
+
+const SWEEP: std.sys.Token = std.sys.Token { raw: 4 }
+
+/// Twice what a sweep takes at most.
+const SWEEP_NS: u64 = 6000 * MS
+
+/// The pause after a holder that did not come up: this, and twice as long each time.
+const AGAIN_NS: u64 = 250 * MS
+const MAX_AGAIN_NS: u64 = 30000 * MS
+
+/// A holder that ends the connection is asked again, but not so soon after the last time.
+const RELINK_NS: u64 = 1000 * MS
+
+/// How long clients wait at the door for a holder that says nothing.
+const SILENCE_NS: u64 = 5000 * MS
+
+/// How long the system may take to end a holder that did not end by itself.
+const FORCE_NS: u64 = 1000 * MS
+
+const SCOPE_BYTES: u64 = 16
+
+/// A process as `server.status` names it.
+@derive(std.Json, Eq)
+struct Who { pid: u32, instance: str }
+
+/// A holder over TCP before its `WELCOME`: the system does not say who is at the other end, and nobody may signal it.
+const UNNAMED: Who = Who { pid: 0, instance: "" }
+
+/// The connection to one holder.
+linear struct Link {
+    conn: bc.conn.Conn,
+    watch: bc.conn.Watch,
+    token: std.sys.Token,
+    /// Where it listens, or empty when it must not be asked again.
+    path: str,
+    /// `.None` while there is no holder.
+    who: Option<Who>,
+    since: u64,
+    /// The terminals whose programs it has, or will have as soon as it reads this.
+    ids: Vec<u32>,
+    /// It has said `WELCOME`.
+    met: bool,
+    /// Terminals of its `WELCOME` whose `TAIL` is still to come.
+    expected: Vec<bc.holder.Held>,
+    /// It has nothing left and was told to go.
+    done: bool,
+}
+
+/// What this core knows of its holder. When that is gone the core stays: it ends what the programs left, and starts
+/// the next holder when there is something to run.
+linear struct Keeper {
+    /// The holder of the core before this one.
+    before: Option<Who>,
+    /// This core started it and it has not said `WELCOME` yet.
+    fresh: bool,
+    tries: u64,
+    again_at: u64,
+    /// A stop has told it to go, or would have.
+    bye: bool,
+    forced: bool,
+    /// The scopes of programs whose end nobody saw. They are saved, so the next core goes on with them.
+    leftovers: Vec<str>,
+    sweep_at: u64,
+    /// One at most.
+    sweeper: Vec<Sweeper>,
+    /// Processes that end or have ended, for the system to forget.
+    ending: Vec<i32>,
+}
+
+/// The process that ends what `scopes` left.
+linear struct Sweeper {
+    conn: bc.conn.Conn,
+    watch: bc.conn.Watch,
+    pid: i32,
+    scopes: Vec<str>,
+    deadline: Option<u64>,
+}
+
+fn Link.new(
+    token: std.sys.Token,
+    path: str,
+    move conn: bc.conn.Conn,
+    now: u64,
+) -> Link needs { std.os.Libc, std.sys.Fs } {
+    let who = if conn.fd is .Some(fd) { who_holds(fd) } else { Option<Who>.None }
+    Link {
+        conn,
+        watch: bc.conn.IDLE,
+        token,
+        path: path.clone(),
+        who: .Some(who ?? UNNAMED),
+        since: now,
+        ids: [],
+        met: false,
+        expected: [],
+        done: false,
+    }
+}
+
+fn Link.close(move l: Link) needs { std.sys.Net } {
+    let Link { conn, .. } = move l
+    bc.conn.Conn.close(move conn)
+}
+
+priv fn link_at(c: Core, token: std.sys.Token) -> Option<u64> {
+    for h in 0..c.holders.len() { if c.holders[h].token == token { return .Some(h) } }
+    .None
+}
+
+priv fn any_holder(c: Core) -> bool {
+    for h in 0..c.holders.len() { if c.holders[h].who is .Some(_) { return true } }
+    false
+}
+
+/// The holder that has the program of terminal `id`.
+priv fn holder_of(c: Core, id: u32) -> Option<u64> {
+    for h in 0..c.holders.len() { if c.holders[h].ids.contains(id) { return .Some(h) } }
+    .None
+}
+
+fn Keeper.new(before: Option<Who>, leftovers: Vec<str>) -> Keeper {
+    Keeper {
+        before: before.clone(),
+        fresh: false,
+        tries: 0,
+        again_at: 0,
+        bye: false,
+        forced: false,
+        leftovers: leftovers.clone(),
+        sweep_at: 0,
+        sweeper: [],
+        ending: [],
+    }
+}
+
+/// A sweep goes on without the core.
+fn Keeper.close(move k: Keeper) needs { std.sys.Net } {
+    let Keeper { sweeper, .. } = move k
+    for one in move sweeper { close_sweeper(move one) }
+}
+
+priv fn close_sweeper(move one: Sweeper) needs { std.sys.Net } {
+    let Sweeper { conn, .. } = move one
+    bc.conn.Conn.close(move conn)
+}
+
+/// The process at the other end of the holder's socket. It is not in the protocol, so it is known for the
+/// holder of an older bc too.
+fn who_holds(fd: std.os.Fd) -> Option<Who> needs { std.os.Libc, std.sys.Fs } {
+    let peer = std.os.unix_peer(fd) catch { std.os.Errno { .. } => { return .None } }
+    let .Some(pid) = peer.pid() else { return .None }
+    .Some(who_is(pid.to_u32()))
+}
+
+priv fn who_is(pid: u32) -> Who needs { std.sys.Fs } {
+    let start = if bc.resume.being(pid) is .Some(b) { b.start } else { 0 }
+    Who { pid, instance: "${pid}-${start}" }
+}
+
+/// A new scope for one program.
+priv fn new_scope() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    std.enc.hex_str(std.sys.Random.bytes(SCOPE_BYTES)?)
+}
+
+/// The connection to a holder has ended. One that still answers has all its programs, and is asked again.
+priv fn holder_ended(
+    mut c: Core,
+    h: u64,
+) needs { bc.native.Quic, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.os.Libc, std.sys.ProcSys, std.sys.Process } fails { std.sys.IoError } {
+    let .Some(was) = c.holders[h].who.take() else { return }
+    let now = std.sys.Clock.now()
+    let token = c.holders[h].token
+    let have = c.holders[h].watch
+    c.holders[h].conn.watch(mut c.poller, token, mut have, bc.conn.IDLE)?
+    c.holders[h].watch = have
+    c.holders[h].conn.rx = std.bytes.Bytes.new()
+    c.holders[h].conn.tx = std.bytes.Bytes.new()
+    c.holders[h].expected = []
+    if !c.holders[h].done && relinked(mut c, h, now) { return }
+    kill_holder(was)
+    c.holders[h].ids = []
+    c.holders[h].met = true
+    let how = if c.holders[h].done { "expected drain" } else if c.keeper.bye { "expected" } else {
+        UNEXPECTED
+    }
+    if h == 0 { c.keeper.fresh = false } else {
+        std.sys.Fs.remove(c.holders[h].path) ?? ()
+        if c.holders.try_remove(h) is .Some(old) { old.close() }
+    }
+    if c.keeper.bye && !any_holder(c) { c.stop_by = .Some(now + SWEEP_NS) }
+    if !c.welcomed { return all_met(mut c) }
+    say_lost(was, "EOF", lost_of(c), how)
+    lose_others(mut c, "holder_lost")
+}
+
+/// One that ended the connection but lives on is of no use to anybody, and would start a core of its own.
+priv fn kill_holder(who: Who) needs { std.sys.ProcSys, std.sys.Fs } {
+    if who != UNNAMED && who_is(who.pid) == who {
+        let _ = std.sys.ProcSys.kill(who.pid.to_i32(), std.sys.SIGKILL)
+    }
+}
+
+/// How many programs should run but no holder has them.
+priv fn lost_of(c: Core) -> u64 {
+    let n: u64 = 0
+    for t in c.terms {
+        if t.live() && t.info.pid is .Some(_) && holder_of(c, t.id) is .None { n += 1 }
+    }
+    n
+}
+
+/// When clients may come in although a holder has not said what it runs, to hear that.
+priv fn silent_at(c: Core) -> Option<u64> {
+    if c.welcomed { return .None }
+    for l in c.holders { if !l.met { return .Some(l.since + SILENCE_NS) } }
+    .None
+}
+
+/// Its programs may still run, so nothing is given up for it. Only a stop ends it.
+priv fn silent(c: Core) -> bool needs { std.sys.Clock } {
+    silent_at(c) is .Some(at) && at <= std.sys.Clock.now()
+}
+
+priv fn goes_in_silence(method: str) -> bool {
+    method == "hello" || method == "server.status" || method == "server.stop"
+}
+
+/// What the log says when a holder is gone.
+const LOST: str = ", live terminals lost="
+const UNEXPECTED: str = "unexpected"
+
+priv fn say_lost(who: Who, what: str, lost: u64, how: str) needs { std.os.Libc } {
+    std.os.eprint(
+        "bc: holder pid=${who.pid} instance=${who.instance}: ${what}${LOST}${lost}, ${how}\n",
+    ) ?? ()
+}
+
+/// Clients may come in once every holder has said what it runs. What none of them has is lost.
+priv fn all_met(mut c: Core) needs { std.sys.Clock, std.os.Libc, std.sys.Fs, std.sys.Process } {
+    if c.welcomed { return }
+    for h in 0..c.holders.len() {
+        if !c.holders[h].met || !c.holders[h].expected.is_empty() { return }
+    }
+    c.welcomed = true
+    c.opens_by = std.sys.Clock.now() + REPLAY_NS
+    let lost = lost_of(c)
+    if c.keeper.before.take() is .Some(was) && lost > 0 {
+        say_lost(was, "stopped_by_restart", lost, UNEXPECTED)
+    }
+    lose_others(mut c, "stopped_by_restart")
+}
+
+priv fn relinked(
+    mut c: Core,
+    h: u64,
+    now: u64,
+) -> bool needs { bc.native.Quic, std.sys.Clock, std.os.Libc, std.sys.Fs, std.sys.Net } {
+    if !may_ask_again(c.holders[h], now) { return false }
+    let fd = bc.local.reconnect(c.holders[h].path) catch {
+        std.sys.IoError { .. } => { return false },
+    }
+    c.holders[h].who = .Some(who_holds(fd) ?? UNNAMED)
+    c.holders[h].ids = []
+    c.holders[h].met = false
+    link(mut c.holders[h], bc.conn.Conn.new(move fd), now)
+    if h == 0 { c.keeper.fresh = false }
+    c.welcomed = false
+    if c.keeper.bye { say_bye(mut c.holders[h]) }
+    true
+}
+
+/// Whether the holder said only what a core can take. The connection to one that did not is as good as ended. When
+/// it cannot be asked again, this core ends instead, and the programs go on for the next one.
+fn hear_sense(
+    mut c: Core,
+    h: u64,
+) -> bool needs { std.sys.Clock, std.sys.Fs, std.os.Libc, std.sys.Process } fails { BadHolder } {
+    hear(mut c, h) catch {
+        BadHolder {} => {
+            if !may_ask_again(c.holders[h], std.sys.Clock.now()) { fail BadHolder {} }
+            return false
+        },
+    }
+    true
+}
+
+priv fn may_ask_again(l: Link, now: u64) -> bool {
+    !l.path.is_empty() && now >= l.since + RELINK_NS
+}
+
+/// It ends every program that it has, and goes.
+priv fn say_bye(mut l: Link) {
+    let json = std.bytes.of_str(std.json.encode(bc.holder.Goodbye { shutdown: true }))
+    bc.frame.push(mut l.conn.tx, 0, bc.holder.GOODBYE, json.view_of())
+}
+
+priv fn link(mut l: Link, move conn: bc.conn.Conn, now: u64) needs { std.sys.Net } {
+    std.mem.swap(mut conn.tx, mut l.conn.tx)
+    let old = std.mem.replace(mut l.conn, move conn)
+    bc.conn.Conn.close(move old)
+    l.since = now
+}
+
+/// Starts a holder once there is something for it. The connection is its first one, so nobody can come between.
+priv fn bring_holder(
+    mut c: Core,
+) needs { std.sys.Clock, std.sys.Env, std.sys.Net, std.sys.Unix, std.sys.ProcSys, std.sys.Fs, std.os.Libc, std.sys.Process } {
+    let now = std.sys.Clock.now()
+    if !lacks_holder(c) || now < c.keeper.again_at { return }
+    c.keeper.again_at = now
+        + std.num.min(
+            AGAIN_NS << std.num.min(c.keeper.tries, 10),
+            MAX_AGAIN_NS,
+        )
+    c.keeper.tries += 1
+    let env: Vec<str> = [bc.child.MARK]
+    for (k, v) in std.sys.Env.vars() { if k != bc.child.RUNTIME { env.push("${k}=${v}") } }
+    let name = bc.server.program() catch { std.sys.IoError { .. } => "bc" }
+    let args = ["holder", c.holders[0].path.clone(), c.socket.clone(), bc.child.LINKED]
+    let (pid, io) = bc.child.writer(name, args, env, []) catch {
+        std.os.Errno { code } => { return say_unstarted("a holder", "error ${code}") },
+        std.sys.IoError { kind, .. } => { return say_unstarted("a holder", "${kind}") },
+    }
+    link(mut c.holders[0], bc.conn.Conn.new(move io), now)
+    c.holders[0].who = .Some(who_is(pid.to_u32()))
+    c.keeper.fresh = true
+    c.keeper.ending.push(pid)
+}
+
+priv fn say_unstarted(what: str, why: str) needs { std.os.Libc } {
+    std.os.eprint("bc: cannot start ${what}, will try again: ${why}\n") ?? ()
+}
+
+priv fn lacks_holder(c: Core) -> bool {
+    c.holders[0].who is .None && c.holders[0].conn.backlog() > 0 && !c.stopping
+        && !c.holders[0].path.is_empty()
+}
+
+/// Notes what the programs that no holder has may have left. One that waits for its save has not started.
+priv fn shed(mut c: Core) {
+    for i in 0..c.terms.len() {
+        let id = c.terms[i].id
+        if holder_of(c, id) is .Some(_) || (c.owed.any { o => o.term == id && o.then is .Start(_) }) {
+            continue
+        }
+        if c.terms[i].scope.take() is .Some(scope) {
+            c.keeper.leftovers.push(scope)
+            c.shelf.dirty = true
+        }
+    }
+}
+
+/// Has the leftovers ended, and what has ended forgotten.
+priv fn sweep_due(
+    mut c: Core,
+    now: u64,
+) needs { std.sys.ProcSys, std.sys.Net, std.sys.Unix, std.os.Libc } {
+    c.keeper.ending.retain { pid => !bc.child.reaped(pid) }
+    if !c.keeper.sweeper.is_empty() {
+        if c.keeper.sweeper[0].deadline is .Some(d) && d <= now {
+            c.keeper.sweeper[0].deadline = .None
+            bc.child.end(c.keeper.sweeper[0].pid)
+        }
+        return
+    }
+    if c.keeper.leftovers.is_empty() || now < c.keeper.sweep_at { return }
+    c.keeper.sweep_at = now + RETRY_NS
+    let args: Vec<str> = [bc.child.SWEEPER]
+    for one in c.keeper.leftovers { args.push(one.clone()) }
+    let (pid, io) = bc.child.writer("bc", args, [], []) catch {
+        std.os.Errno { code } => { return say_unstarted("a sweep", "error ${code}") },
+        std.sys.IoError { kind, .. } => { return say_unstarted("a sweep", "${kind}") },
+    }
+    c.keeper.sweeper.push(
+        Sweeper {
+            conn: bc.conn.Conn.new(move io),
+            watch: bc.conn.IDLE,
+            pid,
+            scopes: c.keeper.leftovers.clone(),
+            deadline: .Some(now + SWEEP_NS),
+        },
+    )
+}
+
+/// The end of the connection is the end of the sweep.
+priv fn attend_sweeper(mut c: Core) needs { std.sys.Net, std.sys.Poll } {
+    if c.keeper.sweeper.is_empty() || c.keeper.sweeper[0].conn.fill() { return }
+    let .Some(one) = c.keeper.sweeper.try_pop() else { return }
+    one.conn.watch(mut c.poller, SWEEP, mut one.watch, bc.conn.IDLE) ?? ()
+    c.keeper.leftovers.retain { scope => !one.scopes.contains(scope) }
+    c.keeper.sweep_at = 0
+    c.keeper.ending.push(one.pid)
+    c.shelf.dirty = true
+    close_sweeper(move one)
+}
+
+/// A holder that is gone says so through the poll, after its last words. An older one is read only after the first has
+/// spoken: until then nobody can use what it says.
+priv fn settle_holder(
+    mut c: Core,
+) needs { std.sys.Clock, std.sys.Env, std.sys.Net, std.sys.Unix, std.sys.ProcSys, std.sys.Poll, std.sys.Fs, std.os.Libc, std.sys.Process } fails { std.sys.IoError } {
+    let ends = bc.conn.Watch { read: true, write: false, hangup: true }
+    if !c.keeper.sweeper.is_empty() {
+        let have = c.keeper.sweeper[0].watch
+        c.keeper.sweeper[0].conn.watch(mut c.poller, SWEEP, mut have, ends)?
+        c.keeper.sweeper[0].watch = have
+    }
+    bring_holder(mut c)
+    let stuffed = c.behind && c.terms.any { t => t.coming.len() > TOO_MUCH }
+    for h in 0..c.holders.len() {
+        if c.holders[h].who is .None { continue }
+        if h > 0 && c.welcomed && !c.holders[h].done && c.holders[h].ids.is_empty() {
+            c.holders[h].done = true
+            say_bye(mut c.holders[h])
+        }
+        let _ = c.holders[h].conn.flush()
+        let want = bc.conn.Watch {
+            read: (h == 0 || c.holders[0].met) && !stuffed,
+            write: c.holders[h].conn.backlog() > 0,
+            hangup: true,
+        }
+        let have = c.holders[h].watch
+        let token = c.holders[h].token
+        c.holders[h].conn.watch(mut c.poller, token, mut have, want)?
+        c.holders[h].watch = have
+    }
+}
+
+/// The end of a stop: the holder is gone, and nothing of what it had runs. It goes by force when it takes too long.
+priv fn bye_due(
+    mut c: Core,
+    now: u64,
+) needs { std.sys.ProcSys, std.sys.Fs } {
+    if !c.keeper.bye { return }
+    let late = c.stop_by is .Some(by) && now >= by
+    if any_holder(c) {
+        if !late { return }
+        if !c.keeper.forced {
+            c.keeper.forced = true
+            c.stop_by = .Some(now + FORCE_NS)
+            for h in 0..c.holders.len() {
+                if c.holders[h].who is .Some(w) { kill_holder(w) }
+            }
+            return
+        }
+    } else if !late && !(c.keeper.sweeper.is_empty() && c.keeper.leftovers.is_empty()) { return }
+    for (client, request) in std.mem.replace(mut c.stops, []) {
+        let json = std.json.encode(bc.api.Stopped { stopped: true })
+        reply_to(mut c, client, request, result_line(request, json))
+    }
+    c.told_to_end = true
+}
+
+/// The scope for the next program of terminal `i`. Without one it runs all the same, and nothing finds its leftovers.
+priv fn scope_of(mut c: Core, i: u64) -> str needs { std.sys.Random } {
+    let scope = new_scope() catch { std.os.Errno { .. } => { return "" } }
+    c.terms[i].scope = .Some(scope.clone())
+    scope
+}
+
+priv fn is_scope(text: str) -> bool { bc.resume.is_token(text) }

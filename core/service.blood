@@ -1,0 +1,201 @@
+namespace bc.service
+
+/// At a shutdown systemd ends units against their order. This one does nothing but stand between the holder, which is
+/// ordered before it, and the core, which is after it: so the core saves before the programs end.
+const BETWEEN: str = "bc-shutdown.service"
+const HOLDER: str = "holder"
+const PREFIX: str = "bc-"
+const NAME_BYTES: u64 = 4
+const LIMIT_NS: u64 = 5000000000
+const MAX_WORDS: u64 = 4096
+
+/// What a quoted value of an environment file escapes. The first one also escapes the others.
+const SPECIAL: Vec<str> = ["\\", "\"", "`", "$$"]
+const ENVIRONMENT: str = "environment"
+
+/// Starts this program with `args` as a service of the user, apart from the login that asks. Gives the folder that
+/// exists as long as the service does. `.None`: it did not start, the log says why, and the plain way is left.
+pub fn begin(
+    m: bc.manager.Manager,
+    program: str,
+    args: [str],
+    log: str,
+    env: Vec<str>,
+    input: Option<str>,
+) -> Option<str> needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Random, std.os.Libc } {
+    let made = ""
+    try {
+        let name = "${PREFIX}${args[0]}-${std.enc.hex_str(std.sys.Random.bytes(NAME_BYTES)?)}"
+        let folder = "${m.run}/${name}"
+        std.sys.Fs.create_dir_mode(folder, bc.session.PRIVATE)?
+        made = folder.clone()
+        let given = passed(env, std.sys.Env.var_non_empty(bc.login.REMOTE[0]) is .Some(_))
+        write(folder, ENVIRONMENT, environment(given))?
+        if input is .Some(text) { write(folder, bc.child.NEXT, text)? }
+        stand_between(m, log)
+        let words = unit(name, folder, args[0], log, missing(given), input is .Some(_))
+        words.push(literal(program))
+        for word in args { words.push(literal(word)) }
+        run(m, "systemd-run", words)?
+        std.sys.Fs.remove("${folder}/${ENVIRONMENT}") ?? ()
+        if input is .Some(_) { std.sys.Fs.remove("${folder}/${bc.child.NEXT}") ?? () }
+        return .Some(folder)
+    } catch {
+        std.sys.IoError { kind, .. } => failed(log, args[0], "${kind}"),
+        std.os.Errno { code } => failed(log, args[0], std.os.Errno { code }.message()),
+        Refused { why } => failed(log, args[0], why),
+    }
+    if made != "" { std.sys.Fs.remove_tree(made) ?? () }
+    .None
+}
+
+struct Refused { why: str }
+
+priv fn failed(log: str, what: str, why: str) needs { std.sys.Fs, std.os.Libc } {
+    bc.login.note(log, "systemd did not start the $what, so it starts without: $why")
+}
+
+/// Without it the services work, only the order at a shutdown is open. Another start may make it at the same moment.
+priv fn stand_between(
+    m: bc.manager.Manager,
+    log: str,
+) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.os.Libc } {
+    let start: Vec<str> = ["--user", "start", BETWEEN]
+    if works(m, "systemctl", start) { return }
+    let make: Vec<str> = [
+        "--user",
+        "--quiet",
+        "--collect",
+        "--service-type=oneshot",
+        "--unit=${BETWEEN}",
+        "--property=RemainAfterExit=yes",
+        "/bin/sh",
+        "-c",
+        ":",
+    ]
+    if works(m, "systemd-run", make) || works(m, "systemctl", start) { return }
+    bc.login.note(
+        log,
+        "systemd did not start ${BETWEEN}: a shutdown can end programs before the core saves",
+    )
+}
+
+priv fn works(
+    m: bc.manager.Manager,
+    tool: str,
+    args: Vec<str>,
+) -> bool needs { std.sys.Process, std.sys.Env } {
+    try {
+        run(m, tool, args)?
+    } catch {
+        std.sys.IoError { .. } => { return false },
+        Refused { .. } => { return false },
+    }
+    true
+}
+
+priv fn run(
+    m: bc.manager.Manager,
+    tool: str,
+    args: Vec<str>,
+) needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError, Refused } {
+    let env: Vec<str> = ["XDG_RUNTIME_DIR=${m.run}"]
+    if std.sys.Env.var_non_empty("PATH") is .Some(path) { env.push("PATH=$path") }
+    let done = std.sys.run_bytes(
+        std.sys.Command {
+            program: m.tool(tool),
+            args: args.clone(),
+            cwd: "/",
+            stdout: .Null,
+            stderr: .Capture,
+            timeout_ns: LIMIT_NS,
+            env: .Some(env),
+        },
+        MAX_WORDS,
+    )?
+    if done.status is .Code(0) { return }
+    fail Refused {
+        why: "$tool failed: ${std.text.trim(std.text.from_utf8_lossy(done.stderr.view_of()))}",
+    }
+}
+
+/// The environment can hold secrets, and a command line is public.
+priv fn write(folder: str, name: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    bc.session.replace_private("$folder/$name", std.bytes.of_str(text).view_of(), .None)?
+}
+
+/// The program ends alone: what it started goes on, and has another service or none.
+fn unit(
+    name: str,
+    folder: str,
+    what: str,
+    log: str,
+    missing: Vec<str>,
+    input: bool,
+) -> Vec<str> {
+    let order = if what == HOLDER { "Before" } else { "After" }
+    let out: Vec<str> = [
+        "--user",
+        "--quiet",
+        "--collect",
+        "--service-type=exec",
+        "--unit=$name",
+        "--property=$order=${BETWEEN}",
+        "--property=EnvironmentFile=$folder/${ENVIRONMENT}",
+        "--property=UnsetEnvironment=${std.text.join(missing, " ")}",
+        "--property=RuntimeDirectory=$name",
+        "--property=RuntimeDirectoryMode=0700",
+        "--property=WorkingDirectory=/",
+        "--property=KillMode=process",
+        "--property=OOMPolicy=continue",
+        "--property=StandardOutput=null",
+        "--property=StandardError=append:$log",
+    ]
+    if input { out.push("--property=StandardInput=file:$folder/${bc.child.NEXT}") }
+    out.push("--")
+    out
+}
+
+/// systemd puts variables into the words of a command.
+fn literal(word: str) -> str { std.text.replace(word, "$$", "$$$$") }
+
+/// What of `env` a service gets. The variables of a login over ssh end with it, and so does its desktop.
+fn passed(env: Vec<str>, over_ssh: bool) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for one in env {
+        let pair = std.text.split_once(one, "=") catch { std.NotFound { .. } => { continue } }
+        let name = pair.before
+        if !bc.variables.is_name(name) || bc.manager.SERVICE.contains(name)
+            || bc.login.REMOTE.contains(name) || over_ssh && bc.login.DESKTOP.contains(name) {
+            continue
+        }
+        out.push((name.clone(), pair.after.clone()))
+    }
+    out
+}
+
+/// The text of an environment file of systemd. A value may have more than one line.
+fn environment(env: Vec<(str, str)>) -> str {
+    let out: Vec<str> = []
+    for (name, value) in env {
+        let safe = value.clone()
+        for ch in SPECIAL { safe = std.text.replace(safe, ch, "\\$ch") }
+        out.push("$name=\"$safe\"\n")
+    }
+    std.text.join(out, "")
+}
+
+/// What the manager may have from another place, but the caller does not: it would choose another core.
+fn missing(env: Vec<(str, str)>) -> Vec<str> {
+    let out: Vec<str> = [bc.core.TOKEN, bc.login.SELF, bc.child.SCOPE]
+    for name in bc.login.REMOTE { out.push(name.clone()) }
+    for name in bc.session.PLACES {
+        if !out.contains(name) && !env.any(|pair| pair.0 == name) { out.push(name.clone()) }
+    }
+    out
+}
+
+/// Whether `file` is what a core left for the next one: the input of one of these services, which may be deleted.
+pub fn left(file: str) -> bool {
+    std.text.contains(file, "/${PREFIX}core-") && std.text.contains(file, "/${bc.child.NEXT}")
+}

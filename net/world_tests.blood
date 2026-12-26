@@ -1,0 +1,208 @@
+/// Several cores on the loopback of this machine, each with its own directory, and one clock for all.
+namespace bc.net
+
+const MS: u64 = 1000000
+const START: u64 = 1700000000
+const PORT_WAIT: u64 = 20 * SECOND
+
+@derive(Eq, Show)
+struct Lost { at: str }
+
+/// A core that is off has no node; its directory stays.
+linear struct Core { dir: str, node: Vec<Node>, news: Vec<News>, recovery: str }
+
+linear struct World { home: std.r#test.TempDir, cores: Vec<Core>, now: u64, wall: u64 }
+
+fn World.new() -> World needs { std.sys.Host } fails { std.sys.IoError } {
+    World {
+        home: std.r#test.TempDir.new()?,
+        cores: Vec.new_linear<Core>(),
+        now: SECOND,
+        wall: START * SECOND,
+    }
+}
+
+fn World.close(move w: World) needs { std.sys.Host, bc.native.Quic } {
+    let World { home, cores, .. } = move w
+    cores.drain_with(
+        |move c| {
+            let Core { node, .. } = move c
+            node.drain_with(|move n| n.crash())
+        },
+    )
+    std.r#test.TempDir.close_quiet(move home)
+}
+
+/// Ends without a word to anyone and without a last save.
+fn Node.crash(move n: Node) needs { std.sys.Net, bc.native.Quic } {
+    let Node { link, store, .. } = move n
+    link.shut()
+    store.leave()
+}
+
+fn loopback() -> std.sys.SocketAddr { std.sys.SocketAddr.localhost(0) }
+
+fn World.add(mut w: World, dir: str, move n: Node) -> u64 {
+    let node = Vec.new_linear<Node>()
+    node.push_linear(move n)
+    w.cores.push_linear(Core { dir: dir.clone(), node: move node, news: [], recovery: "" })
+    w.cores.len() - 1
+}
+
+fn World.dir(w: World) -> str { "${w.home.path()}/${w.cores.len()}" }
+
+/// The functions below print a refusal, because a failed test names only its type.
+fn World.found(
+    mut w: World,
+    space: str,
+    name: str,
+) -> u64 needs { std.sys.Host, bc.native.Quic } fails { bc.space.Refusal } {
+    let dir = w.dir()
+    let secret = bc.key.Seed.new()
+    let i = w.add(
+        dir,
+        Node.found(dir, space, name, secret.key(), loopback(), w.now, w.wall) catch {
+            why => fail dbg(why),
+        },
+    )
+    w.cores[i].recovery = secret.text()
+    i
+}
+
+fn World.join(
+    mut w: World,
+    text: str,
+    name: str,
+) -> u64 needs { std.sys.Host, bc.native.Quic } fails { bc.space.Refusal } {
+    let dir = w.dir()
+    w.add(dir, Node.join(dir, text, name, loopback(), w.now, w.wall) catch { why => fail dbg(why) })
+}
+
+fn World.crash(mut w: World, i: u64) needs { std.sys.Host, bc.native.Quic } fails { std.NotFound } {
+    w.cores[i].node.pop_linear()?.crash()
+}
+
+fn World.stop(mut w: World, i: u64) needs { std.sys.Host, bc.native.Quic } fails { std.NotFound } {
+    w.cores[i].node.pop_linear()?.shut(w.now)
+}
+
+/// While the core was off, the system may have given its UDP port to another program of this computer, so this waits a
+/// while until the port is free again.
+fn World.start(
+    mut w: World,
+    i: u64,
+) needs { std.sys.Host, bc.native.Quic } fails { bc.space.Refusal } {
+    let end = std.sys.Clock.now() + PORT_WAIT
+    loop {
+        let node = Node.open(w.cores[i].dir, loopback(), w.now, w.wall) catch {
+            why => {
+                if why.code != "port_taken" || std.sys.Clock.now() > end { fail dbg(why) }
+                std.sys.Clock.sleep(std.time.millis(20))
+                continue
+            },
+        }
+        w.cores[i].node.push_linear(move node)
+        return
+    }
+}
+
+fn World.act(
+    mut w: World,
+    i: u64,
+    act: bc.space.Act,
+) needs { std.sys.Host, bc.native.Quic } fails { bc.space.Refusal } {
+    w.cores[i].node[0].act(act, w.now) catch { why => fail dbg(why) }
+}
+
+/// Text that lets one more core in, with all rights for ever.
+fn World.invite(
+    mut w: World,
+    i: u64,
+) -> str needs { std.sys.Host, bc.native.Quic } fails { bc.space.Refusal } {
+    w.cores[i].node[0].invite(bc.space.FULL, bc.space.NEVER) catch { why => fail dbg(why) }
+}
+
+/// Every core that is on makes one turn of its loop.
+fn World.turn(mut w: World, step: u64) needs { std.sys.Host, bc.native.Quic } {
+    w.now += step
+    w.wall += step
+    for i in 0..w.cores.len() {
+        if w.cores[i].node.is_empty() { continue }
+        w.cores[i].node[0].link.readable(w.now)
+        for n in w.cores[i].node[0].step(w.now, w.wall) { w.cores[i].news.push(n.clone()) }
+    }
+}
+
+/// Runs until `want` holds, at most `seconds`. The first second passes in small steps, the rest in larger ones.
+fn World.until(
+    mut w: World,
+    seconds: u64,
+    want: |World| -> bool,
+) -> bool needs { std.sys.Host, bc.native.Quic } {
+    let end = w.now + seconds * SECOND
+    let soon = w.now + SECOND
+    while w.now < end {
+        if want(w) { return true }
+        w.turn(if w.now < soon { MS } else { 20 * MS })
+    }
+    want(w)
+}
+
+fn World.pass(mut w: World, seconds: u64) needs { std.sys.Host, bc.native.Quic } {
+    let _ = w.until(seconds, |_| false)
+}
+
+fn World.up(w: World, a: u64, b: u64) -> bool { w.one_way(a, b) && w.one_way(b, a) }
+
+fn World.one_way(w: World, a: u64, b: u64) -> bool {
+    if w.cores[a].node.is_empty() || w.cores[b].node.is_empty() { return false }
+    let key = w.cores[b].node[0].me
+    w.cores[a].node[0].peers.any(|p| p.key == key && p.level is .Some(_) && !p.gone)
+}
+
+/// The names of the members as this core knows them.
+fn World.names(w: World, i: u64) -> str {
+    let names: Vec<str> = []
+    if w.cores[i].node[0].home() is .Some(home) {
+        for m in home.members { names.push(m.name.clone()) }
+    }
+    names.sort_by(|a, b| a.cmp(b))
+    std.text.join(names, " ")
+}
+
+fn World.told(w: World, i: u64, want: str) -> bool { w.cores[i].news.any(|n| n.word() == want) }
+
+fn News.word(n: News) -> str {
+    match n {
+        .Up { caller, .. } => "up ${caller.name}",
+        .Level { level, .. } => "level $level",
+        .Down { why, .. } => "down $why",
+        .Line { .. } => "line",
+        .Joined { name, .. } => "joined $name",
+        .Recovered { round, .. } => "recovered $round",
+        .Ready => "ready",
+        .Out { why } => "out $why",
+        .Outgrown { why, .. } => "outgrown ${why.code}",
+        .Unreachable { why, .. } => "unreachable $why",
+    }
+}
+
+fn World.heard(w: World, i: u64) -> str {
+    let words: Vec<str> = []
+    for n in w.cores[i].news { words.push(n.word()) }
+    std.text.join(words, ", ")
+}
+
+/// A space with an admin `a` and the members that `names` lists, all of them up with the admin.
+fn World.gather(
+    mut w: World,
+    names: [str],
+) needs { std.sys.Host, bc.native.Quic } fails { bc.space.Refusal, Lost } {
+    let a = w.found("work", "a")?
+    for name in names {
+        let text = w.invite(a)?
+        let i = w.join(text, name)?
+        let met = w.until(10, |w| w.told(i, "ready") && w.up(a, i))
+        if !met { fail Lost { at: "$name: ${w.heard(i)} / ${w.heard(a)}" } }
+    }
+}

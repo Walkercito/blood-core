@@ -1,0 +1,277 @@
+namespace bc.space
+
+/// Checked when writing only. A log with more is still valid, because a rule that refuses entries can never change again.
+const MAX_MEMBERS: u64 = 256
+const MAX_RELAYS: u64 = 8
+const MAX_LINKS: u64 = 32
+
+/// The end of the year 9999, in seconds.
+const LAST_TIME: u64 = 253_402_300_799
+
+@derive(Eq)
+pub struct Member {
+    pub key: bc.key.Key,
+    pub name: str,
+    pub admin: bool,
+    pub rights: Rights,
+    pub until: u64,
+}
+
+@derive(Eq)
+pub struct Relay { pub key: bc.key.Key, pub at: str }
+
+/// `marks`: what a log of that space must have before it counts here. More than one: written side by side.
+@derive(Eq)
+pub struct Link { pub space: [u8; 32], pub gets: Level, pub marks: Vec<Mark> }
+
+/// What a log says now. A sealed space has no members at all, so it grants nothing.
+@derive(Eq)
+pub struct State {
+    pub id: [u8; 32],
+    pub name: str,
+    pub sealed: bool,
+    pub members: Vec<Member>,
+    pub relays: Vec<Relay>,
+    pub links: Vec<Link>,
+    pub revoked: Vec<bc.key.Key>,
+}
+
+/// A stable code for programs, and a sentence with the next step.
+@derive(Eq, Show)
+pub struct Refusal { pub code: str, pub message: str }
+
+pub fn refuse(code: str, message: str) -> Refusal {
+    Refusal { code: code.clone(), message: message.clone() }
+}
+
+pub fn Log.state(l: Log) -> State {
+    let name = match l.entries[0].act { .Genesis { space, .. } => space.clone(), _ => "" }
+    let state = State {
+        id: l.id,
+        name,
+        sealed: l.is_sealed(),
+        members: [],
+        relays: [],
+        links: [],
+        revoked: [],
+    }
+    if state.sealed { return state }
+    let all = l.view(l.heads)
+    for p in l.people {
+        if p.revokes.len() > 0 { state.revoked.push(p.key) }
+        if belongs(p, all.seen, all.void) { state.members.push(l.member(p, all)) }
+    }
+    for t in l.relays {
+        let ats: Vec<str> = []
+        for i in l.last(all, l.kept(t, all)) {
+            if l.entries[i].act is .Relay { at, .. } { ats.push(at.clone()) }
+        }
+        ats.sort()
+        if ats.len() > 0 {
+            state.relays.push(Relay { key: bc.key.Key { raw: t.id }, at: ats[0].clone() })
+        }
+    }
+    for t in l.links {
+        if !l.is_on(t, all.seen, all.void) { continue }
+        let link = Link { space: t.id, gets: .Full, marks: [] }
+        let sides = l.limits(all, l.kept(t, all))
+        sides.sort_by(|a, b| l.entries[a].id.cmp(l.entries[b].id))
+        for i in sides {
+            if l.entries[i].act is .Link { gets, mark, .. } {
+                link.gets = lower(link.gets, gets)
+                if !link.marks.contains(mark) { link.marks.push(mark.clone()) }
+            }
+        }
+        state.links.push(link)
+    }
+    state.members.sort_by(|a, b| a.key.cmp(b.key))
+    state.relays.sort_by(|a, b| a.key.cmp(b.key))
+    state.links.sort_by(|a, b| a.space.cmp(b.space))
+    state.revoked.sort_by(|a, b| a.cmp(b))
+    state
+}
+
+/// Admins who write side by side can disagree about a member: the lower right, the earlier end and the smaller name win.
+priv fn Log.member(l: Log, p: Person, all: View) -> Member {
+    let names = p.adds.clone()
+    for i in p.names { names.push(i) }
+    let name = ""
+    for i in l.last(all, names) {
+        let given = match l.entries[i].act {
+            .Add { name: n, .. } => n.clone(),
+            .Rename { name: n, .. } => n.clone(),
+            .Genesis { name: n, .. } => n.clone(),
+            _ => "",
+        }
+        if name.len() == 0 || given < name { name = given }
+    }
+    let about = p.adds.clone()
+    for i in p.rights { about.push(i) }
+    let rights = FULL
+    for i in l.limits(all, about) {
+        let r = match l.entries[i].act {
+            .Add { rights: r, .. } => r,
+            .Rights { rights: r, .. } => r,
+            _ => FULL,
+        }
+        rights = Rights { gets: lower(rights.gets, r.gets), gives: lower(rights.gives, r.gives) }
+    }
+    let ends = p.adds.clone()
+    for i in p.expiries { ends.push(i) }
+    let until = NEVER
+    for i in l.limits(all, ends) {
+        let u = match l.entries[i].act {
+            .Add { until: u, .. } => u,
+            .Expiry { until: u, .. } => u,
+            _ => NEVER,
+        }
+        if u != NEVER && (until == NEVER || u < until) { until = u }
+    }
+    Member { key: p.key, name, admin: l.is_on(p.admin, all.seen, all.void), rights, until }
+}
+
+fn lower(a: Level, b: Level) -> Level { if a.cmp(b) == .Greater { b } else { a } }
+
+/// Two spaces of one core can see the same member, and any of them lets it in.
+pub fn Rights.or(a: Rights, b: Rights) -> Rights {
+    Rights {
+        gets: if a.gets < b.gets { b.gets } else { a.gets },
+        gives: if a.gives < b.gives { b.gives } else { a.gives },
+    }
+}
+
+pub fn State.member(s: State, key: bc.key.Key) -> Option<Member> {
+    s.members.find(|m| m.key == key)
+}
+
+/// Adds an entry of this core. Everything that is refused here has a reason that a person or an agent can act on.
+pub fn Log.write(
+    mut l: Log,
+    seed: bc.key.Seed,
+    act: Act,
+) needs { bc.native.Quic } fails { Refusal } {
+    l.allows(seed.key(), act)?
+    let _ = l.append(seed, act) catch {
+        BadEntry { .. } => fail refuse(
+            "bad_value",
+            "this entry holds a value that is not allowed; check names and addresses",
+        ),
+    }
+}
+
+pub fn Log.allows(l: Log, me: bc.key.Key, act: Act) fails { Refusal } {
+    l.state().check(me, act)?
+    if !(if act.is_removal() { l.has_room(0, 1) } else { l.has_room(1, 0) }) {
+        fail refuse(
+            "space_full",
+            "the log of this space is full; make a new space (bc space new) and invite its members again",
+        )
+    }
+}
+
+priv fn State.check(s: State, me: bc.key.Key, act: Act) fails { Refusal } {
+    if s.sealed {
+        fail refuse(
+            "space_sealed",
+            "someone wrote more entries than a space can hold, so it is sealed for everyone; make a new space (bc space new)",
+        )
+    }
+    let .Some(own) = s.member(me) else {
+        fail refuse(
+            "not_member",
+            "this core is not a member of the space; ask an admin for a new invite",
+        )
+    }
+    if !own.admin {
+        fail refuse("not_admin", "only an admin of the space can do this; ask one of them")
+    }
+    match act {
+        .Add { key, name, until, .. } => {
+            in_time(until)?
+            if s.revoked.contains(key) {
+                fail refuse(
+                    "key_revoked",
+                    "a revoked key never comes back; join again with a new invite, which makes a new key",
+                )
+            }
+            if s.member(key) is .Some(_) {
+                fail refuse("member_exists", "this key is already a member")
+            }
+            s.keep_apart(name)?
+            if s.members.len() >= MAX_MEMBERS {
+                fail refuse(
+                    "too_many_members",
+                    "a space holds $MAX_MEMBERS members; revoke one or make another space and link it",
+                )
+            }
+        },
+        .Admin { key } => if s.known(key)?.until != NEVER {
+            fail refuse(
+                "member_expires",
+                "a member that expires cannot be an admin; remove the expiry first",
+            )
+        },
+        .Expiry { key, until } => {
+            in_time(until)?
+            if s.known(key)?.admin && until != NEVER {
+                fail refuse(
+                    "member_is_admin",
+                    "an admin cannot expire; take the admin role away first",
+                )
+            }
+        },
+        .Rights { key, .. } => {
+            let _ = s.known(key)?
+        },
+        .Rename { key, name } => {
+            let _ = s.known(key)?
+            s.keep_apart(name)?
+        },
+        .Revoke { key } => s.keep_an_admin(key)?,
+        .Demote { key } => s.keep_an_admin(key)?,
+        .Relay { key, .. } => if s.relays.len() >= MAX_RELAYS && !s.relays.any(|r| r.key == key) {
+            fail refuse("too_many_relays", "a space holds $MAX_RELAYS relays; remove one first")
+        },
+        .Link { space, .. } => {
+            if space == s.id { fail refuse("same_space", "a space cannot be linked with itself") }
+            if s.links.len() >= MAX_LINKS && !s.links.any(|x| x.space == space) {
+                fail refuse("too_many_links", "a space holds $MAX_LINKS links; remove one first")
+            }
+        },
+        .Unrelay { key } => if !s.relays.any(|r| r.key == key) {
+            fail refuse("no_relay", "this space has no relay with this key")
+        },
+        .Unlink { space } => if !s.links.any(|x| x.space == space) {
+            fail refuse("no_link", "this space has no link to that space")
+        },
+        .Genesis { .. } => fail refuse("bad_entry", "a space begins only once"),
+        .Recover { .. } => fail refuse("bad_entry", "only the recovery key can do this"),
+        .Unknown { .. } => fail refuse("bad_entry", "this version does not know this entry"),
+    }
+}
+
+priv fn State.known(s: State, key: bc.key.Key) -> Member fails { Refusal } {
+    let .Some(m) = s.member(key) else {
+        fail refuse("no_member", "the space has no such member; see bc space ls")
+    }
+    m
+}
+
+priv fn State.keep_apart(s: State, name: str) fails { Refusal } {
+    if s.members.any(|m| m.name == name) {
+        fail refuse("name_taken", "a member has the name $name; choose another one")
+    }
+}
+
+priv fn State.keep_an_admin(s: State, key: bc.key.Key) fails { Refusal } {
+    if s.known(key)?.admin && s.members.count(|m| m.admin) < 2 {
+        fail refuse("last_admin", "this is the last admin; make another member an admin first")
+    }
+}
+
+/// Checked when writing only, like the limits above.
+fn in_time(until: u64) fails { Refusal } {
+    if until > LAST_TIME {
+        fail refuse("bad_time", "this time is too far away; give one before the year 10000 or none")
+    }
+}

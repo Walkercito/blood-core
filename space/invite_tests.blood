@@ -1,0 +1,108 @@
+namespace bc.space
+
+const CLOCK: u64 = 1000000
+
+fn a_card(secret: Option<[u8; 16]>) -> Card needs { bc.native.Quic } {
+    let place = bc.native.Addr { ip: [7u8; 16], scope: 0, port: 4433, near: bc.quic.ANY }
+    Card {
+        space: [1u8; 32],
+        key: bc.key.Seed.new().key(),
+        mark: Mark { rank: UNBROKEN, heads: [] },
+        secret,
+        places: [place],
+        relays: [Relay { key: bc.key.Seed.new().key(), at: "relay.example:4433" }],
+    }
+}
+
+fn unread(text: str) -> str needs { bc.native.Quic } {
+    try {
+        let _ = read_card(text)?
+        ""
+    } catch { Refusal { code, .. } => code }
+}
+
+fn unfound(
+    mut v: Invites,
+    secret: [u8; 16],
+    key: bc.key.Key,
+    clock: u64,
+) -> str needs { bc.native.Quic } {
+    try {
+        let _ = v.find(secret, key, clock)?
+        ""
+    } catch { Refusal { code, .. } => code }
+}
+
+test "an invite survives its text and a changed character does not" {
+    provide { std.sys.Host, bc.native.Quic } {
+        let card = a_card(.Some([9u8; 16]))
+        let text = card.text()
+        let back = read_card(text)?
+        assert back.space == card.space && back.key == card.key && back.secret == card.secret
+        assert back.places.len() == 1 && back.places[0].port == 4433
+            && back.relays[0].at == "relay.example:4433"
+        assert unread(text.replace("bci1_", "bcs1_")) == "damaged_card"
+        assert unread("${text}A") == "damaged_card"
+        assert unread("hello") == "not_a_card"
+        assert unread("bci1_") == "damaged_card"
+        assert read_card(a_card(.None).text())?.secret is .None
+    }
+}
+
+test "an invite works for one key, and only until it ends" {
+    provide { std.sys.Host, bc.native.Quic } {
+        let v = Invites { all: [] }
+        let first = bc.key.Seed.new().key()
+        let second = bc.key.Seed.new().key()
+        let secret = v.make(FULL, NEVER, CLOCK)?
+        assert unfound(mut v, [0u8; 16], first, CLOCK) == "invite_unknown"
+        let i = v.find(secret, first, CLOCK)?
+        v.take(i, first)
+        assert unfound(mut v, secret, first, CLOCK + 1) == ""
+        assert unfound(mut v, secret, second, CLOCK + 1) == "invite_used"
+        assert unfound(mut v, secret, first, CLOCK + INVITE_LIFE) == "invite_unknown"
+        assert v.all.is_empty()
+    }
+}
+
+test "a used invite stays used after a restart and the file does not hold the secret" {
+    provide { std.sys.Host, bc.native.Quic } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let store = Store.at(dir.path())?
+        let v = store.invites()?
+        let secret = v.make(FULL, NEVER, CLOCK)?
+        let taker = bc.key.Seed.new().key()
+        v.take(0, taker)
+        store.keep_invites(v)?
+        let again = store.invites()?
+        assert unfound(mut again, secret, bc.key.Seed.new().key(), CLOCK) == "invite_used"
+        assert unfound(mut again, secret, taker, CLOCK) == ""
+        let raw = std.sys.Fs.read_regular_bounded_nofollow(store.path("invites"), 4096)?
+        for at in 0..raw.len() - SECRET {
+            assert !std.bytes.eq(raw.view_range(at, at + SECRET), secret)
+        }
+        again.cancel(again.all[0].id())?
+        assert unfound(mut again, secret, taker, CLOCK) == "invite_unknown"
+    }
+}
+
+test "open invites are limited and a member cannot join already expired" {
+    provide { std.sys.Host, bc.native.Quic } {
+        let v = Invites { all: [] }
+        let late = try {
+            let _ = v.make(FULL, CLOCK, CLOCK)?
+            ""
+        } catch { Refusal { code, .. } => code }
+        assert late == "already_expired"
+        for _ in 0..MAX_INVITES {
+            let _ = v.make(FULL, NEVER, CLOCK)?
+        }
+        let full = try {
+            let _ = v.make(FULL, NEVER, CLOCK)?
+            ""
+        } catch { Refusal { code, .. } => code }
+        assert full == "too_many_invites"
+        let _ = v.make(FULL, NEVER, CLOCK + INVITE_LIFE)?
+    }
+}

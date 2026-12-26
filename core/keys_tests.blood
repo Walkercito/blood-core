@@ -1,0 +1,45 @@
+namespace bc.core
+
+priv fn typed(name: str) -> str {
+    let .Some(event) = key_named(name) else { return "no key" }
+    let t = vt.Terminal.new(24, 80)
+    std.text.from_utf8_lossy(t.encode_key(event, .Both).view_of())
+}
+
+test "names stand for the bytes that a terminal sends" {
+    let wrong: Vec<str> = []
+    let cases: Vec<(str, str)> = [
+        ("enter", "\r"),
+        ("Return", "\r"),
+        ("esc", "\x1b"),
+        ("tab", "\t"),
+        ("shift+tab", "\x1b[Z"),
+        ("space", " "),
+        ("backspace", "\x7f"),
+        ("up", "\x1b[A"),
+        ("ctrl+right", "\x1b[1;5C"),
+        ("pageup", "\x1b[5~"),
+        ("f1", "\x1bOP"),
+        ("F12", "\x1b[24~"),
+        ("a", "a"),
+        ("A", "A"),
+        ("é", "é"),
+        ("shift+a", "A"),
+        ("f35", ""),
+        ("+", "+"),
+        ("ctrl+c", "\x03"),
+        ("CTRL+C", "\x03"),
+        ("alt+x", "\x1bx"),
+        ("alt++", "\x1b+"),
+    ]
+    for (name, bytes) in cases { if typed(name) != bytes { wrong.push(name.clone()) } }
+    for name in ["", "f0", "f36", "f01", "ctrl+", "hyper+a", "ab", "\n", "ctrl+alt"] {
+        if key_named(name) is .Some(_) { wrong.push(name.clone()) }
+    }
+    assert wrong == []
+}
+
+test "a step ends with each escape, so that a pause follows it" {
+    let steps = presses(["esc", "x", "y", "esc"])?
+    assert steps.len() == 2 && steps[0] is .Keys(first) && first.len() == 1
+}

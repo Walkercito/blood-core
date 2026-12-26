@@ -1,0 +1,192 @@
+namespace bc.look
+
+const STDIN: i32 = 0
+const STDOUT: i32 = 1
+const INPUT: std.sys.Token = std.sys.Token { raw: 0 }
+const READ_KEYS: u64 = 65536
+
+/// The colors and the size of a character. Every terminal answers the last question, so that ends the wait.
+const ASK: str = "\x1b]10;?\x1b\\\x1b]11;?\x1b\\\x1b]12;?\x1b\\\x1b[16t\x1b[c"
+
+/// How long a terminal far away may take before the program starts without its answers.
+const ASK_NS: u64 = 500000000
+
+/// How long the start of a sequence waits for its rest: a lone escape is a key of its own.
+pub const HOLD_NS: u64 = 50000000
+
+/// No answer and no key is longer.
+const MAX_HELD: u64 = 1024
+const ESC: u8 = 0x1b
+const BEL: u8 = 0x07
+
+/// What the terminal of this person says about itself between the keys.
+pub struct Look {
+    pub display: bc.display.Display = bc.display.Display {},
+    /// Typed so far, without the answers.
+    pub typed: std.bytes.Bytes = std.bytes.Bytes.new(),
+    /// The focus came (`true`) or went.
+    pub focus: Option<bool> = .None,
+    asked: bool = false,
+    /// When the terminal has no more time to answer, or 0 once it has answered.
+    until: u64 = 0,
+    /// The start of a sequence, and when it counts as typed.
+    held: std.bytes.Bytes = std.bytes.Bytes.new(),
+    held_until: u64 = 0,
+    /// The core reports the size to the program, so what this terminal says about it is taken out.
+    pub sized: bool = false,
+}
+
+enum Part { Typed, Cut, Answer(u64) }
+
+/// Asks and waits, once. The answers must come before a program starts, because it may ask at once.
+pub fn Look.ask(
+    mut l: Look,
+) needs { std.sys.Stdio, std.sys.Poll, std.sys.Clock, std.os.Libc } fails { std.sys.IoError } {
+    if l.asked { return }
+    l.asked = true
+    let input = std.os.from_raw(STDIN)
+    defer {
+        let _ = std.os.into_raw(move input)
+    }
+    let mode = bc.raw.enter(input)?
+    defer mode.hand_over(input)
+    let poller = std.sys.Poll.open()?
+    defer std.sys.Poll.close(mut poller) ?? ()
+    std.sys.Poll.register_fd(mut poller, input.borrow(), INPUT, std.sys.Interest.of(.Readable))?
+    std.sys.Stdio.write_out(l.question())?
+    let events: Vec<std.sys.PollEvent> = []
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= l.until { break }
+        std.sys.Poll.wait(mut poller, mut events, .Some(l.until - now))?
+        if events.is_empty() { continue }
+        let part = std.bytes.Bytes.new()
+        if std.sys.Stdio.read_in_max(mut part, READ_KEYS)? == 0 { break }
+        l.take(part.view_of(), std.sys.Clock.now())
+    }
+    l.until = 0
+}
+
+/// The bytes that ask, for a caller that reads the answers with `take`.
+pub fn Look.question(mut l: Look) -> Vec<u8> needs { std.sys.Clock } {
+    l.until = std.sys.Clock.now() + ASK_NS
+    std.bytes.of_str(ASK)
+}
+
+/// Ends a wait when its time is over, so that a held key is not lost.
+pub fn Look.tick(mut l: Look) needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if now >= l.until { l.until = 0 }
+    if l.until == 0 && now >= l.held_until { l.give_up() }
+}
+
+pub fn Look.holds(l: Look) -> bool { !l.held.is_empty() }
+
+/// What is held is no answer: nothing more will come.
+pub fn Look.give_up(mut l: Look) {
+    l.typed.push_bytes(l.held.view_of())
+    l.held.clear()
+}
+
+/// Sorts what came from the terminal into answers, focus reports and keys.
+pub fn Look.take(mut l: Look, came: [u8], now: u64) {
+    let all = std.mem.replace(mut l.held, std.bytes.Bytes.new())
+    all.push_bytes(came)
+    let at: u64 = 0
+    while at < all.len() {
+        let rest = all.view_range(at, all.len())
+        match if rest[0] == ESC { l.answer(rest) } else { Part.Typed } {
+            .Answer(n) => {
+                at += n
+                continue
+            },
+            .Cut => {
+                if rest.len() <= MAX_HELD {
+                    l.held.push_bytes(rest)
+                    l.held_until = now + HOLD_NS
+                    return
+                }
+            },
+            .Typed => {},
+        }
+        l.typed.push_byte(rest[0])
+        at += 1
+    }
+}
+
+priv fn Look.answer(mut l: Look, one: [u8]) -> Part {
+    if one.len() < 2 { return .Cut }
+    if one[1] == '[' {
+        for at in 2..one.len() {
+            if one[at] >= '@' && one[at] <= '~' {
+                return l.report(std.text.from_utf8_lossy(one[2..at]), one[at], at + 1)
+            }
+        }
+        return .Cut
+    }
+    if one[1] != ']' { return .Typed }
+    for at in 2..one.len() {
+        if one[at] == BEL { return l.color(std.text.from_utf8_lossy(one[2..at]), at + 1) }
+        if one[at] == ESC && at + 1 < one.len() {
+            return if one[at + 1] == '\\' {
+                l.color(std.text.from_utf8_lossy(one[2..at]), at + 2)
+            } else { .Typed }
+        }
+    }
+    .Cut
+}
+
+priv fn Look.report(mut l: Look, body: str, last: u8, len: u64) -> Part {
+    if body.is_empty() && (last == 'I' || last == 'O') {
+        l.focus = .Some(last == 'I')
+        return .Answer(len)
+    }
+    if last == 'c' && body.starts_with("?") {
+        l.until = 0
+        return .Answer(len)
+    }
+    let parts = std.text.split(body, ";")
+    if l.sized && last == 't' && parts.len() == 5 && parts[0] == "48" { return .Answer(len) }
+    if last != 't' || parts.len() != 3 || parts[0] != "6" { return .Typed }
+    let high = std.text.parse_u64(parts[1]) ?? 0
+    let wide = std.text.parse_u64(parts[2]) ?? 0
+    let size = std.num.min(std.num.max(wide, high), 65535)
+    if size == std.num.max(wide, high) {
+        l.learn(bc.display.Display { cell: .Some([wide.to_u16(), high.to_u16()]) })
+    }
+    .Answer(len)
+}
+
+priv fn Look.color(mut l: Look, body: str, len: u64) -> Part {
+    let parts = std.text.split(body, ";")
+    if parts.len() != 2 || !parts[1].starts_with("rgb:") { return .Typed }
+    let levels = parts[1][4..parts[1].len()].clone()
+    let text = std.bytes.Bytes.new()
+    text.push_str("#")
+    for one in std.text.split(levels, "/") {
+        if one.is_empty() || one.len() > 4 { return .Typed }
+        text.push_str(if one.len() == 1 { "$one$one" } else { one[0..2] })
+    }
+    let color: Option<str> = .Some(text.into_str_lossy())
+    match parts[0] {
+        "10" => l.learn(bc.display.Display { fg: color }),
+        "11" => l.learn(bc.display.Display { bg: color }),
+        "12" => l.learn(bc.display.Display { cursor: color }),
+        _ => return .Typed,
+    }
+    .Answer(len)
+}
+
+/// A strange value is left out: the core would refuse it.
+priv fn Look.learn(mut l: Look, more: bc.display.Display) {
+    if more.good() { l.display = more.over(l.display) }
+}
+
+pub fn find(text: [u8], part: [u8], from: u64) -> Option<u64> {
+    let at = from
+    while at + part.len() <= text.len() {
+        if text[at..at + part.len()] == part { return .Some(at) }
+        at += 1
+    }
+    .None
+}

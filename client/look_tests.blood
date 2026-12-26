@@ -1,0 +1,49 @@
+namespace bc.look
+
+test "answers and focus reports are taken out of what is typed, wherever it is cut" {
+    let all = std.bytes.of_str(
+        "a\x1b]11;rgb:ffff/8080/0000\x1b\\b\x1b]10;rgb:11/22/3\x07\x1b[I\x1b[6;18;9t\x1b]12;rgb:zz/1/1\x07\x1b[A\x1b[?62;22cc",
+    )
+    for cut in 0..all.len() + 1 {
+        let l = Look { until: 1 }
+        l.take(all.view_range(0, cut), 0)
+        l.take(all.view_range(cut, all.len()), 0)
+        assert l.typed.into_str_lossy() == "ab\x1b[Ac"
+        assert l.until == 0 && l.focus == .Some(true)
+        assert l.display
+            == bc.display.Display {
+                fg: .Some("#112233"),
+                bg: .Some("#ff8000"),
+                cell: .Some([9, 18]),
+            }
+    }
+}
+
+test "answers that come late are taken out, and an unfinished one waits" {
+    let l = Look { sized: true }
+    l.take(
+        std.bytes
+            .of_str(
+                "\x1b[?1c\x1b[O\x1b[6;1;1tx\x1b[48;25;90;450;810t\x1b]11;rgb:1/1/1\x07\x1b[92;",
+            )
+            .view_of(),
+        7,
+    )
+    assert l.typed.clone().into_str_lossy() == "x" && l.focus == .Some(false) && l.holds()
+    assert l.held_until == 7 + HOLD_NS
+    l.take(std.bytes.of_str("5u").view_of(), 8)
+    assert l.typed.clone().into_str_lossy() == "x\x1b[92;5u" && !l.holds()
+}
+
+test "a sequence without an end is typed" {
+    let l = Look {}
+    let long = std.bytes.of_str("\x1b]52;${std.text.repeat("x", MAX_HELD)}")
+    l.take(long.view_of(), 0)
+    assert l.typed.len() == long.len() && !l.holds()
+}
+
+test "without an agreement the reports of a size belong to the program" {
+    let l = Look {}
+    l.take(std.bytes.of_str("\x1b[48;25;90;450;810t").view_of(), 0)
+    assert l.typed.into_str_lossy() == "\x1b[48;25;90;450;810t"
+}

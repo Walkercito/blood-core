@@ -1,0 +1,9 @@
+blood-core
+Copyright The blood-core authors
+
+blood-core is a rewrite in Blood of herdr-core (Apache-2.0,
+https://github.com/herdrdev/herdr-core), changed.
+
+The program bc contains OpenSSL (Apache-2.0, https://www.openssl.org) and
+ngtcp2 (MIT, https://github.com/ngtcp2/ngtcp2). `bc --licenses` prints the
+texts of everything in it.

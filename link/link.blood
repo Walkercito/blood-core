@@ -1,0 +1,680 @@
+/// Sealed connections between keys: one UDP socket for each identity, many peers, many streams each.
+///
+/// Nothing here blocks or reads a clock. The owner polls `fd` for reading, calls `readable`, `tick`, `next` until it
+/// says `None`, then `flush`, and sleeps until `deadline`.
+namespace bc.quic
+
+const MAX_CONNS: u64 = 512
+
+/// Strangers that may talk at once. Only a join needs this.
+const MAX_GUESTS: u64 = 32
+const GUEST_NS: u64 = 15000000000
+
+/// How long an ended connection still answers late packets with its reason.
+const LINGER_NS: u64 = 1000000000
+const SECOND_NS: u64 = 1000000000
+
+/// Packets for connections that this process does not know, answered in one second.
+const RESETS: u64 = 10
+const READ_BATCH: u64 = 64
+
+/// About the 64 KiB that congestion control lets out at once.
+const WRITE_BATCH: u64 = 44
+const SOCKET_BUFFER: u32 = 2097152
+const NEVER: u64 = 18446744073709551615
+
+const READY: u32 = 1
+const CLOSED: u32 = 2
+const SHORT: u32 = 1
+const INITIAL: u32 = 2
+const CAN_READ: u32 = 1
+const CAN_WRITE: u32 = 2
+const IS_NEW: u32 = 4
+
+/// Close codes. A peer reads them, so a number never changes its meaning.
+pub const CODE_DONE: u64 = 0
+pub const CODE_BUSY: u64 = 1
+pub const CODE_SLOW: u64 = 2
+
+/// The tag makes an id of an ended connection useless after its slot has a new one.
+@derive(Copy, Eq, Hash, Show)
+pub struct Id { pub slot: u32, pub tag: u32 }
+
+@derive(Copy, Eq, Show)
+pub enum Closer { Nobody, Me, Peer, Protocol, Silence, SlowHandshake, Reset, WrongKey }
+
+/// `reason` comes from the peer; it is cut to printable ASCII.
+@derive(Eq, Show)
+pub struct End { pub by: Closer, pub code: u64, pub reason: str }
+
+pub enum Event {
+    /// The peer that was dialed holds the key it was dialed by.
+    Connected { id: Id },
+    /// A stranger proved that it holds `key`. It is not heard until `admit` or `host`, and closed when neither comes.
+    Arrived { id: Id, key: bc.key.Key, from: bc.native.Addr },
+    Stream { id: Id, stream: i64, fresh: bool, read: bool, write: bool },
+    /// The last event of a connection that the other side or time ended. `close` causes no event.
+    Closed { id: Id, end: End },
+}
+
+@derive(Copy, Eq, Show)
+pub enum Got { More, End, Reset, Gone }
+
+@derive(Copy, Eq)
+priv enum Phase { Free, Shaking, Arrived, Guest, Member, Ended }
+
+@derive(Copy)
+priv struct Slot {
+    conn: Option<std.ffi.MutPtr<u8>>,
+    tag: u32,
+    phase: Phase,
+    from: Place,
+    dialed: bool,
+    until: u64,
+    wake: u64,
+    /// Something may have to be written.
+    due: bool,
+    /// Something may have to be told.
+    news: bool,
+    /// The peer is a relay that this core uses.
+    relay: bool,
+}
+
+pub linear struct Link {
+    pub key: bc.key.Key,
+    priv me: std.ffi.MutPtr<u8>,
+    priv fd: std.os.Fd,
+    priv slots: Vec<Slot>,
+    priv spare: Vec<u64>,
+    priv knocks: Vec<Knock>,
+    priv known: Vec<[u8; 16]>,
+    priv rx: std.bytes.Bytes,
+    priv tx: std.bytes.Bytes,
+    /// The packet in `tx` that the socket did not take.
+    priv held: Option<Held>,
+    /// The poller tells when the socket has room.
+    priv waits: bool,
+    priv writer: u64,
+    priv teller: u64,
+    priv resets: u64,
+    priv resets_since: u64,
+    /// Bytes that a relay passes on for one client in one second.
+    pub pass_rate: u64,
+    /// When that rate has made up for all that was passed on for a client, over all its connections.
+    priv even_at: std.Map<bc.key.Key, u64>,
+    priv pipes: std.Map<u64, Pipe>,
+    priv pipes_checked: u64,
+    priv wrapped: std.bytes.Bytes,
+    /// Over the socket and all TCP connections, so the owner has one descriptor to watch.
+    priv poll: i32,
+    priv listener: Option<i32>,
+    /// This process had no descriptor for a caller.
+    priv deaf_until: Option<u64>,
+    priv carriers: Vec<Carrier>,
+    priv carriers_checked: u64,
+    priv chunk: std.bytes.Bytes,
+}
+
+@derive(Copy)
+priv struct Held { len: u64, to: bc.native.Addr }
+
+@derive(Copy, Eq, Show)
+pub struct NoTls {}
+
+/// `at` with port 0 takes any port. A V4 address is served through its mapped V6 form.
+pub fn Link.open(
+    seed: bc.key.Seed,
+    at: std.sys.SocketAddr,
+) -> Link needs { std.sys.Net, bc.native.Quic } fails { std.sys.IoError, NoTls } {
+    let .Some(me) = bc.native.Quic.self_new(seed.raw) else { fail NoTls {} }
+    let fd = std.sys.bind_udp(to_socket(to_native(at))) catch {
+        e => {
+            bc.native.Quic.self_free(me)
+            fail e
+        },
+    }
+    bc.native.Quic.udp_tune(fd.borrow().raw_fd(), SOCKET_BUFFER)
+    let poll = bc.native.Quic.poll_new()
+    if poll < 0 || bc.native.Quic.poll_set(poll, fd.borrow().raw_fd(), UDP, 1, 0) != 0 {
+        if poll >= 0 { bc.native.Quic.close_fd(poll) }
+        bc.native.Quic.self_free(me)
+        std.sys.Net.close_quiet(move fd)
+        fail std.sys.io_of(std.os.EMFILE, "epoll_create1")
+    }
+    Link {
+        key: seed.key(),
+        me,
+        fd,
+        slots: [],
+        spare: [],
+        knocks: [],
+        known: [],
+        rx: std.bytes.Bytes.zeroed(bc.native.MAX_PACKET),
+        tx: std.bytes.Bytes.zeroed(bc.native.MAX_PACKET),
+        held: .None,
+        waits: false,
+        writer: 0,
+        teller: 0,
+        resets: 0,
+        resets_since: 0,
+        pass_rate: DEFAULT_RATE,
+        even_at: std.Map.new(),
+        pipes: std.Map.new(),
+        pipes_checked: 0,
+        wrapped: std.bytes.Bytes.new(),
+        poll,
+        listener: .None,
+        deaf_until: .None,
+        carriers: [],
+        carriers_checked: 0,
+        chunk: std.bytes.Bytes.zeroed(CHUNK),
+    }
+}
+
+/// Peers are not told; `close` them and `flush` first.
+pub fn Link.shut(move l: Link) needs { std.sys.Net, bc.native.Quic } {
+    let Link { me, fd, slots, poll, listener, carriers, .. } = move l
+    for s in slots { if s.conn is .Some(c) { bc.native.Quic.free(c) } }
+    for c in carriers { if c.tcp is .Some(t) { bc.native.Quic.tcp_free(t) } }
+    if listener is .Some(at) { bc.native.Quic.close_fd(at) }
+    bc.native.Quic.close_fd(poll)
+    bc.native.Quic.self_free(me)
+    std.sys.Net.close_quiet(move fd)
+}
+
+pub fn Link.fd(l: Link) -> i32 { l.poll }
+
+pub fn Link.port(l: Link) -> u16 needs { bc.native.Quic } {
+    bc.native.Quic.udp_port(l.fd.borrow().raw_fd()).to_u16()
+}
+
+pub fn Link.dial(mut l: Link, peer: bc.key.Key, to: bc.native.Addr, now: u64) -> Option<
+    Id,
+> needs { bc.native.Quic } {
+    let (at, tag) = place(mut l)?
+    let .Some(conn) = bc.native.Quic.dial(l.me, peer.raw, to, at.to_u32(), tag, now) else {
+        l.spare.push(at)
+        return .None
+    }
+    .Some(fill(mut l, at, tag, conn, NOBODY, true))
+}
+
+/// The peer is a member: it gets full windows and many streams.
+pub fn Link.admit(mut l: Link, id: Id) needs { bc.native.Quic } {
+    if at(l, id) is .Some(i) && l.slots[i].conn is .Some(c)
+        && (l.slots[i].phase == .Arrived || l.slots[i].phase == .Guest) {
+        bc.native.Quic.admit(c)
+        l.slots[i].phase = .Member
+        l.slots[i].until = NEVER
+        l.slots[i].due = true
+        l.slots[i].news = true
+    }
+}
+
+/// Lets a stranger use its one stream for a short time. `false`: too many do so already.
+pub fn Link.host(mut l: Link, id: Id) -> bool {
+    let .Some(i) = at(l, id) else { return false }
+    if l.slots[i].phase != .Arrived { return false }
+    let guests: Vec<Place> = []
+    for s in l.slots { if s.phase == .Guest { guests.push(s.from) } }
+    if !has_room(MAX_GUESTS, guests, l.slots[i].from) { return false }
+    l.slots[i].phase = .Guest
+    l.slots[i].news = true
+    true
+}
+
+pub fn Link.close(mut l: Link, id: Id, code: u64, reason: str, now: u64) needs { bc.native.Quic } {
+    if at(l, id) is .Some(i) { end(mut l, i, code, reason, now) }
+}
+
+/// Goes on from a new address, or to a new address of the peer. The old path stays when the new one is dead.
+/// Only the side that dialed can do so.
+pub fn Link.redirect(
+    mut l: Link,
+    id: Id,
+    to: bc.native.Addr,
+    now: u64,
+) -> bool needs { bc.native.Quic } {
+    let .Some(i) = at(l, id) else { return false }
+    let .Some(c) = l.slots[i].conn else { return false }
+    l.slots[i].due = true
+    bc.native.Quic.move_to(c, to, now) == 0
+}
+
+pub fn Link.peer(l: Link, id: Id) -> Option<(bc.key.Key, bc.native.Addr)> needs { bc.native.Quic } {
+    .Some(peer_of(l.slots[at(l, id)?].conn?))
+}
+
+pub fn Link.rtt(l: Link, id: Id) -> Option<u64> needs { bc.native.Quic } {
+    .Some(bc.native.Quic.rtt(l.slots[at(l, id)?].conn?))
+}
+
+/// `None` when the peer allows no more streams now, or the connection is not up.
+pub fn Link.start(mut l: Link, id: Id) -> Option<i64> needs { bc.native.Quic } {
+    let stream = bc.native.Quic.stream_open(speaking(mut l, id)?)
+    if stream < 0 { .None } else { .Some(stream) }
+}
+
+/// Takes what fits and says how much; the event `write` tells when there is room again. `None`: the stream is over.
+pub fn Link.send(mut l: Link, id: Id, stream: i64, data: [u8]) -> Option<
+    u64,
+> needs { bc.native.Quic } {
+    let n = bc.native.Quic.stream_send(speaking(mut l, id)?, stream, data)
+    if n < 0 { .None } else { .Some(n.to_u64()) }
+}
+
+pub fn Link.finish(mut l: Link, id: Id, stream: i64) needs { bc.native.Quic } {
+    if speaking(mut l, id) is .Some(c) { bc.native.Quic.stream_finish(c, stream) }
+}
+
+/// Appends at most `max` bytes to `into`. What is not read here holds the sender back.
+pub fn Link.recv(
+    mut l: Link,
+    id: Id,
+    stream: i64,
+    mut into: std.bytes.Bytes,
+    max: u64,
+) -> Got needs { bc.native.Quic } {
+    let .Some(c) = speaking(mut l, id) else { return .Gone }
+    let have = into.len()
+    into.resize(have + max, 0)
+    let state = 0u32
+    let n = bc.native.Quic.stream_recv(c, stream, mut into.slice_mut(have, have + max), mut state)
+    into.truncate(have + n.to_u64())
+    match state { 0 => .More, 1 => .End, 2 => .Reset, _ => .Gone }
+}
+
+/// Forgets a stream in both directions. Every stream ends here, also one that both sides finished.
+pub fn Link.drop(mut l: Link, id: Id, stream: i64, code: u64) needs { bc.native.Quic } {
+    if speaking(mut l, id) is .Some(c) { bc.native.Quic.stream_drop(c, stream, code) }
+}
+
+pub fn Link.readable(mut l: Link, now: u64) needs { bc.native.Quic } {
+    let tokens = [0u32; 64]
+    let count = bc.native.Quic.poll_take(l.poll, mut tokens)
+    for token in tokens[0..count.to_u64()] {
+        if token == UDP { read_socket(mut l, now) } else if token >= CARRIERS {
+            run_carrier(mut l, (token - CARRIERS).to_u64(), now)
+        } else if l.listener is .Some(fd) { accept_carriers(mut l, fd, now) }
+    }
+}
+
+priv fn read_socket(mut l: Link, now: u64) needs { bc.native.Quic } {
+    let packet = std.mem.replace(mut l.rx, std.bytes.Bytes.new())
+    let from = NOWHERE
+    for _ in 0..READ_BATCH {
+        let n = bc.native.Quic.udp_recv(
+            l.fd.borrow().raw_fd(),
+            mut packet.slice_mut(0, bc.native.MAX_PACKET),
+            mut from,
+        )
+        if n < 0 { break }
+        if n > 0 && !is_made_up(from) {
+            receive(mut l, packet.view_range(0, n.to_u64()), from, now)
+        }
+    }
+    l.rx = packet
+}
+
+priv fn receive(
+    mut l: Link,
+    packet: [u8],
+    from: bc.native.Addr,
+    now: u64,
+) needs { bc.native.Quic } {
+    if packet[0] == WRAPPED { l.unwrap(packet, from, now) } else { take(mut l, packet, from, now) }
+}
+
+pub fn Link.tick(mut l: Link, now: u64) needs { bc.native.Quic } {
+    settle_carriers(mut l, now)
+    settle_knocks(mut l, now)
+    l.settle_pipes(now)
+    for i in 0..l.slots.len() {
+        let s = l.slots[i]
+        let .Some(c) = s.conn else { continue }
+        if s.until <= now {
+            if s.phase == .Ended { release(mut l, i) } else {
+                end(mut l, i, CODE_SLOW, "you took too long", now)
+            }
+        } else if s.wake <= now && s.phase != .Ended {
+            bc.native.Quic.expire(c, now)
+            l.slots[i].wake = NEVER
+            l.slots[i].due = true
+            l.slots[i].news = true
+        }
+    }
+}
+
+pub fn Link.next(mut l: Link, now: u64) -> Option<Event> needs { bc.native.Quic } {
+    while l.teller < l.slots.len() {
+        if l.slots[l.teller].news {
+            if tell(mut l, l.teller, now) is .Some(e) { return .Some(e) }
+            l.slots[l.teller].news = false
+        }
+        l.teller += 1
+    }
+    l.teller = 0
+    .None
+}
+
+pub fn Link.flush(mut l: Link, now: u64) needs { bc.native.Quic } {
+    write_all(mut l, now)
+    flush_carriers(mut l)
+    let full = l.held is .Some(_)
+    if full == l.waits { return }
+    l.waits = full
+    let _ = bc.native.Quic.poll_set(
+        l.poll,
+        l.fd.borrow().raw_fd(),
+        UDP,
+        1,
+        if full { 1 } else { 0 },
+    )
+}
+
+/// Starts at the connection that found the socket full, so none waits forever.
+priv fn write_all(mut l: Link, now: u64) needs { bc.native.Quic } {
+    if l.held is .Some(h) {
+        l.held = .None
+        if !put(mut l, h.len, h.to) { return }
+    }
+    let count = l.slots.len()
+    for step in 0..count {
+        let i = (l.writer + step) % count
+        if !l.slots[i].due { continue }
+        write(mut l, i, now)
+        if l.held is .Some(_) {
+            l.writer = i
+            return
+        }
+    }
+}
+
+/// When `tick` has work, if nothing arrives before.
+pub fn Link.deadline(l: Link, now: u64) -> Option<u64> {
+    let at = carriers_deadline(l, now)
+    for s in l.slots {
+        if s.conn is .None { continue }
+        if s.due && l.held is .None { return .Some(now) }
+        at = std.num.min(at, std.num.min(s.until, if s.phase == .Ended { NEVER } else { s.wake }))
+    }
+    if at == NEVER { .None } else { .Some(at) }
+}
+
+priv fn at(l: Link, id: Id) -> Option<u64> {
+    let i = id.slot.to_u64()
+    if i < l.slots.len() && l.slots[i].conn is .Some(_) && l.slots[i].tag == id.tag {
+        .Some(i)
+    } else { .None }
+}
+
+/// Every call that passes here may cause a packet.
+priv fn speaking(mut l: Link, id: Id) -> Option<std.ffi.MutPtr<u8>> {
+    let i = at(l, id)?
+    if l.slots[i].phase != .Member && l.slots[i].phase != .Guest { return .None }
+    l.slots[i].due = true
+    l.slots[i].conn
+}
+
+priv fn place(mut l: Link) -> Option<(u64, u32)> needs { bc.native.Quic } {
+    let raw = [0u8; 4]
+    bc.native.Quic.random(mut raw)
+    let tag = std.bytes.load_u32_be(raw, 0)
+    if !l.spare.is_empty() {
+        let i = l.spare.pop() ?? 0
+        return .Some((i, tag))
+    }
+    if l.slots.len() == MAX_CONNS { return .None }
+    l.slots.push(
+        Slot {
+            conn: .None,
+            tag,
+            phase: .Free,
+            from: NOBODY,
+            dialed: false,
+            until: NEVER,
+            wake: NEVER,
+            due: false,
+            news: false,
+            relay: false,
+        },
+    )
+    .Some((l.slots.len() - 1, tag))
+}
+
+priv fn fill(
+    mut l: Link,
+    i: u64,
+    tag: u32,
+    conn: std.ffi.MutPtr<u8>,
+    from: Place,
+    dialed: bool,
+) -> Id {
+    l.slots[i] = Slot {
+        conn: .Some(conn),
+        tag,
+        phase: .Shaking,
+        from,
+        dialed,
+        until: NEVER,
+        wake: NEVER,
+        due: true,
+        news: true,
+        relay: false,
+    }
+    Id { slot: i.to_u32(), tag }
+}
+
+priv fn release(mut l: Link, i: u64) needs { bc.native.Quic } {
+    if l.slots[i].conn is .Some(c) { bc.native.Quic.free(c) }
+    l.slots[i].conn = .None
+    l.slots[i].phase = .Free
+    l.slots[i].due = false
+    l.slots[i].news = false
+    l.spare.push(i)
+}
+
+priv fn end(mut l: Link, i: u64, code: u64, reason: str, now: u64) needs { bc.native.Quic } {
+    if l.slots[i].phase == .Ended { return }
+    if l.slots[i].conn is .Some(c) {
+        bc.native.Quic.close(c, code, std.bytes.of_str(reason).view_of())
+    }
+    l.slots[i].phase = .Ended
+    l.slots[i].until = now + LINGER_NS
+    l.slots[i].due = true
+    l.slots[i].news = false
+}
+
+priv fn tell(mut l: Link, i: u64, now: u64) -> Option<Event> needs { bc.native.Quic } {
+    let s = l.slots[i]
+    let c = s.conn?
+    let id = Id { slot: i.to_u32(), tag: s.tag }
+    let state = bc.native.Quic.state(c)
+    if s.phase == .Shaking && state == READY {
+        if s.dialed {
+            l.slots[i].phase = .Member
+            return .Some(.Connected { id })
+        }
+        l.slots[i].phase = .Arrived
+        l.slots[i].until = now + GUEST_NS
+        let (key, from) = peer_of(c)
+        return .Some(.Arrived { id, key, from })
+    }
+    if s.phase == .Member || s.phase == .Guest {
+        let ready = bc.native.Ready { id: 0, bits: 0, pad: 0 }
+        if bc.native.Quic.next_ready(c, mut ready) == 1 {
+            return .Some(
+                .Stream {
+                    id,
+                    stream: ready.id,
+                    fresh: ready.bits & IS_NEW != 0,
+                    read: ready.bits & CAN_READ != 0,
+                    write: ready.bits & CAN_WRITE != 0,
+                },
+            )
+        }
+    }
+    if s.phase == .Ended || state & CLOSED == 0 { return .None }
+    l.slots[i].phase = .Ended
+    l.slots[i].until = now + LINGER_NS
+    .Some(.Closed { id, end: end_of(c) })
+}
+
+priv fn end_of(c: std.ffi.MutPtr<u8>) -> End needs { bc.native.Quic } {
+    let raw = bc.native.End { code: 0, closer: 0, len: 0, reason: [0u8; 128] }
+    bc.native.Quic.end(c, mut raw)
+    let reason = std.bytes.Bytes.new()
+    for i in 0..raw.len.to_u64() {
+        let b = raw.reason[i]
+        reason.push_byte(if b >= 32 && b < 127 { b } else { 63 })
+    }
+    let by: Closer = match raw.closer {
+        1 => .Me,
+        2 => .Peer,
+        3 => .Protocol,
+        4 => .Silence,
+        5 => .SlowHandshake,
+        6 => .Reset,
+        7 => .WrongKey,
+        _ => .Nobody,
+    }
+    End { by, code: raw.code, reason: reason.into_str_lossy() }
+}
+
+priv fn peer_of(c: std.ffi.MutPtr<u8>) -> (bc.key.Key, bc.native.Addr) needs { bc.native.Quic } {
+    let raw = [0u8; 32]
+    let from = NOWHERE
+    bc.native.Quic.peer(c, mut raw, mut from)
+    (bc.key.Key { raw }, from)
+}
+
+priv fn take(mut l: Link, packet: [u8], from: bc.native.Addr, now: u64) needs { bc.native.Quic } {
+    let head = bc.native.Head { kind: 0, slot: 0, tag: 0, dcid_len: 0, dcid: [0u8; 20] }
+    bc.native.Quic.read_head(packet, mut head)
+    if head.kind == 0 { return }
+    if at(l, Id { slot: head.slot, tag: head.tag }) is .Some(i) {
+        feed(mut l, i, packet, from, now)
+    } else if head.kind == SHORT {
+        if !ask_all(mut l, packet, from, now) { forget(mut l, head, packet.len(), from, now) }
+    } else if head.kind == INITIAL { greet(mut l, head, packet, from, now) }
+}
+
+priv fn feed(
+    mut l: Link,
+    i: u64,
+    packet: [u8],
+    from: bc.native.Addr,
+    now: u64,
+) needs { bc.native.Quic } {
+    if l.slots[i].conn is .Some(c) { bc.native.Quic.read(c, packet, from, now) }
+    l.slots[i].due = true
+    l.slots[i].news = true
+}
+
+/// A peer that forgot a connection answers with a packet that names none; only the connections with that peer can
+/// recognize its secret. `false`: none did. Two cores that both forgot do not answer each other forever, because each
+/// answer is shorter than its cause.
+priv fn ask_all(
+    mut l: Link,
+    packet: [u8],
+    from: bc.native.Addr,
+    now: u64,
+) -> bool needs { bc.native.Quic } {
+    for i in 0..l.slots.len() {
+        let .Some(c) = l.slots[i].conn else { continue }
+        let (_, peer) = peer_of(c)
+        if peer != from || l.slots[i].phase == .Ended { continue }
+        feed(mut l, i, packet, from, now)
+        if bc.native.Quic.state(c) & CLOSED != 0 { return true }
+    }
+    false
+}
+
+/// A peer that kept a connection over a restart of this core learns at once that it is gone.
+priv fn forget(
+    mut l: Link,
+    head: bc.native.Head,
+    trigger: u64,
+    from: bc.native.Addr,
+    now: u64,
+) needs { bc.native.Quic } {
+    if now >= l.resets_since + SECOND_NS {
+        l.resets_since = now
+        l.resets = 0
+    }
+    if l.resets == RESETS || l.held is .Some(_) { return }
+    let n = bc.native.Quic.forget(
+        l.me,
+        head.dcid,
+        std.ffi.CSize.from_u64(trigger),
+        mut l.tx.slice_mut(0, bc.native.MAX_PACKET),
+    )
+    if n <= 0 { return }
+    l.resets += 1
+    let _ = put(mut l, n.to_u64(), from)
+}
+
+/// Until an address has proved that it receives what is sent to it, it costs one answer and no memory.
+priv fn greet(
+    mut l: Link,
+    head: bc.native.Head,
+    packet: [u8],
+    from: bc.native.Addr,
+    now: u64,
+) needs { bc.native.Quic } {
+    if knock_of(l.knocks, head.dcid) is .Some(id) {
+        if at(l, id) is .Some(i) { feed(mut l, i, packet, from, now) }
+        return
+    }
+    if l.held is .Some(_) { return }
+    let n = bc.native.Quic.greet(
+        l.me,
+        packet,
+        from,
+        now,
+        mut l.tx.slice_mut(0, bc.native.MAX_PACKET),
+    )
+    if n > 0 { put(mut l, n.to_u64(), from) }
+    if n != 0 { return }
+    settle_knocks(mut l, now)
+    let taken: Vec<Place> = []
+    for k in l.knocks { taken.push(k.from) }
+    let home = l.place_of(from)
+    if !has_room(MAX_KNOCKS, taken, home) { return }
+    let .Some((i, tag)) = place(mut l) else { return }
+    let .Some(conn) = bc.native.Quic.accept(l.me, packet, from, i.to_u32(), tag, now) else {
+        l.spare.push(i)
+        return
+    }
+    l.knocks.push(
+        Knock { from: home, dcid: head.dcid, id: fill(mut l, i, tag, conn, home, false), at: now },
+    )
+    feed(mut l, i, packet, from, now)
+}
+
+priv fn write(mut l: Link, i: u64, now: u64) needs { bc.native.Quic } {
+    let .Some(c) = l.slots[i].conn else { return }
+    let to = NOWHERE
+    for _ in 0..WRITE_BATCH {
+        let n = bc.native.Quic.write(c, mut l.tx.slice_mut(0, bc.native.MAX_PACKET), mut to, now)
+        if n <= 0 {
+            l.slots[i].due = false
+            break
+        }
+        if !put(mut l, n.to_u64(), to) { break }
+    }
+    bc.native.Quic.sent(c, now)
+    l.slots[i].wake = bc.native.Quic.expiry(c)
+    if bc.native.Quic.state(c) & CLOSED != 0 { l.slots[i].news = true }
+}
+
+/// `false`: the socket is full and the packet waits in `tx`.
+priv fn put(mut l: Link, len: u64, to: bc.native.Addr) -> bool needs { bc.native.Quic } {
+    let fd = l.fd.borrow().raw_fd()
+    if is_relayed(to) {
+        let .Some(relay) = l.wrap(len, to) else { return true }
+        if ship(fd, mut l.carriers, l.wrapped.view_of(), relay) { return true }
+    } else if ship(fd, mut l.carriers, l.tx.view_range(0, len), to) { return true }
+    l.held = .Some(Held { len, to })
+    false
+}

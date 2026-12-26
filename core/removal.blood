@@ -1,0 +1,76 @@
+namespace bc.core
+
+/// How long a result that nobody was given stays: the request for it can still be on its way.
+const FETCH_NS: u64 = 5_000_000_000
+
+priv fn remove_done(mut c: Core) needs { std.sys.Clock, std.os.Libc } {
+    if !c.welcomed { return }
+    let i: u64 = 0
+    while i < c.terms.len() {
+        if c.terms[i].live() || !c.terms[i].info.rm || awaited(c, i) || fetched_soon(mut c, i) {
+            i += 1
+        } else { drop_record(mut c, i) }
+    }
+    for m in 0..c.links.machines.len() {
+        if !c.links.machines[m].gone.is_empty() { remove_gone(mut c, m) }
+    }
+}
+
+/// Whether somebody here waits for the result. A parent that gets notes has to get this one first, because it
+/// quotes the output.
+priv fn awaited(c: Core, i: u64) -> bool {
+    for w in c.waits {
+        if w.term == c.terms[i].id
+            || w.goal is .Children(_) && c.terms[i].info.parent == .Some(bc.term.address(w.term)) {
+            return true
+        }
+    }
+    c.terms[i].unheard && c.terms[i].info.notify && parent_of(c, i) is .Some(p) && gets_notes(c, p)
+}
+
+priv fn gets_notes(c: Core, p: u64) -> bool {
+    c.config.last.notes && c.terms[p].up() && c.terms[p].info.status is .Some(_)
+}
+
+/// Whether somebody can still ask for the result. For another machine the time starts when it is connected.
+priv fn fetched_soon(mut c: Core, i: u64) -> bool needs { std.sys.Clock } {
+    let away = false
+    let far = false
+    if c.terms[i].unheard && c.terms[i].info.parent is .Some(p) && p.contains("/") {
+        if c.links.at(std.text.split(p, "/")[0]) is .Some(m) {
+            far = true
+            away = c.links.machines[m].state != "connected"
+        }
+    }
+    if !far && (!c.terms[i].untold || c.terms[i].killed) { return false }
+    if away {
+        c.terms[i].rm_at = .None
+        return true
+    }
+    let now = std.sys.Clock.now()
+    let at = c.terms[i].rm_at ?? now + FETCH_NS
+    c.terms[i].rm_at = .Some(at)
+    at > now
+}
+
+/// The result of a terminal was given to whoever asked.
+priv fn fetched(mut c: Core, term: u32) {
+    if find(c, term) is .Some(i) { c.terms[i].untold = false }
+}
+
+/// Whether the parent of child `k` of machine `m` still has to hear of its end.
+priv fn far_note_waits(c: Core, m: u64, k: u64) -> bool {
+    let t = c.links.machines[m].terms[k]
+    !t.live() && t.notify && has_news(c, m, k) && find(c, number(t.parent ?? "") ?? 0) is .Some(p)
+        && gets_notes(c, p)
+}
+
+priv fn remove_gone(mut c: Core, m: u64) needs { std.os.Libc } {
+    for there in std.mem.replace(mut c.links.machines[m].gone, []) {
+        let .Some(k) = far_kid(c, m, there) else { continue }
+        if far_note_waits(c, m, k) { c.links.machines[m].gone.push(there.clone()) } else {
+            let _ = c.links.machines[m].terms.try_remove(k)
+        }
+    }
+    prune_kin(mut c, m)
+}

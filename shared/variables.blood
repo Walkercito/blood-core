@@ -1,0 +1,29 @@
+namespace bc.variables
+
+/// The names of the variables of this process that Blood cannot hand on: a text in it is always UTF-8.
+pub fn unreadable() -> Vec<str> needs { std.sys.Env } {
+    let names: Vec<str> = []
+    for one in std.sys.Env.vars_bytes() {
+        if (try one.key.to_str()) is .Ok(_) && (try one.value.to_str()) is .Ok(_) { continue }
+        names.push(std.text.from_utf8_lossy(one.key.view_of()))
+    }
+    names
+}
+
+/// Whether every shell and systemd take `name` for a variable.
+pub fn is_name(name: str) -> bool {
+    let first = true
+    for ch in name.chars() {
+        let letter = ch >= 'a' && ch <= 'z' || ch >= 'A' && ch <= 'Z' || ch == '_'
+        if !letter && (first || ch < '0' || ch > '9') { return false }
+        first = false
+    }
+    !first
+}
+
+/// What the user is told about variables that are left out. It shows no value.
+pub fn left_out(names: [str]) -> str {
+    let shown: Vec<str> = []
+    for name in names { shown.push(bc.api.inert(name)) }
+    "these variables are not UTF-8 and are left out: ${std.text.join(shown, ", ")}"
+}

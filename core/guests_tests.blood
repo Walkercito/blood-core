@@ -1,0 +1,836 @@
+namespace bc.core
+
+/// Whether `level` reaches the right with this name; no name is the right of nobody.
+priv fn switch_on(right: str, level: bc.space.Level) -> bool {
+    match right {
+        "see" => level.cmp(.See) != .Less,
+        "talk" => level.cmp(.Talk) != .Less,
+        "full" => level == .Full,
+        _ => false,
+    }
+}
+
+test "a member does what its level allows here, and nothing more" {
+    provide {
+        bc.group.Sys,
+        std.sys.Host,
+        bc.native.Quic,
+        std.os.Libc,
+        pty.PtySys,
+        std.sys.ProcSys,
+        bc.pidfd.Sys,
+        bc.child.Linux,
+    } {
+        let s = Sites.two(bc.space.FULL)?
+        defer Sites.close(move s)
+        let met = s.meet()?
+        assert has(met, "connected")
+        let from = s.heard_from()
+        let wrong: Vec<str> = []
+        for level in [bc.space.Level.Full, .Talk, .See, .Nothing] {
+            s.allow(level, .Full)?
+            for (name, right) in RIGHTS {
+                let ends = name == "server.stop" || name == "server.restart"
+                if name.starts_with("$$") || ends && level == .Full { continue }
+                let allowed = switch_on(right, level)
+                let id = s.press(from, name, "{}")
+                let said = s.answer_to(id)?
+                if said.contains("\"kind\":\"denied\"") == allowed {
+                    wrong.push("${level.word()} ${name}: ${said}")
+                }
+            }
+        }
+        assert has(std.text.join(wrong, ", "), "")
+        assert wrong.is_empty()
+    }
+}
+
+/// A program that asks to be started again (OSC 7577), with a word and a folder that nobody else may learn.
+const WISHES: str = "b=\"pid=$$$$:time=$$(date +%s):argv=$$(printf nobody-sees | base64):cwd=$$(printf /nobody-goes | base64)\"; m=$$(printf '%s:%s' \"$$b\" \"$$OSC7577_TOKEN\" | sha256sum | cut -c1-64); printf '\\033]7577;%s:mac=%s\\033\\\\still here' \"$$b\" \"$$m\"; exec cat"
+
+/// What of a wish stands in `said`, whatever form it has there.
+priv fn told_of(r: bc.resume.Resume, said: str) -> bool {
+    for word in [
+        r.token.clone(),
+        "nobody-",
+        std.enc.base64_str(std.bytes.of_str("nobody-sees").view_of(), .Standard),
+        std.enc.base64_str(std.bytes.of_str("/nobody-goes").view_of(), .Standard),
+        "7577;",
+        "ancestors",
+        "rearmed",
+        "resume-",
+    ] { if said.contains(word) { return true } }
+    false
+}
+
+test "no answer and no event tells a member what a program asked to have started again" {
+    provide {
+        bc.group.Sys,
+        std.sys.Host,
+        bc.native.Quic,
+        std.os.Libc,
+        pty.PtySys,
+        std.sys.ProcSys,
+        bc.pidfd.Sys,
+        bc.child.Linux,
+    } {
+        let s = Sites.two(bc.space.FULL)?
+        defer Sites.close(move s)
+        let met = s.meet()?
+        assert has(met, "connected")
+        let from = s.heard_from()
+        let script = s.home.join("wishes")?
+        std.sys.write_text(script, WISHES)?
+        let run = "{\"keep\":true,\"argv\":[\"/bin/sh\",\"${script}\"]}"
+        let ears = s.press(from, "events.subscribe", "{}")
+        assert has(s.ask(0, "terminal.run", run)?, "t1")
+        assert s.until(0, |c| c.terms[0].resume is .Some(r) && r.choice() is .Some(_))?
+        let resume = s.all[0].core.terms[0].resume.clone() ?? bc.resume.Resume { token: "" }
+        assert resume.token.len() == 32
+        assert told_of(resume, "x${resume.token}x")
+
+        admit(mut s.all[0].core, bc.conn.Conn.carried(), .Member(from), .None)
+        let i = s.all[0].core.clients.len() - 1
+        s.all[0].core.clients[i].framed = true
+        let attach = "{\"id\":1,\"method\":\"terminal.attach\",\"params\":{\"terminal\":\"t1\",\"cols\":80,\"rows\":24}}"
+        request(mut s.all[0].core, i, std.bytes.of_str(attach).view_of())
+        let viewer = s.all[0].core.clients[i].id
+        assert s.until(
+            0,
+            |c| seat(c, viewer) is .Some(v)
+                && std.text.from_utf8_lossy(c.clients[v].conn.rest()).contains("still here"),
+        )?
+        let seen = s.pressed(viewer)
+        let leaks: Vec<str> = []
+        if told_of(resume, seen) { leaks.push("the picture: ${seen}") }
+        let last: Vec<str> = ["terminal.kill", "terminal.rm"]
+        for (name, _) in RIGHTS {
+            if name.starts_with("$$") || name.starts_with("server.") && name != "server.status"
+                || last.contains(
+                    name,
+                ) { continue }
+            for params in ["{\"terminal\":\"t1\"}", "{}"] {
+                let id = s.press(from, name, params)
+                let said = s.answer_to(id)?
+                if told_of(resume, said) { leaks.push("${name} ${params}: ${said}") }
+            }
+        }
+        assert s.all[0].core.terms[0].resume is .Some(_)
+        for name in last {
+            let id = s.press(from, name, "{\"terminal\":\"t1\"}")
+            let said = s.answer_to(id)?
+            if told_of(resume, said) { leaks.push("${name}: ${said}") }
+        }
+        let heard = s.answer_to(ears)?
+        assert has(heard, "terminal")
+        if told_of(resume, heard) { leaks.push("events: ${heard}") }
+        for leak in leaks { std.os.eprint("told in ${leak}\n") ?? () }
+        assert leaks.is_empty()
+    }
+}
+
+test "nobody goes through this core to a third one, and a terminal of a member keeps the name of its machine" {
+    provide {
+        bc.group.Sys,
+        std.sys.Host,
+        bc.native.Quic,
+        std.os.Libc,
+        pty.PtySys,
+        std.sys.ProcSys,
+        bc.pidfd.Sys,
+        bc.child.Linux,
+    } {
+        let s = Sites.two(bc.space.FULL)?
+        defer Sites.close(move s)
+        let met = s.meet()?
+        assert has(met, "connected")
+        let from = s.heard_from()
+        for (method, params) in [
+            ("terminal.list", "{\"on\":\"two\"}"),
+            ("terminal.read", "{\"terminal\":\"two/t1\"}"),
+            ("terminal.send", "{\"terminal\":\"two/t1\",\"text\":\"x\",\"force\":true}"),
+            ("terminal.run", "{\"on\":\"two\",\"line\":\"true\"}"),
+        ] {
+            let id = s.press(from, method, params)
+            assert has(s.answer_to(id)?, "\"kind\":\"denied\"")
+        }
+        assert has(s.ask(1, "terminal.run", "{\"line\":\"cat\"}")?, "t1")
+        assert s.until(0, |c| c.links.machines[0].terms.len() == 1)?
+        for (parent, want) in [
+            ("t1", "\"parent\":\"two/t1\""),
+            ("other/t1", "\"parent\":\"two/t1\""),
+            ("one/t1", "\"parent\":\"two/t1\""),
+            ("mine", "\"kind\":\"denied\""),
+        ] {
+            let id = s.press(from, "terminal.run", "{\"line\":\"cat\",\"parent\":\"${parent}\"}")
+            assert has(s.answer_to(id)?, want)
+        }
+    }
+}
+
+test "a right that is taken before the text, or before its Enter, stops the message" {
+    provide {
+        bc.group.Sys,
+        std.sys.Host,
+        bc.native.Quic,
+        std.os.Libc,
+        pty.PtySys,
+        std.sys.ProcSys,
+        bc.pidfd.Sys,
+        bc.child.Linux,
+    } {
+        let s = Sites.two(bc.space.FULL)?
+        defer Sites.close(move s)
+        let met = s.meet()?
+        assert has(met, "connected")
+        let from = s.heard_from()
+        assert has(s.ask(0, "terminal.run", "{\"line\":\"cat\"}")?, "t1")
+        let id = s.press(
+            from,
+            "terminal.send",
+            "{\"terminal\":\"t1\",\"text\":\"before-text\",\"force\":true}",
+        )
+        s.allow(.See, .Full)?
+        let said = s.answer_to(id)?
+        assert has(said, "\"kind\":\"denied\"") && has(said, "nothing was typed")
+        s.allow(.Full, .Full)?
+        s.all[0].core.terms[0].info.paste_gap_ms = .Some(300)
+        let id = s.press(
+            from,
+            "terminal.send",
+            "{\"terminal\":\"t1\",\"text\":\"before-enter\",\"force\":true}",
+        )
+        assert s.until(0, |c| c.terms[0].queue.len() == 1)?
+        s.allow(.See, .Full)?
+        let said = s.answer_to(id)?
+        assert has(said, "\"kind\":\"denied\"") && has(said, "without its Enter")
+        let screen = s.ask(0, "terminal.read", "{\"terminal\":\"t1\"}")?
+        assert !screen.contains("before-text")
+    }
+}
+
+test "talk reaches an agent, and not the shell that comes after it" {
+    provide {
+        bc.group.Sys,
+        std.sys.Host,
+        bc.native.Quic,
+        std.os.Libc,
+        pty.PtySys,
+        std.sys.ProcSys,
+        bc.pidfd.Sys,
+        bc.child.Linux,
+    } {
+        let s = Sites.two(rights(.Talk, .Full))?
+        defer Sites.close(move s)
+        let met = s.meet()?
+        assert has(met, "connected")
+        let from = s.heard_from()
+        s.ask(
+            0,
+            "terminal.run",
+            "{\"argv\":[\"sh\",\"-c\",\"set -m; python3 -c \\\"$$1\\\"; cat\",\"sh\",${std.json.encode(AGENT)}]}",
+        )?
+        assert s.until(0, |c| c.terms[0].info.reported)?
+        let id = s.press(from, "terminal.send", "{\"terminal\":\"t1\",\"text\":\"for-the-agent\"}")
+        assert has(s.answer_to(id)?, "\"result\"")
+        let id = s.press(from, "terminal.send", "{\"terminal\":\"t1\",\"text\":\"for-the-shell\"}")
+        assert s.pressed(id) == ""
+        let end = std.sys.Clock.now() + LONG_NS
+        while is_agent(s.all[0].core.terms[0]) && std.sys.Clock.now() < end {}
+        let said = s.answer_to(id)?
+        assert has(said, "\"kind\":\"denied\"") && has(said, "nothing was typed")
+        let id = s.press(from, "terminal.send", "{\"terminal\":\"t1\",\"text\":\"late\"}")
+        assert has(s.answer_to(id)?, "\"kind\":\"denied\"")
+        let screen = s.ask(0, "terminal.read", "{\"terminal\":\"t1\"}")?
+        assert !screen.contains("for-the-shell") && !screen.contains("late")
+    }
+}
+
+test "a terminal that a member holds open ends when the right to it is gone" {
+    provide {
+        bc.group.Sys,
+        std.sys.Host,
+        bc.native.Quic,
+        std.os.Libc,
+        pty.PtySys,
+        std.sys.ProcSys,
+        bc.pidfd.Sys,
+        bc.child.Linux,
+    } {
+        let s = Sites.two(bc.space.FULL)?
+        defer Sites.close(move s)
+        let met = s.meet()?
+        assert has(met, "connected")
+        assert has(s.ask(0, "terminal.run", "{\"line\":\"cat\"}")?, "t1")
+        admit(mut s.all[0].core, bc.conn.Conn.carried(), .Member(s.heard_from()), .None)
+        let i = s.all[0].core.clients.len() - 1
+        s.all[0].core.clients[i].framed = true
+        let line = "{\"id\":1,\"method\":\"terminal.attach\",\"params\":{\"terminal\":\"t1\",\"cols\":80,\"rows\":24}}"
+        request(mut s.all[0].core, i, std.bytes.of_str(line).view_of())
+        assert s.all[0].core.viewers.len() == 1
+        s.allow(.See, .Full)?
+        assert s.until(0, |c| c.viewers.is_empty())?
+        let id = s.all[0].core.clients[i].id
+        assert has(s.pressed(id), "the right to this was taken away")
+        assert has(s.ask(1, "terminal.list", "{\"on\":\"one\"}")?, "one/t1")
+    }
+}
+
+test "a member that gives no right is there, and nothing goes to it" {
+    provide {
+        bc.group.Sys,
+        std.sys.Host,
+        bc.native.Quic,
+        std.os.Libc,
+        pty.PtySys,
+        std.sys.ProcSys,
+        bc.pidfd.Sys,
+        bc.child.Linux,
+    } {
+        let s = Sites.two(rights(.Full, .Full))?
+        defer Sites.close(move s)
+        let met = s.meet()?
+        assert has(met, "connected")
+        s.allow(.Full, .Nothing)?
+        assert s.until(0, |c| state_of(c, "two") == "unreachable")?
+        assert has(s.ask(0, "terminal.list", "{\"on\":\"two\"}")?, "gives this core no right")
+        assert has(
+            s.ask(0, "machine.connect", "{\"machine\":\"two\"}")?,
+            "gives this core no right",
+        )
+        assert has(
+            s.ask(0, "terminal.list", "{\"on\":\"two\"}")?,
+            "bc space rights two --gives see\"",
+        )
+        assert has(s.ask(0, "machine.rm", "{\"machine\":\"two\"}")?, "bc space revoke")
+        assert has(s.ask(1, "terminal.list", "{\"on\":\"one\"}")?, "\"result\"")
+        s.allow(.Full, .Full)?
+        assert has(s.meet()?, "connected")
+    }
+}
+
+/// The core `two` makes no turn here, because it would hang up by itself.
+test "this core hangs up when a member may no longer even see" {
+    provide {
+        bc.group.Sys,
+        std.sys.Host,
+        bc.native.Quic,
+        std.os.Libc,
+        pty.PtySys,
+        std.sys.ProcSys,
+        bc.pidfd.Sys,
+        bc.child.Linux,
+    } {
+        let s = Sites.two(bc.space.FULL)?
+        defer Sites.close(move s)
+        let met = s.meet()?
+        assert has(met, "connected")
+        let from = s.heard_from()
+        assert from != LOST_ORIGIN
+        s.allow(.Nothing, .Full)?
+        for _ in 0..3 { s.all[0].core.step(.Some(TURN_NS))? }
+        assert s.heard_from() == LOST_ORIGIN
+    }
+}
+
+test "programs and files that are on their way stop with the right to them" {
+    provide {
+        bc.group.Sys,
+        std.sys.Host,
+        bc.native.Quic,
+        std.os.Libc,
+        pty.PtySys,
+        std.sys.ProcSys,
+        bc.pidfd.Sys,
+        bc.child.Linux,
+    } {
+        let s = Sites.two(bc.space.FULL)?
+        defer Sites.close(move s)
+        let met = s.meet()?
+        assert has(met, "connected")
+        let from = s.heard_from()
+        assert has(s.ask(0, "terminal.run", "{\"line\":\"cat\"}")?, "t1")
+        let transfer = "\"transfer\":\"0123456789abcdef\""
+        let file = s.press(
+            from,
+            "terminal.put_begin",
+            "{${transfer},\"terminal\":\"t1\",\"name\":\"half\",\"bytes\":3}",
+        )
+        s.press_more(file, "terminal.put_chunk", "{${transfer},\"offset\":0,\"data\":\"YWJj\"}")
+        assert s.all[0].core.transfers.len() == 1
+        let running = s.press(from, "machine.exec", "{\"argv\":[\"sleep\",\"30\"]}")
+        start_jobs(mut s.all[0].core)?
+        assert s.all[0].core.jobs.len() == 1
+        let queued = s.press(from, "machine.exec", "{\"argv\":[\"sleep\",\"30\"]}")
+        assert s.all[0].core.asks.len() == 1
+        s.allow(.Talk, .Full)?
+        for id in [running, queued] {
+            let said = s.answer_to(id)?
+            assert has(said, "\"kind\":\"denied\"") && has(said, "taken away")
+        }
+        assert s.all[0].core.asks.is_empty() && s.all[0].core.transfers.is_empty()
+        assert s.until(0, |c| c.jobs.is_empty())?
+        s.allow(.Full, .Full)?
+        s.turn()?
+        s.press_more(file, "terminal.put_finish", "{${transfer}}")
+        assert has(s.answer_to(file)?, "no such transfer")
+        let late = s.press(from, "machine.exec", "{\"argv\":[\"sleep\",\"30\"]}")
+        s.allow(.See, .Full)?
+        start_jobs(mut s.all[0].core)?
+        assert s.all[0].core.jobs.is_empty() && has(s.pressed(late), "\"kind\":\"denied\"")
+    }
+}
+
+test "the first message of a member's run needs the right when it is typed, not only when it was asked" {
+    provide {
+        bc.group.Sys,
+        std.sys.Host,
+        bc.native.Quic,
+        std.os.Libc,
+        pty.PtySys,
+        std.sys.ProcSys,
+        bc.pidfd.Sys,
+        bc.child.Linux,
+    } {
+        let s = Sites.two(bc.space.FULL)?
+        defer Sites.close(move s)
+        let met = s.meet()?
+        assert has(met, "connected")
+        let from = s.heard_from()
+        let templates = "${s.home.path()}/one/config/templates"
+        std.sys.Fs.make_dir_all(templates)?
+        std.sys.write_text(
+            "${templates}/slow.md",
+            "---\ncommand: echo up; cat\nready: quiet\n---\n",
+        )?
+        let id = s.press(from, "terminal.run", "{\"argv\":[\"slow\",\"first-words\"]}")
+        assert s.until(0, |c| c.terms.len() == 1 && c.terms[0].heard_at > 0)?
+        assert s.all[0].core.terms[0].info.task == .Some(bc.term.TASK_WAITING)
+        s.allow(.See, .Full)?
+        assert s.until(0, |c| c.terms[0].info.task == .Some(UNSENT))?
+        assert has(s.answer_to(id)?, "right")
+        let screen = s.ask(0, "terminal.read", "{\"terminal\":\"t1\"}")?
+        assert has(screen, "up") && !screen.contains("first-words")
+    }
+}
+
+test "a member cannot hold more than its lines" {
+    provide {
+        bc.group.Sys,
+        std.sys.Host,
+        bc.native.Quic,
+        std.os.Libc,
+        pty.PtySys,
+        std.sys.ProcSys,
+        bc.pidfd.Sys,
+        bc.child.Linux,
+    } {
+        let s = Sites.two(bc.space.FULL)?
+        defer Sites.close(move s)
+        let met = s.meet()?
+        assert has(met, "connected")
+        let key = s.all[0].core.rooms[0].node.me
+        let link = s.all[1].core.rooms[0].node.reach(key, std.sys.Clock.now())?
+        let .Some(link) = link else { fail Late { what: "no connection" } }
+        for _ in 0..3 * MAX_WIRES {
+            let .Some(stream) = s.all[1].core.rooms[0].node.start(link) else { break }
+            s.all[1].core.rooms[0].node.link.send(link, stream, std.bytes.of_str("x").view_of())
+        }
+        for _ in 0..200 {
+            s.turn()?
+            let open: u64 = 0
+            for one in s.all[0].core.clients { if one.side.member() is .Some(_) { open += 1 } }
+            assert open <= MAX_WIRES
+        }
+        assert has(s.ask(1, "terminal.list", "{\"on\":\"one\"}")?, "\"result\"")
+    }
+}
+
+test "a refused message names the right that it really needs" {
+    provide {
+        bc.group.Sys,
+        std.sys.Host,
+        bc.native.Quic,
+        std.os.Libc,
+        pty.PtySys,
+        std.sys.ProcSys,
+        bc.pidfd.Sys,
+        bc.child.Linux,
+    } {
+        let s = Sites.two(bc.space.FULL)?
+        defer Sites.close(move s)
+        let met = s.meet()?
+        assert has(met, "connected")
+        let from = s.heard_from()
+        assert has(s.ask(0, "terminal.run", "{\"line\":\"cat\"}")?, "t1")
+        s.allow(.See, .Full)?
+        for (extra, right) in [("", "talk"), (",\"force\":true", "full")] {
+            let id = s.press(from, "terminal.send", "{\"terminal\":\"t1\",\"text\":\"x\"${extra}}")
+            let said = s.answer_to(id)?
+            assert has(said, "\"kind\":\"denied\"") && has(said, right)
+        }
+    }
+}
+
+test "a member that is blocked here loses what it runs, and comes back when a person says so" {
+    provide {
+        bc.group.Sys,
+        std.sys.Host,
+        bc.native.Quic,
+        std.os.Libc,
+        pty.PtySys,
+        std.sys.ProcSys,
+        bc.pidfd.Sys,
+        bc.child.Linux,
+    } {
+        let s = Sites.two(bc.space.FULL)?
+        defer Sites.close(move s)
+        let met = s.meet()?
+        assert has(met, "connected")
+        let running = s.press(s.heard_from(), "machine.exec", "{\"argv\":[\"sleep\",\"30\"]}")
+        start_jobs(mut s.all[0].core)?
+        assert s.all[0].core.jobs.len() == 1
+        let block = machine_block(
+            mut s.all[0].core,
+            bc.ask.MachineBlock { machine: "two", off: false },
+        )?
+        assert has(block, "\"blocked\":true")
+        assert has(s.answer_to(running)?, "\"kind\":\"denied\"")
+        assert s.until(0, |c| c.jobs.is_empty())?
+        assert s.until(0, |c| c.clients.all({ one => one.side == .Local }))?
+        assert state_of(s.all[0].core, "two") == "blocked"
+        assert has(s.ask(0, "terminal.list", "{\"on\":\"two\"}")?, "\"error\"")
+        assert has(
+            s.ask(0, "machine.block", "{\"machine\":\"two\",\"off\":true}")?,
+            "\"blocked\":false",
+        )
+        let again = s.meet()?
+        assert has(again, "connected")
+    }
+}
+
+priv fn needle_of(size: u64) -> str {
+    "{\"terminal\":\"t1\",\"output\":\"${std.text.repeat("x", size)}\",\"timeout\":60}"
+}
+
+test "what one member makes this core keep has a limit, whatever its requests hold" {
+    provide {
+        bc.group.Sys,
+        std.sys.Host,
+        bc.native.Quic,
+        std.os.Libc,
+        pty.PtySys,
+        std.sys.ProcSys,
+        bc.pidfd.Sys,
+        bc.child.Linux,
+    } {
+        let s = Sites.two(rights(.See, .Full))?
+        defer Sites.close(move s)
+        let met = s.meet()?
+        assert has(met, "connected")
+        let from = s.heard_from()
+        s.ask(0, "terminal.run", "{\"line\":\"cat\"}")?
+        let id = s.press(from, "terminal.wait", needle_of(FAR_NEEDLE + 1))
+        assert has(s.pressed(id), "\"kind\":\"invalid_params\"")
+        assert s.all[0].core.waits.is_empty()
+        let id = s.press(from, "terminal.wait", needle_of(FAR_NEEDLE))
+        for n in 1..MEMBER_SEARCHES {
+            s.press_more(id, "terminal.wait", needle_of(FAR_NEEDLE))
+        }
+        assert s.pressed(id) == ""
+        assert s.all[0].core.waits.len() == MEMBER_SEARCHES
+        let other = s.press(from, "terminal.wait", needle_of(1))
+        assert has(s.pressed(other), "\"kind\":\"busy\"")
+        let quiet = "{\"terminal\":\"t1\",\"timeout\":60}"
+        for n in MEMBER_SEARCHES..MEMBER_WAITS { s.press_more(id, "terminal.wait", quiet) }
+        assert s.pressed(id) == ""
+        assert s.all[0].core.waits.len() == MEMBER_WAITS
+        let other = s.press(from, "terminal.wait", quiet)
+        assert has(s.pressed(other), "\"kind\":\"busy\"")
+        assert has(
+            s.ask(0, "terminal.wait", "{\"terminal\":\"t1\",\"output\":\"no\",\"timeout\":0.1}")?,
+            "timeout",
+        )
+    }
+}
+
+test "a member hears of no child on a third machine" {
+    provide {
+        bc.group.Sys,
+        std.sys.Host,
+        bc.native.Quic,
+        std.os.Libc,
+        pty.PtySys,
+        std.sys.ProcSys,
+        bc.pidfd.Sys,
+        bc.child.Linux,
+    } {
+        let s = Sites.two(rights(.See, .Full))?
+        defer Sites.close(move s)
+        let met = s.meet()?
+        assert has(met, "connected")
+        let from = s.heard_from()
+        s.ask(0, "terminal.run", "{\"line\":\"cat\"}")?
+        let kid = s.all[0].core.terms[0].info.clone()
+        kid.address = "third/t9"
+        kid.parent = .Some("t1")
+        s.all[0].core.links.push(
+            Known { name: "third", target: "nobody@third" },
+            std.sys.Clock.now(),
+        )
+        s.all[0].core.links.machines[1].terms.push(kid)
+        let want = "{\"terminal\":\"t1\",\"children\":\"all\",\"timeout\":0.2}"
+        let id = s.press(from, "terminal.wait", want)
+        assert !has(s.answer_to(id)?, "third")
+        assert has(s.ask(0, "terminal.wait", want)?, "third/t9")
+    }
+}
+
+test "talk does not reach a shell, whatever its arguments and its status say" {
+    provide {
+        bc.group.Sys,
+        std.sys.Host,
+        bc.native.Quic,
+        std.os.Libc,
+        pty.PtySys,
+        std.sys.ProcSys,
+        bc.pidfd.Sys,
+        bc.child.Linux,
+    } {
+        let s = Sites.two(rights(.Talk, .Full))?
+        defer Sites.close(move s)
+        let met = s.meet()?
+        assert has(met, "connected")
+        let from = s.heard_from()
+        s.ask(0, "terminal.run", "{\"argv\":[\"bash\",\"--rcfile\",\"/dev/null\",\"-i\"]}")?
+        let ready = "printf '\\033]7501;state=idle\\033\\\\'"
+        s.ask(
+            0,
+            "terminal.send",
+            "{\"terminal\":\"t1\",\"force\":true,\"text\":${std.json.encode(ready)}}",
+        )?
+        assert s.until(0, |c| c.terms[0].info.reported)?
+        let id = s.press(
+            from,
+            "terminal.send",
+            "{\"terminal\":\"t1\",\"text\":\"x\\necho typed-by-two\"}",
+        )
+        assert has(s.answer_to(id)?, "\"kind\":\"denied\"")
+        assert !has(s.ask(0, "terminal.read", "{\"terminal\":\"t1\"}")?, "typed-by-two")
+    }
+}
+
+test "a status counts only for a program that was there before it" {
+    provide {
+        bc.group.Sys,
+        std.sys.Host,
+        bc.native.Quic,
+        std.os.Libc,
+        pty.PtySys,
+        std.sys.ProcSys,
+        bc.pidfd.Sys,
+        bc.child.Linux,
+    } {
+        let s = Sites.two(rights(.Talk, .Full))?
+        defer Sites.close(move s)
+        let met = s.meet()?
+        assert has(met, "connected")
+        let from = s.heard_from()
+        let early = "print(chr(27) + ']7501;state=idle' + chr(7), end='', flush=True); input()"
+        s.ask(
+            0,
+            "terminal.run",
+            "{\"argv\":[\"sh\",\"-c\",\"set -m; sleep 0.3; python3 -c \\\"$$1\\\"; cat\",\"sh\",${std.json.encode(early)}]}",
+        )?
+        assert s.until(0, |c| c.terms[0].info.reported)?
+        let id = s.press(from, "terminal.send", "{\"terminal\":\"t1\",\"text\":\"early\"}")
+        assert has(s.answer_to(id)?, "\"kind\":\"denied\"")
+    }
+}
+
+test "a member speaks under the name that its machine has here" {
+    provide {
+        bc.group.Sys,
+        std.sys.Host,
+        bc.native.Quic,
+        std.os.Libc,
+        pty.PtySys,
+        std.sys.ProcSys,
+        bc.pidfd.Sys,
+        bc.child.Linux,
+    } {
+        let s = Sites.two(bc.space.FULL)?
+        defer Sites.close(move s)
+        let met = s.meet()?
+        assert has(met, "connected")
+        let from = s.heard_from()
+        assert has(
+            s.ask(0, "machine.rename", "{\"machine\":\"two\",\"new_name\":\"laptop\"}")?,
+            "laptop",
+        )
+        s.all[0].core.links.push(
+            Known { name: "two", target: "nobody@other" },
+            std.sys.Clock.now(),
+        )
+        let id = s.press(from, "terminal.run", "{\"line\":\"cat\",\"caller\":\"t5\"}")
+        assert has(s.answer_to(id)?, "\"parent\":\"laptop/t5\"")
+        let id = s.press(from, "terminal.run", "{\"line\":\"cat\",\"parent\":\"t5\"}")
+        assert has(s.answer_to(id)?, "\"parent\":\"laptop/t5\"")
+        s.all[0].core.terms[0].info.reported = true
+        let id = s.press(
+            from,
+            "terminal.send",
+            "{\"terminal\":\"t1\",\"text\":\"hello\",\"caller\":\"t5\",\"force\":true}",
+        )
+        assert has(s.answer_to(id)?, "\"result\"")
+        let end = std.sys.Clock.now() + LONG_NS
+        let screen = ""
+        while !screen.contains("hello") && std.sys.Clock.now() < end {
+            screen = s.ask(0, "terminal.read", "{\"terminal\":\"t1\"}")?
+        }
+        assert has(screen, "laptop/t5") && !screen.contains("two/t5")
+        assert s.until(
+            0,
+            |c| c.links.machines[0].state == "connected" && c.links.machines[0].line != 0,
+        )?
+        assert has(s.ask(0, "terminal.list", "{\"on\":\"laptop\"}")?, "\"result\"")
+    }
+}
+
+test "what a member queues leaves the person here their place, and comes after them" {
+    provide {
+        bc.group.Sys,
+        std.sys.Host,
+        bc.native.Quic,
+        std.os.Libc,
+        pty.PtySys,
+        std.sys.ProcSys,
+        bc.pidfd.Sys,
+        bc.child.Linux,
+    } {
+        let s = Sites.two(rights(.Talk, .Full))?
+        defer Sites.close(move s)
+        let met = s.meet()?
+        assert has(met, "connected")
+        let from = s.heard_from()
+        s.ask(0, "terminal.run", "{\"argv\":[\"python3\",\"-c\",${std.json.encode(AGENT)}]}")?
+        assert s.until(0, |c| c.terms[0].info.reported)?
+        let text = "{\"terminal\":\"t1\",\"text\":\"spam\"}"
+        let id = s.press(from, "terminal.send", text)
+        for n in 2..=(2 * MAX_TYPING) { s.press_more(id, "terminal.send", text) }
+        assert s.all[0].core.terms[0].queue.len() <= MEMBER_TYPING
+        assert has(s.pressed(id), "\"kind\":\"busy\"")
+        admit(mut s.all[0].core, bc.conn.Conn.carried(), .Local, .None)
+        let i = s.all[0].core.clients.len() - 1
+        let line = "{\"id\":1,\"method\":\"terminal.send\",\"params\":{\"terminal\":\"t1\",\"text\":\"mine\"}}\n"
+        s.all[0].core.clients[i].conn.rx.push_str(line)
+        serve(mut s.all[0].core, i)
+        let queue = s.all[0].core.terms[0].queue
+        let before: u64 = 0
+        while before < queue.len() && queue[before].by is .Some(_) { before += 1 }
+        assert before < queue.len()
+        for k in 0..before { assert queue[k].ticket == queue[0].ticket && queue[0].hold is .None }
+    }
+}
+
+/// The wheel is input: a program can take it for a choice.
+test "a member that may only look does not scroll a program" {
+    provide {
+        bc.group.Sys,
+        std.sys.Host,
+        bc.native.Quic,
+        std.os.Libc,
+        pty.PtySys,
+        std.sys.ProcSys,
+        bc.pidfd.Sys,
+        bc.child.Linux,
+    } {
+        let s = Sites.two(rights(.Talk, .Full))?
+        defer Sites.close(move s)
+        let _ = s.meet()?
+        let from = s.heard_from()
+        let _ = s.ask(
+            0,
+            "terminal.run",
+            "{\"line\":\"stty raw -echo; printf '\\\\033[?1049h\\\\033[?1000;1006hfull-screen'; cat -v\"}",
+        )?
+        assert s.until(0, |c| c.terms[0].wheels())?
+        let lines = "{\"terminal\":\"t1\",\"lines\":50}"
+        let id = s.press(from, "terminal.read", lines)
+        assert has(s.answer_to(id)?, "\"how\":\"screen\"")
+        assert !s.ask(0, "terminal.read", "{\"terminal\":\"t1\"}")?.contains("[<6")
+        s.allow(.Full, .Full)?
+        let id = s.press(from, "terminal.read", lines)
+        assert s.until(0, |c| c.terms[0].reader is .Some(_))?
+        assert !has(s.answer_to(id)?, "error")
+        assert has(s.ask(0, "terminal.read", "{\"terminal\":\"t1\"}")?, "[<6")
+    }
+}
+
+test "members leave places for the files of the person here, and an empty piece keeps none" {
+    provide {
+        bc.group.Sys,
+        std.sys.Host,
+        bc.native.Quic,
+        std.os.Libc,
+        pty.PtySys,
+        std.sys.ProcSys,
+        bc.pidfd.Sys,
+        bc.child.Linux,
+    } {
+        let s = Sites.two(bc.space.FULL)?
+        defer Sites.close(move s)
+        assert s.meet()? == "connected"
+        let from = s.heard_from()
+        assert has(s.ask(0, "terminal.run", "{\"line\":\"cat\"}")?, "t1")
+        let id = s.enter(.Member(from))
+        assert s.fill_places(id) == MEMBER_PLACES
+        let other = s.enter(.Member(from))
+        assert s.fill_places(other) == 0
+        assert s.pressed(other).contains(NO_ROOM)
+        for k in 0..s.all[0].core.transfers.len() { s.all[0].core.transfers[k].until = 1 }
+        for data in ["", "YQ=="] {
+            s.press_more(
+                id,
+                "terminal.put_chunk",
+                "{\"transfer\":\"0000000000000010\",\"offset\":0,\"data\":\"$data\"}",
+            )
+            assert (s.all[0].core.transfers[0].until > 1) == (data != "")
+        }
+        let own = s.enter(.Local)
+        assert s.fill_places(own) == MAX_ALL_TRANSFERS - MEMBER_PLACES
+    }
+}
+
+test "members leave places for the programs of the person here, also when they leave" {
+    provide {
+        bc.group.Sys,
+        std.sys.Host,
+        bc.native.Quic,
+        std.os.Libc,
+        pty.PtySys,
+        std.sys.ProcSys,
+        bc.pidfd.Sys,
+        bc.child.Linux,
+    } {
+        let s = Sites.two(bc.space.FULL)?
+        defer Sites.close(move s)
+        assert s.meet()? == "connected"
+        let from = s.heard_from()
+        let id = s.wire(from)
+        for _ in 0..MAX_JOBS {
+            let _ = s.open(id, CAT)
+        }
+        assert s.all[0].core.flows.len() == MEMBER_PLACES
+        let more = s.press(from, "machine.exec", "{\"argv\":[\"true\"]}")
+        assert s.pressed(more).contains("of one member")
+        let own = s.enter(.Local)
+        s.press_more(own, "machine.exec", "{\"argv\":[\"true\"]}")
+        assert !s.pressed(own).contains("error")
+        for k in 0..s.all[0].core.flows.len() { s.all[0].core.flows[k].client = NOBODY }
+        for _ in 0..MAX_JOBS {
+            let _ = s.open(id, CAT)
+        }
+        assert s.all[0].core.flows.len() == MEMBERS_PLACES
+    }
+}

@@ -1,0 +1,229 @@
+namespace bc.core
+
+/// The longest file that is read or left behind by an edit.
+const MAX_FILE: u64 = 67108864
+
+/// The most text in one answer, and the most bytes in one write.
+const MAX_PIECE: u64 = 8388608
+
+/// Each one searches the whole file while the core waits.
+const MAX_EDITS: u64 = 128
+const MAX_COUNTED: u64 = 100000
+
+/// For a file that was not there; the umask of the core applies.
+const NEW_FILE: u32 = 420
+const MODE_BITS: u16 = 4095
+
+@derive(Copy)
+struct Span { from: u64, to: u64, edit: u64 }
+
+priv fn read_file(
+    a: bc.ask.FileRead,
+) -> bc.api.FileText needs { std.sys.Fs, std.sys.Env } fails { bc.api.Refusal } {
+    let path = file_path(a.path, a.cwd)?
+    if a.offset == 0 { fail bc.api.refuse("invalid_params", "offset counts lines from 1") }
+    lines_of(text_of(path, MAX_FILE)?, a.offset, a.limit ?? std.u64.MAX)?
+}
+
+priv fn write_file(
+    mut conn: bc.conn.Conn,
+    a: bc.ask.FileWrite,
+) -> bc.api.FileDone needs { std.sys.Fs, std.os.Libc, std.sys.Env, std.sys.Net } fails { bc.api.Refusal } {
+    let path = file_path(a.path, a.cwd)?
+    let bytes = decoded(a.data, MAX_PIECE)?
+    swap_in(mut conn, path, bytes)?
+}
+
+priv fn edit_file(
+    mut conn: bc.conn.Conn,
+    a: bc.ask.FileEdit,
+) -> bc.api.FileDone needs { std.sys.Fs, std.os.Libc, std.sys.Env, std.sys.Net } fails { bc.api.Refusal } {
+    let path = file_path(a.path, a.cwd)?
+    swap_in(mut conn, path, edited(text_of(path, MAX_FILE)?, a.edits)?.view_of())?
+}
+
+/// The absolute path that a request names.
+priv fn file_path(
+    path: str,
+    cwd: Option<str>,
+) -> str needs { std.sys.Fs, std.sys.Env } fails { bc.api.Refusal } {
+    if path.is_empty() || path.len() > MAX_PATH || path.contains("\0") {
+        fail bc.api.refuse("invalid_params", "a path has 1 to ${MAX_PATH} bytes, none of them zero")
+    }
+    if std.path.is_abs(path) { return path.clone() }
+    let cwd = folder(cwd)?
+    std.path.join(std.sys.Fs.resolve(cwd) catch { e => fail trouble(cwd, e) }, path)
+}
+
+/// Opens only plain files: a pipe or a device could hold the core, never end, or do something when it is opened.
+priv fn text_of(path: str, max: u64) -> str needs { std.sys.Fs } fails { bc.api.Refusal } {
+    let is = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch {
+        e => fail trouble(path, e),
+    }
+    if is.kind == .Other { fail trouble(path, std.sys.io(.Invalid, "")) }
+    let bytes = std.sys.Fs.read_regular_bounded(path, max) catch { e => fail trouble(path, e) }
+    bytes.into_str() catch {
+        std.Malformed { .. } => fail bc.api.Refusal {
+            kind: "not_text",
+            message: "${path} is not UTF-8 text",
+            hint: .Some("for bytes: bc exec cat"),
+        },
+    }
+}
+
+/// From line `first` on, at most `limit` lines, and only whole ones when `MAX_PIECE` cuts them.
+priv fn lines_of(text: str, first: u64, limit: u64) -> bc.api.FileText fails { bc.api.Refusal } {
+    let bytes = std.bytes.of_str(text).view_of()
+    let from = text.len()
+    let to = text.len()
+    let last = first - 1
+    let lines: u64 = 0
+    let at: u64 = 0
+    let full = false
+    while at < bytes.len {
+        let end = std.num.min(std.bytes.find_byte(bytes, at, bytes.len, '\n') + 1, bytes.len)
+        lines += 1
+        if lines == first {
+            from = at
+            to = at
+        }
+        if lines >= first && !full {
+            if lines - first >= limit { full = true } else if end - from > MAX_PIECE {
+                if lines == first {
+                    fail bc.api.refuse(
+                        "invalid_params",
+                        "line ${first} is over ${MAX_PIECE / 1048576} MB",
+                    )
+                }
+                full = true
+            } else {
+                to = end
+                last = lines
+            }
+        }
+        at = end
+    }
+    if first > std.num.max(lines, 1) {
+        fail bc.api.refuse("invalid_params", "offset ${first}: the file has ${lines} lines")
+    }
+    bc.api.FileText { text: text[from..to].clone(), first, last, lines }
+}
+
+/// All edits apply to the text as it was, so their order does not matter.
+priv fn edited(
+    text: str,
+    edits: [bc.ask.Edit],
+) -> std.bytes.Bytes fails { bc.api.Refusal } {
+    if edits.is_empty() || edits.len() > MAX_EDITS {
+        fail bc.api.refuse("invalid_params", "give 1 to ${MAX_EDITS} edits")
+    }
+    let bytes = std.bytes.of_str(text).view_of()
+    let spans: Vec<Span> = []
+    let size = text.len()
+    for i in 0..edits.len() {
+        let which = if edits.len() == 1 { "the old text" } else { "edit ${i + 1}" }
+        let old = std.bytes.of_str(edits[i].old).view_of()
+        if old.len == 0 { fail bc.api.refuse("invalid_params", "${which}: old is empty") }
+        let from = std.bytes.find(bytes, 0, bytes.len, old)
+        if from == bytes.len {
+            fail unfit("${which} is not in the file", "read it again: the text must be exact")
+        }
+        let times = count(bytes, from, old)
+        if times != "1" {
+            fail unfit("${which} is in the file ${times} times", "add lines around it")
+        }
+        spans.push(Span { from, to: from + old.len, edit: i })
+        size += edits[i].new.len()
+    }
+    spans.sort_by_key { s => s.from }
+    let out = std.bytes.Bytes.with_capacity(size)
+    let at: u64 = 0
+    for i in 0..spans.len() {
+        let s = spans[i]
+        if s.from < at {
+            fail unfit(
+                "edits ${spans[i - 1].edit + 1} and ${s.edit + 1} overlap",
+                "make them one edit",
+            )
+        }
+        out.push_bytes(bytes[at..s.from])
+        out.push_str(edits[s.edit].new)
+        at = s.to
+    }
+    out.push_bytes(bytes[at..bytes.len])
+    if out.len() > MAX_FILE {
+        fail bc.api.refuse("invalid_params", "the file would be over ${MAX_FILE / 1048576} MB")
+    }
+    out
+}
+
+/// How often `old` is in `bytes`, whose first one is at `from`. Matches may overlap, so a long text of one letter would
+/// take minutes: the count stops when it compared as much as the largest file.
+priv fn count(bytes: [u8], from: u64, old: [u8]) -> str {
+    let most = std.num.clamp(MAX_FILE / old.len, 1, MAX_COUNTED)
+    let n: u64 = 0
+    let at = from
+    while at < bytes.len {
+        if n == most { return "more than ${most}" }
+        n += 1
+        at = std.bytes.find(bytes, at + 1, bytes.len, old)
+    }
+    "${n}"
+}
+
+priv fn unfit(message: str, hint: str) -> bc.api.Refusal {
+    bc.api.Refusal { kind: "edit_failed", message: message.clone(), hint: .Some(hint.clone()) }
+}
+
+/// A reader sees the old file or the new one, never half of one. A link stays, and what it names changes.
+priv fn swap_in(
+    mut conn: bc.conn.Conn,
+    path: str,
+    bytes: [u8],
+) -> bc.api.FileDone needs { std.sys.Fs, std.os.Libc, std.sys.Net } fails { bc.api.Refusal } {
+    try {
+        let real = std.sys.Fs.resolve(path) catch {
+            std.sys.IoError { kind: .NotFound, .. } => path.clone(),
+            e => fail e,
+        }
+        let old = try { Option.Some(std.sys.Fs.lstat(real)?) } catch {
+            std.sys.IoError { kind: .NotFound, .. } => Option<std.sys.Stat>.None,
+            e => fail e,
+        }
+        if old is .Some(was) && was.kind != .File {
+            fail std.sys.io(if was.kind == .Dir { .IsDir } else { .Invalid }, "")
+        }
+        if !announce(mut conn, real) { fail std.sys.io(.BrokenPipe, "") }
+        if old is .None { std.sys.Fs.make_dir_all(std.path.parent(real) ?? "/")? }
+        let mode = if old is .Some(was) { (was.mode & MODE_BITS).to_u32() } else { NEW_FILE }
+        let f = std.sys.AtomicFile.create(real, mode)?
+        try {
+            f.write_all(bytes)?
+            if old is .Some(_) {
+                std.os.fchmod(f.borrow_fd().raw_fd(), mode) catch {
+                    std.os.Errno { code } => fail std.sys.io_of(code, ""),
+                }
+            }
+        } catch {
+            e => {
+                std.sys.AtomicFile.abort(move f)
+                fail e
+            },
+        }
+        std.sys.AtomicFile.commit(move f)?
+    } catch { e => fail trouble(path, e) }
+    bc.api.FileDone { path: path.clone(), bytes: bytes.len }
+}
+
+priv fn trouble(path: str, e: std.sys.IoError) -> bc.api.Refusal {
+    match e.kind {
+        .NotFound | .NotDir => bc.api.Refusal {
+            kind: "not_found",
+            message: "no file ${path}",
+            hint: .Some("check the path, or bc exec ls"),
+        },
+        .IsDir => bc.api.refuse("invalid_params", "${path} is a folder"),
+        .Invalid => bc.api.refuse("invalid_params", "${path} is too large or not a plain file"),
+        _ => bc.api.refuse("io", "${path}: ${e.kind}"),
+    }
+}

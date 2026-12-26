@@ -1,0 +1,385 @@
+namespace bc.space
+
+/// Entries that a log holds before it is sealed. Removals have their own room, so that an admin who fills the log cannot
+/// keep out their own removal. Both limits are part of the format: cores with other limits would not agree on a seal.
+@derive(Copy, Eq)
+pub struct Limits { pub ordinary: u64, pub removals: u64 }
+
+pub const LIMITS: Limits = Limits { ordinary: 2048, removals: 512 }
+
+/// For the log of a linked space, which this core reads and does not pass on. A longer one grants nothing here.
+pub const LINKED_LIMITS: Limits = Limits { ordinary: 1024, removals: 256 }
+
+@derive(Copy, Eq, Show)
+pub enum Fault {
+    /// Not an entry, or not signed by its author.
+    Broken,
+    OtherSpace,
+    /// It names a predecessor that is not here: something is being held back.
+    Gap,
+    NotAdmin,
+}
+
+@derive(Copy, Eq, Show)
+pub struct BadEntry { pub why: Fault }
+
+@derive(Copy, Eq, Show)
+pub enum Taken {
+    New,
+    /// Known, or without a place here: the log is sealed, or it went on from an older point.
+    Old,
+    /// A better `Recover`. Other entries went, so indexes from before mean nothing now.
+    Recovered,
+}
+
+/// Every entry here was written by a key that was an admin in the past of that entry, or is a `Recover`. Whether it
+/// still counts depends on the whole log: see `State`.
+pub struct Log {
+    pub id: [u8; 32],
+    pub limits: Limits,
+    /// The public half of the recovery key.
+    priv recovery: bc.key.Key,
+    priv entries: Vec<Entry>,
+    priv index: std.Map<Id, u64>,
+    /// For each entry what its author saw. A predecessor always has the smaller index.
+    priv views: Vec<View>,
+    /// For each entry the index of its author in `people`, or `NOBODY`.
+    priv by: Vec<u64>,
+    /// For each `Revoke` and `Demote` the entries of that key that are neither before nor after it.
+    priv beside: Vec<std.BitSet>,
+    priv ousters: Vec<u64>,
+    priv heads: Vec<u64>,
+    priv people: Vec<Person>,
+    priv known: std.Map<bc.key.Key, u64>,
+    priv relays: Vec<Thing>,
+    priv links: Vec<Thing>,
+    priv removals: u64,
+    /// The `Recover` that this log goes on from. Every entry is before or after it.
+    priv floor: Option<u64>,
+}
+
+const NOBODY: u64 = 0xFFFF_FFFF
+
+/// A map wants a type that hashes.
+@derive(Copy, Eq, Hash)
+struct Id { raw: [u8; 32] }
+
+/// Indexes of the entries about one key.
+struct Person {
+    key: bc.key.Key,
+    adds: Vec<u64>,
+    names: Vec<u64>,
+    revokes: Vec<u64>,
+    admin: Thing,
+    rights: Vec<u64>,
+    expiries: Vec<u64>,
+}
+
+/// Something that entries turn on and off.
+struct Thing { id: [u8; 32], on: Vec<u64>, off: std.BitSet }
+
+/// `recovery` is the public half: the caller keeps the other one.
+pub fn Log.found(
+    seed: bc.key.Seed,
+    recovery: bc.key.Key,
+    space: str,
+    name: str,
+) -> Log needs { bc.native.Quic } fails { BadEntry } {
+    Log.start(
+        sign(seed, [0u8; 32], [], .Genesis { space: space.clone(), name: name.clone(), recovery }),
+        LIMITS,
+    )?
+}
+
+pub fn Log.start(genesis: [u8], limits: Limits) -> Log needs { bc.native.Quic } fails { BadEntry } {
+    let .Some(entry) = read_entry(genesis) else { fail BadEntry { why: .Broken } }
+    Log.begin(move entry, limits)?
+}
+
+fn Log.begin(move entry: Entry, limits: Limits) -> Log fails { BadEntry } {
+    let .Genesis { recovery, .. } = entry.act else { fail BadEntry { why: .Broken } }
+    if recovery == entry.author { fail BadEntry { why: .Broken } }
+    if entry.space != [0u8; 32] { fail BadEntry { why: .OtherSpace } }
+    let log = Log {
+        id: entry.id,
+        limits,
+        recovery,
+        entries: [],
+        index: std.Map.new(),
+        views: [],
+        by: [],
+        beside: [],
+        ousters: [],
+        heads: [],
+        people: [],
+        known: std.Map.new(),
+        relays: [],
+        links: [],
+        removals: 0,
+        floor: .None,
+    }
+    log.keep(move entry, View { seen: std.BitSet.new(), void: std.BitSet.new() })
+    log
+}
+
+/// A sealed log takes nothing more: it stays sealed whatever comes, unless a `Recover` comes.
+pub fn Log.take(mut l: Log, raw: [u8]) -> Taken needs { bc.native.Quic } fails { BadEntry } {
+    if l.knows(bc.key.hash(raw)) { return .Old }
+    let .Some(entry) = read_entry(raw) else { fail BadEntry { why: .Broken } }
+    l.join(move entry)?
+}
+
+/// Whether `take` would add this entry.
+pub fn Log.lacks(l: Log, raw: [u8]) -> bool needs { bc.native.Quic } fails { BadEntry } {
+    let .Some(entry) = read_entry(raw) else { fail BadEntry { why: .Broken } }
+    l.place_for(entry)? is .Some(_)
+}
+
+/// What the author of a new entry saw. None for an entry that adds nothing.
+priv fn Log.place_for(l: Log, entry: Entry) -> Option<View> fails { BadEntry } {
+    if l.knows(entry.id) { return .None }
+    if entry.space != l.id { fail BadEntry { why: .OtherSpace } }
+    let recover = entry.act is .Recover { .. }
+    if recover && entry.author != l.recovery { fail BadEntry { why: .NotAdmin } }
+    if recover && entry.rank() <= l.rank() || !recover && l.is_sealed() { return .None }
+    let tips: Vec<u64> = []
+    for p in entry.parents {
+        let .Some(i) = l.find(p) else { fail BadEntry { why: .Gap } }
+        tips.push(i)
+    }
+    let view = l.view(tips)
+    if recover { return .Some(view) }
+    if l.floor is .Some(f) && !view.seen.get(f) { return .None }
+    if !l.commands(entry.author, view) { fail BadEntry { why: .NotAdmin } }
+    .Some(view)
+}
+
+/// The same as `take` for an entry that was read before.
+fn Log.join(mut l: Log, move entry: Entry) -> Taken fails { BadEntry } {
+    let .Some(view) = l.place_for(entry)? else { return .Old }
+    if entry.act is .Recover { .. } {
+        let base = l.only(view.seen)
+        if base.is_sealed() { fail BadEntry { why: .Broken } }
+        l = base
+        view = l.view(l.heads)
+        l.keep(move entry, move view)
+        return .Recovered
+    }
+    l.keep(move entry, move view)
+    .New
+}
+
+/// A log of these entries, which must hold the past of each of them.
+fn Log.only(l: Log, seen: std.BitSet) -> Log {
+    let out = Log {
+        id: l.id,
+        limits: l.limits,
+        recovery: l.recovery,
+        entries: [],
+        index: std.Map.new(),
+        views: [],
+        by: [],
+        beside: [],
+        ousters: [],
+        heads: [],
+        people: [],
+        known: std.Map.new(),
+        relays: [],
+        links: [],
+        removals: 0,
+        floor: .None,
+    }
+    for i in 0..l.len() {
+        if !seen.get(i) { continue }
+        let tips: Vec<u64> = []
+        for p in l.entries[i].parents { if out.find(p) is .Some(t) { tips.push(t) } }
+        out.keep(l.entries[i].clone(), out.view(tips))
+    }
+    out
+}
+
+pub fn Log.is_sealed(l: Log) -> bool { l.is_over(l.limits) }
+
+pub fn Log.is_over(l: Log, most: Limits) -> bool {
+    l.len() - l.removals > most.ordinary || l.removals > most.removals
+}
+
+pub fn Log.len(l: Log) -> u64 { l.entries.len() }
+
+/// Is there room for this many more?
+fn Log.has_room(l: Log, ordinary: u64, removals: u64) -> bool {
+    l.len() - l.removals + ordinary <= l.limits.ordinary
+        && l.removals + removals <= l.limits.removals
+}
+
+/// Entries that no other entry names yet. Equal heads mean equal logs.
+pub fn Log.head_ids(l: Log) -> Vec<[u8; 32]> { l.ids(l.heads) }
+
+/// Sorted, as an entry names its parents.
+fn Log.ids(l: Log, entries: [u64]) -> Vec<[u8; 32]> {
+    let out: Vec<[u8; 32]> = []
+    for i in entries { out.push(l.entries[i].id) }
+    out.sort_by(|a, b| a.cmp(b))
+    out
+}
+
+pub fn Log.knows(l: Log, id: [u8; 32]) -> bool { l.find(id) is .Some(_) }
+
+fn Log.find(l: Log, id: [u8; 32]) -> Option<u64> { l.index.lookup(Id { raw: id }) }
+
+/// Indexes of what a core with these heads lacks, in an order that it can take. Heads that are unknown here are skipped.
+pub fn Log.missing(l: Log, heads: [[u8; 32]]) -> Vec<u64> {
+    let theirs = std.BitSet.new()
+    for h in heads {
+        if l.find(h) is .Some(i) {
+            theirs.union_with(l.views[i].seen)
+            theirs.set(i)
+        }
+    }
+    let out: Vec<u64> = []
+    for i in 0..l.len() { if !theirs.get(i) { out.push(i) } }
+    out
+}
+
+/// An entry never moves until a `Recover` comes, so an index stays right while the log grows.
+pub fn Log.removes(l: Log, i: u64) -> bool { l.entries[i].act.is_removal() }
+
+pub fn Log.raw(l: Log, i: u64) -> [u8] { l.entries[i].raw.view_of() }
+
+/// Signs `act` after everything that is known here. `Log.write` checks what this does not.
+fn Log.append(
+    mut l: Log,
+    seed: bc.key.Seed,
+    act: Act,
+) -> Taken needs { bc.native.Quic } fails { BadEntry } {
+    let raw = sign(seed, l.id, l.ids(l.parents_for(.Some(seed.key()), l.heads)), act)
+    l.take(raw)?
+}
+
+/// An admin who writes many entries side by side can leave more heads than one entry can name. The one that makes the
+/// author an admin comes first, then the ones with the most history.
+fn Log.parents_for(l: Log, author: Option<bc.key.Key>, heads: [u64]) -> Vec<u64> {
+    let order: Vec<(u64, u64)> = []
+    for i in heads {
+        let weight = l.views[i].seen.count_ones()
+        if heads.len() > MAX_PARENTS && author is .Some(key) && l.commands(key, l.view([i])) {
+            weight += l.len()
+        }
+        order.push((weight, i))
+    }
+    order.sort()
+    order.reverse()
+    let out: Vec<u64> = []
+    for i in 0..std.num.min(order.len(), MAX_PARENTS) { out.push(order[i].1) }
+    out
+}
+
+priv fn Log.keep(mut l: Log, move entry: Entry, move view: View) {
+    let i = l.len()
+    let ousted: Option<u64> = .None
+    match entry.act {
+        .Genesis { .. } => {
+            let p = l.person(entry.author)
+            l.people[p].adds.push(i)
+            l.people[p].admin.on.push(i)
+        },
+        .Add { key, .. } => if key != l.recovery {
+            let p = l.person(key)
+            l.people[p].adds.push(i)
+        },
+        .Admin { key } => {
+            let p = l.person(key)
+            l.people[p].admin.on.push(i)
+        },
+        .Demote { key } => {
+            let p = l.person(key)
+            l.people[p].admin.off.set(i)
+            ousted = .Some(p)
+        },
+        .Revoke { key } => {
+            let p = l.person(key)
+            l.people[p].revokes.push(i)
+            ousted = .Some(p)
+        },
+        .Rename { key, .. } => {
+            let p = l.person(key)
+            l.people[p].names.push(i)
+        },
+        .Rights { key, .. } => {
+            let p = l.person(key)
+            l.people[p].rights.push(i)
+        },
+        .Expiry { key, .. } => {
+            let p = l.person(key)
+            l.people[p].expiries.push(i)
+        },
+        .Relay { key, .. } => {
+            let t = thing(mut l.relays, key.raw)
+            l.relays[t].on.push(i)
+        },
+        .Unrelay { key } => {
+            let t = thing(mut l.relays, key.raw)
+            l.relays[t].off.set(i)
+        },
+        .Link { space, .. } => {
+            let t = thing(mut l.links, space)
+            l.links[t].on.push(i)
+        },
+        .Unlink { space } => {
+            let t = thing(mut l.links, space)
+            l.links[t].off.set(i)
+        },
+        .Recover { out, .. } => {
+            for key in out {
+                let p = l.person(key)
+                l.people[p].revokes.push(i)
+            }
+            l.floor = .Some(i)
+        },
+        .Unknown { .. } => {},
+    }
+    let by = l.who(entry.author) ?? NOBODY
+    let beside = std.BitSet.new()
+    if ousted is .Some(p) {
+        for e in 0..i {
+            if l.by[e] == p && !view.seen.get(e) && !l.entries[e].act.is_removal() { beside.set(e) }
+        }
+        l.ousters.push(i)
+    }
+    if entry.act.is_removal() { l.removals += 1 } else if by != NOBODY {
+        for r in l.people[by].revokes { if r != i && !view.seen.get(r) { l.beside[r].set(i) } }
+        for r in l.people[by].admin.off.to_vec() { if !view.seen.get(r) { l.beside[r].set(i) } }
+    }
+    l.heads.retain(|h| !view.seen.get(h))
+    l.heads.push(i)
+    l.index.insert(Id { raw: entry.id }, i)
+    l.views.push(move view)
+    l.by.push(by)
+    l.beside.push(move beside)
+    l.entries.push(move entry)
+}
+
+priv fn Log.person(mut l: Log, key: bc.key.Key) -> u64 {
+    if l.who(key) is .Some(i) { return i }
+    l.known.insert(key, l.people.len())
+    l.people.push(
+        Person {
+            key,
+            adds: [],
+            names: [],
+            revokes: [],
+            admin: Thing { id: key.raw, on: [], off: std.BitSet.new() },
+            rights: [],
+            expiries: [],
+        },
+    )
+    l.people.len() - 1
+}
+
+fn Log.who(l: Log, key: bc.key.Key) -> Option<u64> { l.known.lookup(key) }
+
+priv fn thing(mut things: Vec<Thing>, id: [u8; 32]) -> u64 {
+    if things.find_index(|t| t.id == id) is .Some(i) { return i }
+    things.push(Thing { id, on: [], off: std.BitSet.new() })
+    things.len() - 1
+}

@@ -1,0 +1,121 @@
+namespace bc.images
+
+const OK: [u8] = b"\x1b_Gi=31;OK\x1b\\"
+const KIND: [u8] = b"\x1b[?62;22c"
+
+priv fn who(n: u64) -> Who { Who { client: n, channel: 1 } }
+
+priv fn image(id: u32) -> Key { Key { id: .Some(id), number: .None, placement: .None } }
+
+priv fn text(b: std.bytes.Bytes) -> str { b.clone().into_str_lossy() }
+
+/// What the program gets of `bytes`, and how many answers were in it.
+priv fn read(mut r: Reader, bytes: [u8], by_hand: bool, owes: bool) -> (str, u64) {
+    let out = std.bytes.Bytes.new()
+    let answers: u64 = 0
+    for piece in r.read(bytes, by_hand, owes) {
+        match piece {
+            .Other(b) => out.push_bytes(b.view_of()),
+            .Answer(b, _) => {
+                answers += 1
+                out.push_bytes(b.view_of())
+            },
+        }
+    }
+    (out.into_str_lossy(), answers)
+}
+
+test "only a verdict about an image is an answer" {
+    assert question(OK) == .Some(image(31))
+    assert question(b"\x1b_Gi=31;ENOENT:no such file\x1b\\") == .Some(image(31))
+    assert question(b"\x1b_Gi=31;AAAA\x1b\\") == .None
+    assert question(b"\x1b_Gi=31,a=q;OK\x1b\\") == .None
+    assert question(b"\x1b_Gp=3;OK\x1b\\") == .None
+    assert question(b"\x1b_Gi=99999999999;OK\x1b\\") == .None
+    assert question(b"\x1b_Gi=;OK\x1b\\") == .None
+    assert question(KIND) == .None
+}
+
+test "an image asked for by number is known by that number alone" {
+    let .Some(key) = question(b"\x1b_Gi=7,I=3;OK\x1b\\") else {
+        assert false
+        return
+    }
+    assert key == Key { id: .None, number: .Some(3), placement: .None }
+    assert key.fits(Key { id: .Some(42), number: .Some(3), placement: .None })
+    assert !key.fits(image(42))
+}
+
+test "the first answer counts and lets go what waited" {
+    let m = Images.new()
+    let both = [who(1), who(2)]
+    m.ask(image(31), both)
+    assert text(m.pass(KIND, both, 50)) == ""
+    assert m.next(both) == .Some(50)
+    assert m.free(both, 49).is_empty()
+    assert m.answer(who(2), image(31))
+    assert text(m.free(both, 1)) == std.text.from_utf8_lossy(KIND)
+    assert !m.answer(who(1), image(31))
+    assert !m.owes(who(1))
+}
+
+test "a late answer does not end the wait for a newer question" {
+    let m = Images.new()
+    let both = [who(1), who(2)]
+    m.ask(image(31), both)
+    assert m.answer(who(1), image(31))
+    m.ask(image(31), both)
+    assert m.pass(KIND, both, 50).is_empty()
+    assert !m.answer(who(2), image(31))
+    assert m.next(both) == .Some(50)
+}
+
+test "nothing waits without a viewer, or after its time" {
+    let m = Images.new()
+    let one = [who(1)]
+    m.ask(image(31), one)
+    assert m.pass(KIND, one, 50).is_empty()
+    assert m.next([]) == .Some(0)
+    assert !m.free(one, 50).is_empty()
+    assert !m.pass(KIND, one, 90).is_empty()
+    assert m.answer(who(1), image(31))
+}
+
+test "other answers do not wait" {
+    let m = Images.new()
+    let one = [who(1)]
+    m.ask(image(31), one)
+    assert text(m.pass(b"\x1b[1;1R\x1b[0n", one, 50)) == "\x1b[1;1R"
+}
+
+test "an answer is found however it is cut" {
+    let r = Reader.new()
+    let seen = ""
+    let answers: u64 = 0
+    for b in b"a\x1b_Gi=31;OK\x1b\\late" {
+        let (got, n) = read(mut r, [b], false, true)
+        seen = "$seen$got"
+        answers += n
+    }
+    assert seen == "a\x1b_Gi=31;OK\x1b\\late"
+    assert answers == 1
+}
+
+test "the Escape key does not wait" {
+    let r = Reader.new()
+    let (key, _) = read(mut r, b"\x1b", true, true)
+    assert key == "\x1b"
+    let (rest, _) = read(mut r, b"[A", true, true)
+    assert rest == "[A"
+    assert r.is_idle()
+}
+
+test "nothing that is too long is held" {
+    let r = Reader.new()
+    let long = std.bytes.Bytes.new()
+    long.push_str("\x1b_Gi=31;E")
+    for _ in 0..MAX_ANSWER { long.push_byte('A') }
+    let (got, answers) = read(mut r, long.view_of(), false, true)
+    assert got.len() == long.len()
+    assert answers == 0
+}

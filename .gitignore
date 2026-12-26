@@ -1,0 +1,11 @@
+.blood/
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+/bc
+__pycache__/
+.claude/

@@ -1,0 +1,82 @@
+namespace bc.listing
+
+priv fn list(rows: str) -> bc.api.Terminals fails { std.json.Bad } {
+    let parts: Vec<str> = []
+    for row in std.text.split(rows, " ") {
+        let pair = std.text.split(row, "<")
+        let parent = if pair.len() > 1 { "\"${pair[1]}\"" } else { "null" }
+        parts.push(
+            "{\"address\":\"${pair[0]}\",\"argv\":[],\"cwd\":\"/w\",\"labels\":{},\"parent\":${parent},\"state\":\"live\",\"rows\":1,\"cols\":1,\"title\":\"\",\"reported\":false,\"turn\":0,\"screen\":\"exact\",\"created_ms\":0}",
+        )
+    }
+    std.json.decode<bc.api.Terminals>("{\"terminals\":[${std.text.join(parts, ",")}]}")?
+}
+
+priv fn order(rows: str) -> str fails { std.json.Bad } {
+    let out: Vec<str> = []
+    let all = list(rows)?
+    let kin = all.terminals.map { t =>
+        Kin { address: t.address.clone(), parent: t.parent.clone() }
+    }
+    for (i, depth) in family(kin) { out.push("${all.terminals[i].address}:${depth}") }
+    std.text.join(out, " ")
+}
+
+test "children stand below their parent, in the order of the list" {
+    assert order("t1 t2<t1 t3 t4<t2 t5<t1")? == "t1:0 t2:1 t4:2 t5:1 t3:0"
+    assert order("t2<t9 t3")? == "t2:0 t3:0"
+}
+
+test "lies about parents neither hang the table nor hide a row" {
+    assert order("a<b b<a c")? == "c:0 a:0 b:0"
+    assert order("a<a a b<a")? == "a:0 b:1 a:0"
+}
+
+test "a row is as wide as the terminal and steers nothing" {
+    let all = list("t1 t2<t1")?
+    all.terminals[1].name = .Some("x\u{9b}31m\u{202e}y")
+    all.hidden_finished = 3
+    let said = table(all, 200, "/home/x")
+    assert said.contains("  t2  x31my") && said.contains("  w  ")
+        && said.ends_with("running\n3 finished hidden (--all)\n")
+    for line in std.text.split(table(all, 9, "/w"), "\n") {
+        assert line.len() <= 9 || line.starts_with("3 finished")
+    }
+    assert table(bc.api.Terminals { terminals: [], machines: .None }, 80, "")
+        == "no live terminals\n"
+}
+
+test "a narrow table gives up the place before the status" {
+    let all = list("t1 t2<t1")?
+    all.terminals[0].name = .Some("review-the-parser")
+    all.terminals[0].cwd = "/home/x/work/a-long-project"
+    let wide = table(all, 200, "/home/x")
+    assert wide.contains("WHERE") && wide.contains("a-long-project")
+    for width in [60u64, 30, 24] {
+        let lines = std.text.split(std.text.trim_end(table(all, width, "/home/x")), "\n")
+        assert lines[0].contains("STATUS")
+        assert lines[1].contains("t1") && lines[1].ends_with("running")
+        assert lines.all(|line| std.text.char_count(line) <= width)
+    }
+    assert !table(all, 30, "/home/x").contains("WHERE")
+}
+
+test "a person reads a terminal in lines that nothing in it can steer" {
+    let all = list("t2<t1")?
+    let t = all.terminals[0].clone()
+    t.name = .Some("be\u{1b}[31mta")
+    t.argv = ["sh", "-c", "a\nb"].to_vec()
+    t.first_message = .Some(
+        bc.api.FirstMessage {
+            sent: false,
+            reason: .Some("it never reported"),
+            started: .None,
+            turn: .None,
+        },
+    )
+    let said = card(t)
+    assert !said.contains("\u{1b}") && said.contains("\n  parent: t1\n")
+    assert said.contains("\n  pid: -\n  labels: -\n")
+    assert said.ends_with("\n  first message NOT sent: it never reported")
+    assert std.text.split(said, "\n").len() == 8
+}

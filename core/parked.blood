@@ -1,0 +1,162 @@
+namespace bc.core
+
+/// How long a wait for output goes on without the line that it came over, or without the core that it was asked of.
+const PARK_NS: u64 = 600000 * MS
+
+const INTERRUPTED: str = "the wait was interrupted"
+
+/// What makes a wait for output that got no answer another thing than a look that is just repeated.
+pub const MAY_HAVE_COME: str = "the text may have come meanwhile"
+
+const MAX_MARK: u64 = 64
+
+priv fn mark_of(text: str) -> str fails { bc.api.Refusal } {
+    if text.len() > MAX_MARK {
+        fail bc.api.refuse("invalid_params", "mark has at most ${MAX_MARK} bytes")
+    }
+    text.clone()
+}
+
+/// Whether nobody hears the answer now. It still counts for its owner, because it costs the same.
+fn Wait.is_parked(w: Wait) -> bool { w.client == NOBODY }
+
+/// Whether the member behind `key` asked for it. False for whoever is no member.
+fn Wait.is_of(w: Wait, key: Option<bc.key.Key>) -> bool {
+    w.owner is .Some(mine) && key is .Some(other) && mine.raw == other.raw
+}
+
+/// The line `client` of another machine is gone, or a line behind it that `request` came over. Its waits for output go on,
+/// because the text may come before the machine asks again.
+priv fn park_waits(mut c: Core, client: u64, request: Option<str>) needs { std.sys.Clock } {
+    let until = std.sys.Clock.now() + PARK_NS
+    for n in 0..c.waits.len() {
+        if c.waits[n].client != client || c.waits[n].mark.is_empty()
+            || request is .Some(r) && r != c.waits[n].request { continue }
+        c.waits[n].client = NOBODY
+        c.waits[n].deadline = .Some(until)
+    }
+}
+
+/// Keeps a wait of another machine after its answer, because a line that breaks now takes the answer with it.
+priv fn keep_answered(mut c: Core, move w: Wait, now: u64) {
+    if w.mark.is_empty() || !(seat(c, w.client) is .Some(i)) || c.clients[i].side == .Local {
+        return
+    }
+    w.client = NOBODY
+    w.deadline = .Some(now + PARK_NS)
+    c.waits.push(move w)
+}
+
+/// A wait for output, for the next core. Its text can come in two parts, one before the restart and one after it.
+@derive(std.Json)
+struct Handed {
+    mark: str,
+    text: str,
+    at: u64,
+    found: bool,
+    /// Its place in the output of the terminal: what is before it was heard.
+    from: u64,
+    caller: str,
+    /// The key of the member that asked, in hex.
+    owner: Option<str> = .None,
+}
+
+priv fn hand_over(t: bc.term.Term, waits: [Wait]) -> Vec<Handed> {
+    let all: Vec<Handed> = []
+    for w in waits {
+        if w.term != t.id || w.mark.is_empty() { continue }
+        let .Some(s) = w.search else { continue }
+        all.push(
+            Handed {
+                mark: w.mark.clone(),
+                text: std.text.from_utf8_lossy(s.text.view_of()),
+                at: s.at,
+                found: w.found,
+                from: std.num.max(w.from, t.seen),
+                caller: w.caller.clone(),
+                owner: if w.owner is .Some(key) { .Some(std.enc.hex_str(key.raw)) } else { .None },
+            },
+        )
+    }
+    all
+}
+
+/// The wait again, until its client comes back for it. `.None` for one that no core could have made.
+fn Handed.parked(one: Handed, term: u32) -> Option<Wait> needs { std.sys.Clock } {
+    if one.text.is_empty() || one.mark.is_empty() || !one.found && one.at >= one.text.len() {
+        return .None
+    }
+    let until = std.sys.Clock.now() + PARK_NS
+    let w = Wait.new(NOBODY, "", term, .Output, .Some(until))
+    if one.owner is .Some(hex) {
+        let raw = [0u8; 32]
+        if hex.len() != 64 { return .None }
+        let _ = std.enc.hex_decode(hex, mut raw) catch { std.Malformed { .. } => return .None }
+        w.owner = .Some(bc.key.Key { raw })
+    }
+    let search = Search.new(one.text)
+    search.at = one.at
+    w.search = .Some(search)
+    w.mark = one.mark.clone()
+    w.found = one.found
+    w.from = one.from
+    w.caller = one.caller.clone()
+    .Some(w)
+}
+
+/// Ends the waits for output of terminal `t` that did not hear some of it, because the holder has it no more.
+priv fn drop_deaf(mut c: Core, t: bc.term.Term) {
+    c.waits.retain { w => w.term != t.id || w.found || w.from == 0 || w.from >= t.seen }
+}
+
+/// How much of the output of terminal `t` that comes next is before the place of a wait. It heard that in the last core.
+priv fn heard_before(c: Core, t: bc.term.Term) -> Option<u64> {
+    let most: Option<u64> = .None
+    for w in c.waits {
+        if w.term != t.id || w.from <= t.seen { continue }
+        most = .Some(std.num.min(w.from - t.seen, most ?? std.u64.MAX))
+    }
+    most
+}
+
+pub fn text_lost(message: str, address: str) -> bc.api.Refusal {
+    bc.api.advise(
+        "lost",
+        if std.text.contains(message, MAY_HAVE_COME) { message.clone() } else {
+            "${message}; ${MAY_HAVE_COME}"
+        },
+        "look first (bc read ${address} --lines 200), then wait again",
+    )
+}
+
+/// Goes on with a wait whose line broke. The old line may still look alive here, so the wait need not be parked.
+priv fn take_up(
+    mut c: Core,
+    client: u64,
+    request: str,
+    term: u32,
+    mark: str,
+    deadline: Option<u64>,
+) fails { bc.api.Refusal } {
+    let key: Option<bc.key.Key> = if seat(c, client) is .Some(i) { key_behind(c, i) } else { .None }
+    for n in 0..c.waits.len() {
+        let w = c.waits[n].clone()
+        let mine = if key is .None { w.owner is .None } else { w.is_of(key) }
+        if mark.is_empty() || w.mark != mark || w.term != term || !mine { continue }
+        c.waits[n].client = client
+        c.waits[n].request = request.clone()
+        c.waits[n].deadline = deadline
+        return
+    }
+    fail text_lost(INTERRUPTED, bc.term.address(term))
+}
+
+/// Makes room for one more search of the member behind `key`: the oldest that nobody came back for goes.
+priv fn unpark_oldest(mut c: Core, key: bc.key.Key) {
+    for n in 0..c.waits.len() {
+        if c.waits[n].is_parked() && c.waits[n].is_of(.Some(key)) {
+            let _ = c.waits.try_remove(n)
+            return
+        }
+    }
+}

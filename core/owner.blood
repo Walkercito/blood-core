@@ -1,0 +1,136 @@
+namespace bc.owner
+
+const MAX_NOTE: u64 = 65536
+
+/// Where the core of a state folder listens, or last did. An empty `socket`: none has started there yet.
+struct Note { socket: str, pid: str }
+
+/// Fails when the core that keeps the records of `s` listens at another place than `s` looks at. A command that then
+/// started a second one would show the live programs of the first as lost.
+/// When nobody answers there for so long, only its last records are still on their way: `claim` waits for them.
+pub fn agree(
+    s: bc.session.Session,
+) needs { bc.native.Quic, std.sys.Fs, std.sys.Unix, std.sys.Net, std.os.Libc, std.sys.Clock } fails { std.sys.IoError, bc.api.Refusal } {
+    let at = noted(s)?
+    for _ in 0..bc.server.GAP_TRIES {
+        if is_here(at, s) { return }
+        if answers(at.socket) { fail elsewhere(at, s) }
+        if left(at, s)? { return }
+        std.sys.Clock.sleep(std.time.millis(bc.server.RETRY_MS))
+        at = noted(s)?
+    }
+}
+
+/// Makes the core that holds `lock` the only one that may touch the records of `s`. The one before may still write its
+/// last ones, so this looks `tries` times.
+/// The programs of a core that was killed live on with their holder, so they keep its place for the next one there.
+pub fn claim(
+    lock: std.os.Fd,
+    s: bc.session.Session,
+    tries: u64,
+) needs { bc.native.Quic, std.sys.Fs, std.sys.Unix, std.sys.Net, std.os.Libc, std.sys.Clock } fails { std.sys.IoError, bc.api.Refusal, bc.server.AlreadyRunning } {
+    for n in 0..tries {
+        let has = locked(lock)
+        let at = noted(s)?
+        let other = !is_here(at, s)
+        if has {
+            if other && answers(bc.session.beside(at.socket, bc.session.HOLDER)) {
+                fail elsewhere(at, s)
+            }
+            return
+        }
+        if answers(s.core) { fail bc.server.AlreadyRunning { socket: s.core.clone() } }
+        if other && answers(at.socket) { fail elsewhere(at, s) }
+        bc.server.wait_for(s, n, "another core still has the records")?
+    }
+    fail bc.api.advise(
+        "unavailable",
+        "another core still has the records",
+        "its disk may hang: check ${s.state}; its process is ${noted(s)?.pid}",
+    )
+}
+
+/// For the core that has both locks: refuses a holder whose programs are in the records of another state folder.
+/// Only now does it write down where it listens: one that fails here must not send others to a strange core.
+pub fn settle(
+    mut owner: std.os.Fd,
+    mut lock: std.os.Fd,
+    s: bc.session.Session,
+) needs { bc.native.Quic, std.sys.Clock, std.sys.Fs, std.sys.Unix, std.sys.Net, std.os.Libc, std.sys.Process } fails { std.sys.IoError, bc.api.Refusal } {
+    let records = lines_of(s.lock)?[0].clone()
+    if !records.is_empty() && records != s.state && answers(s.holder) {
+        fail bc.api.advise(
+            "busy",
+            "the programs at ${s.core} belong to a core that keeps its records in ${records}, and not in ${s.state}",
+            "use the XDG_STATE_HOME of that core, or your own BC_SESSION or BC_SOCKET",
+        )
+    }
+    write(mut lock, s.lock, "${s.state}\n")?
+    write(mut owner, s.owner, "${s.core}\n${std.sys.Process.pid()}\n")?
+}
+
+/// Whether this process has the lock now.
+priv fn locked(lock: std.os.Fd) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.lock(lock, .ExclusiveNonBlocking)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+/// Whether neither a core nor a holder is left at `at`. Only who has the lock may knock at a holder, because it
+/// takes any connection for its next core.
+priv fn left(
+    at: Note,
+    s: bc.session.Session,
+) -> bool needs { bc.native.Quic, std.sys.Clock, std.os.Libc, std.sys.Fs, std.sys.Unix, std.sys.Net } fails { std.sys.IoError, bc.api.Refusal } {
+    let lock = bc.session.private_file(s.owner)?
+    defer std.sys.Fs.close_quiet(move lock)
+    if !locked(lock) || noted(s)?.socket != at.socket { return false }
+    if answers(bc.session.beside(at.socket, bc.session.HOLDER)) { fail elsewhere(at, s) }
+    true
+}
+
+priv fn is_here(at: Note, s: bc.session.Session) -> bool {
+    at.socket.is_empty() || at.socket == s.core
+}
+
+priv fn answers(
+    path: str,
+) -> bool needs { std.sys.Fs, bc.native.Quic, std.sys.Clock, std.os.Libc, std.sys.Unix, std.sys.Net } {
+    let .Some(fd) = bc.server.knock(path) else { return false }
+    std.sys.Net.close_quiet(move fd)
+    true
+}
+
+priv fn noted(s: bc.session.Session) -> Note needs { std.sys.Fs } fails { std.sys.IoError } {
+    let lines = lines_of(s.owner)?
+    Note { socket: lines[0].clone(), pid: if lines.len() > 1 { lines[1].clone() } else { "" } }
+}
+
+/// At least one line, which is empty when nobody wrote there yet.
+priv fn lines_of(path: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.sys.Fs.read_regular_bounded(path, MAX_NOTE) catch {
+        e => { return if e.kind == .NotFound { [""] } else { fail e } },
+    }
+    std.text.split(std.text.from_utf8_lossy(bytes.view_of()), "\n")
+}
+
+/// One write over the old note, cut to its length only then: whenever this process is killed, a whole line is there.
+priv fn write(
+    mut lock: std.os.Fd,
+    path: str,
+    note: str,
+) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    std.sys.Fs.write_all(lock, std.bytes.of_str(note).view_of())?
+    std.os.ftruncate(mut lock, note.len()) catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, path),
+    }
+}
+
+priv fn elsewhere(at: Note, s: bc.session.Session) -> bc.api.Refusal {
+    bc.api.advise(
+        "unavailable",
+        "the core listens at ${at.socket}, but this shell looks at ${s.core}",
+        "XDG_RUNTIME_DIR, BC_SOCKET or the setting socket differs from where the core started: set BC_SOCKET=${at.socket}; its process is ${at.pid}",
+    )
+}

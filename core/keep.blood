@@ -1,0 +1,288 @@
+namespace bc.core
+
+/// A terminal without a program gets it back when a save is done, and not at a time.
+const AFTER_SAVE: u64 = 18446744073709551615
+
+/// The pauses before each new shell of a terminal that keeps losing them. After the last one it gives up,
+/// because a shell that cannot live would otherwise start forever.
+const PAUSES_MS: Vec<u64> = [1500, 3000, 6000, 12000, 30000, 60000]
+
+/// A shell that lived this long was fine, so the pauses start over.
+const LIFE_MS: u64 = 10000
+
+/// Why a terminal has no program while the holder does not say whether it started it.
+const PENDING: str = "spawn_pending"
+const SILENT: str = "the holder did not answer"
+
+/// The holder is stopped or far too busy, and what was asked did not happen.
+priv fn no_holder() -> bc.api.Refusal {
+    bc.api.advise(
+        "spawn_failed",
+        SILENT,
+        "bc server status shows its pid: let it go on (kill -CONT <pid>) or wait, then repeat",
+    )
+}
+
+const HUP: u32 = 1
+const TERM_SIGNAL: u32 = 15
+
+priv fn pause_ns(losses: u64) -> Option<u64> {
+    if losses < PAUSES_MS.len() { .Some(PAUSES_MS[losses] * MS) } else { .None }
+}
+
+/// Leaves a kept terminal without a program until its new shell starts. `false` when it has lost too many
+/// or was to end anyway.
+priv fn lose(
+    mut c: Core,
+    i: u64,
+    reason: str,
+    signal: Option<u32>,
+) -> bool needs { std.sys.Clock, std.os.Libc, std.sys.Fs } {
+    if c.terms[i].killed { return false }
+    if wall_ms() >= c.terms[i].started_ms + LIFE_MS { c.terms[i].losses = 0 }
+    let .Some(pause) = pause_ns(c.terms[i].losses) else { return false }
+    c.terms[i].losses += 1
+    c.terms[i].revive_at = .Some(std.sys.Clock.now() + pause)
+    park(mut c, i, reason, signal)
+    tell(mut c, c.terms[i].id, bc.holder.RELEASE, bc.api.Done { ok: true })
+    true
+}
+
+/// Goes on with a pause that the core before this one began: a new core is no new loss. `false` when there was none.
+priv fn pause_again(mut c: Core, i: u64) -> bool needs { std.sys.Clock } {
+    if c.terms[i].info.pid is .Some(_) || c.terms[i].losses == 0 { return false }
+    let .Some(pause) = pause_ns(c.terms[i].losses - 1) else { return false }
+    c.terms[i].revive_at = .Some(std.sys.Clock.now() + pause)
+    true
+}
+
+/// Leaves a kept terminal without a program.
+priv fn park(
+    mut c: Core,
+    i: u64,
+    reason: str,
+    signal: Option<u32>,
+) needs { std.sys.Clock, std.os.Libc, std.sys.Fs } {
+    if c.terms[i].resume is .Some(r) && c.terms[i].info.pid is .Some(_) {
+        let left = r.clone()
+        let why = left.lost(
+            c.terms[i].started_ms,
+            wall_ms(),
+            reason == "signaled" && !(signal is .Some(by) && (by == HUP || by == TERM_SIGNAL)),
+        )
+        if why is .Some(text) { stays_ended(c.terms[i].id, text) }
+        c.terms[i].resume = .Some(left)
+    }
+    let news = c.terms[i].stop(reason, .None, signal)
+    c.terms[i].info.pid = .None
+    c.rewatch = true
+    emit_news(mut c, i, news)
+    tell_parent(mut c, i)
+    emit(
+        mut c,
+        i,
+        "lost",
+        std.json.encode(
+            bc.api.Outcome { reason: reason.clone(), exit_code: .None, signal, finished_ms: .None },
+        ),
+    )
+    let_go(mut c, i, reason)
+    c.shelf.dirty = true
+}
+
+/// Terminal `i` has a program, maybe in place of one it lost. A program met again, over a new connection to its
+/// holder or by the next core, is no news.
+priv fn started(mut c: Core, i: u64, pid: u32) needs { std.sys.Fs, std.sys.Clock } {
+    let info = c.terms[i].info.clone()
+    c.terms[i].info.pid = .Some(pid)
+    c.terms[i].start_by = .None
+    c.rewatch = true
+    if c.terms[i].resume is .Some(r) && !(r.root is .Some(root) && root.pid == pid) {
+        let next = r.clone()
+        next.root = bc.resume.being(pid)
+        c.terms[i].resume = .Some(next)
+    }
+    c.terms[i].front = in_front(pid)
+    c.terms[i].info.foreground = foreground(pid)
+    if c.terms[i].info.foreground is .Some(s) && s.cwd is .Some(cwd) {
+        c.terms[i].folder = .Some(cwd.clone())
+    }
+    c.shelf.dirty = true
+    c.terms[i].info.reason = .None
+    if info.reason is .None && info.pid == .Some(pid) { return }
+    if info.reason is .None || info.reason == .Some(PENDING) {
+        return emit(mut c, i, "created", std.json.encode(c.terms[i].info))
+    }
+    c.terms[i].info.signal = .None
+    emit(mut c, i, "restarted", std.json.encode(c.terms[i].info))
+}
+
+/// Answers the runs whose holder is silent. A kept terminal waits on, any other goes: if its program starts after
+/// all, nobody can address it.
+priv fn starts_due(mut c: Core, now: u64) needs { std.sys.Clock, std.sys.Fs } {
+    let i: u64 = 0
+    while i < c.terms.len() {
+        i += 1
+        if !(c.terms[i - 1].start_by is .Some(by) && by <= now) { continue }
+        c.terms[i - 1].start_by = .None
+        if !c.terms[i - 1].live() { continue }
+        c.terms[i - 1].first = .None
+        c.terms[i - 1].info.task = .None
+        if !c.terms[i - 1].info.keep {
+            i -= 1
+            forget_resume(mut c, i)
+            never_started(mut c, i, no_holder())
+            continue
+        }
+        c.terms[i - 1].info.reason = .Some(PENDING)
+        c.shelf.dirty = true
+        refuse_waits(mut c, c.terms[i - 1].id, 0, no_holder())
+    }
+}
+
+/// The new shell did not even start.
+priv fn failed_again(
+    mut c: Core,
+    i: u64,
+    reason: str,
+) needs { std.sys.Clock, std.os.Libc, std.sys.Fs } {
+    forget_resume(mut c, i)
+    if c.terms[i].info.keep && lose(mut c, i, reason, c.terms[i].info.signal) { return }
+    end(mut c, i, reason, .None, c.terms[i].info.signal)
+}
+
+/// Starts a shell, never the first command again: running it twice could do harm. Only a program that asked for it
+/// is started again.
+priv fn revive_due(
+    mut c: Core,
+    now: u64,
+) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Random } {
+    for i in 0..c.terms.len() {
+        if c.stopping || !(c.terms[i].revive_at is .Some(at) && at <= now) { continue }
+        if !knows_desktop(mut c, now) { return }
+        let settings = c.config.read() catch {
+            why => {
+                c.config.log(why.message, "; the shell waits for it")
+                c.terms[i].revive_at = .Some(now + CONFIG_RETRY_NS)
+                continue
+            },
+        }
+        c.terms[i].started_ms = wall_ms()
+        c.terms[i].born_at = now
+        c.config.last = settings.clone()
+        let again = restart_of(mut c, i, settings.command(), folder_of(c.terms[i]))
+        forget_resume(mut c, i)
+        c.terms[i].resume = new_resume(mut c)
+        if again is .Some(way) && c.terms[i].resume is .Some(_) { commit(mut c, i, way) } else {
+            revive(mut c, i, .None)
+        }
+    }
+}
+
+/// Where a new shell of `t` starts.
+priv fn folder_of(t: bc.term.Term) -> str needs { std.sys.Fs, std.sys.Env } {
+    first_folder(
+        [
+            (t.folder ?? "").clone(),
+            t.info.cwd.clone(),
+            std.sys.Env.var_non_empty("HOME") ?? "",
+        ],
+    )
+}
+
+/// Starts the program of terminal `i` again as `way` says, or else a shell.
+priv fn revive(
+    mut c: Core,
+    i: u64,
+    way: Option<Restart>,
+) needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Random } {
+    let settings = c.config.last
+    let argv = settings.command()
+    let cwd = folder_of(c.terms[i])
+    let info = c.terms[i].info.clone()
+    c.terms[i].info.argv = argv.clone()
+    if way is .Some(w) {
+        argv = w.argv.clone()
+        cwd = w.cwd.clone()
+    }
+    let id = c.terms[i].id
+    let scope = scope_of(mut c, i)
+    let env = environment(
+        info.address,
+        c.socket,
+        cwd,
+        c.terms[i].env,
+        c.terms[i].resume.clone(),
+        scope,
+        c.desktop.known,
+    )
+    let above = if settings.restore { left(c.shelf.dir, mut c.terms[i]) } else { "" }
+    c.terms[i].revive_at = .None
+    c.terms[i].renew(settings.history, above, way is .Some(_))
+    c.shelf.unused.push(text_name(id))
+    c.terms[i].info.cwd = cwd.clone()
+    c.terms[i].info.identity = identity(c.terms[i].env)
+    c.shelf.dirty = true
+    tell(
+        mut c,
+        id,
+        bc.holder.SPAWN,
+        bc.holder.Spawn {
+            program: argv[0].clone(),
+            args: argv[1..argv.len()].to_vec(),
+            cwd,
+            env,
+            rows: info.rows,
+            cols: info.cols,
+        },
+    )
+}
+
+priv fn first_folder(paths: [str]) -> str needs { std.sys.Fs } {
+    for path in paths { if path.starts_with("/") && is_folder(path) { return path.clone() } }
+    "/"
+}
+
+priv fn set_keep(
+    mut c: Core,
+    a: bc.ask.Keep,
+) -> u64 needs { std.sys.Clock, std.sys.Fs } fails { bc.api.Refusal } {
+    let i = named(c, a.terminal)?
+    let on = a.keep
+    if !c.terms[i].live() {
+        fail bc.api.refuse("finished", "${c.terms[i].info.address} has finished")
+    }
+    if on == c.terms[i].info.keep { return i }
+    c.terms[i].info.keep = on
+    c.shelf.dirty = true
+    emit(mut c, i, "keep", "{\"keep\":${on}}")
+    if !c.terms[i].up() {
+        let info = c.terms[i].info.clone()
+        end(mut c, i, info.reason ?? "holder_lost", .None, info.signal)
+    }
+    i
+}
+
+priv fn is_folder(path: str) -> bool needs { std.sys.Fs } { no_way_in(path) is .None }
+
+/// Why a program cannot start in `path`. The dot makes the kernel ask for the same right as `chdir`.
+fn no_way_in(path: str) -> Option<std.sys.IoKind> needs { std.sys.Fs } {
+    if path.is_empty() { return .Some(.NotFound) }
+    try {
+        let _ = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str("${path}/."))?
+        .None
+    } catch { std.sys.IoError { kind, .. } => .Some(kind) }
+}
+
+/// The refusal of a start that names the folder when that is the cause.
+fn bad_start(
+    program: str,
+    cwd: str,
+    kind: std.sys.IoKind,
+) -> bc.api.Refusal {
+    bc.api.advise(
+        "spawn_failed",
+        "cannot start ${bc.api.clip(program, MAX_NAME)} in the folder ${bc.api.clip(cwd, MAX_NAME)}: ${kind}",
+        "check the folder on the machine that runs it; without --cwd it is the home folder there",
+    )
+}

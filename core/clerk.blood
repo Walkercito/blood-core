@@ -1,0 +1,410 @@
+namespace bc.core
+
+/// The first word of a process that does `file.*` requests, one at a time: a path can be on a disk that hangs, which
+/// would stop the one thread of the core. The writer of the records does none of them: such a path stops no save.
+pub const CLERK: str = "files"
+
+/// How many work at the same time, for one client and for all. One that hangs counts until the system lets it end.
+const MAX_CLERKS: u64 = 32
+const MAX_CLERKS_EACH: u64 = 16
+
+const FILE_NS: u64 = 30000 * MS
+const LOCK_WAIT_MS: i64 = 2
+
+/// The longest request that is kept, to give it to another clerk when the first one dies.
+const MAX_AGAIN: u64 = 1048576
+
+/// What a clerk does for the core: it removes the hidden files of one that was killed.
+const CLEAR: str = "clear"
+
+@derive(std.Json)
+struct Leftover { path: str, pid: i32 }
+
+linear struct Clerk {
+    client: u64,
+    /// The client is gone or does not want the answer any more.
+    left: bool,
+    request: str,
+    reads: bool,
+    conn: bc.conn.Conn,
+    watch: bc.conn.Watch,
+    token: u64,
+    pid: i32,
+    /// When the disk takes too long.
+    deadline: u64,
+    /// It waits for work, which the last one without any does as long as its core lives: a start takes far longer than a
+    /// small file.
+    idle: bool,
+    timed_out: bool,
+    /// What gives the right to the file back, once it was taken away before the clerk began.
+    denied: Option<str>,
+    /// The file that it changes, once it does: from then on something of it may be on disk.
+    begun: str,
+    /// The request, as long as another clerk may do it.
+    again: std.bytes.Bytes,
+}
+
+/// Gives the `file.*` request with these params to a clerk. Who has none always gets one while there is a place, so
+/// that those of clients that left do not keep the others away.
+priv fn ask_clerk(
+    mut c: Core,
+    client: u64,
+    request: str,
+    method: str,
+    p: std.json.Cursor,
+) needs { std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.ProcSys } fails { bc.api.Refusal, std.json.Bad } {
+    let params = p.raw()?
+    let own: u64 = 0
+    let left: u64 = 0
+    let holders: Vec<u64> = []
+    for one in c.clerks {
+        if one.idle { continue }
+        if one.client == client { own += 1 } else if one.left { left += 1 }
+        holders.push(one.client)
+    }
+    if own >= MAX_CLERKS_EACH || own > 0 && own + left >= MAX_CLERKS_EACH
+        || holders.len() >= MAX_CLERKS || is_out_of_places(c, client, holders) {
+        fail bc.api.refuse("busy", "too many files are read or written at the same time")
+    }
+    let i = give(mut c, client, method, request, params)?
+    c.clerks[i].reads = method == "file.read"
+    if params.len() <= MAX_AGAIN { c.clerks[i].again = c.clerks[i].conn.tx.clone() }
+}
+
+/// Hands work to the idle one, or to a new one.
+priv fn give(
+    mut c: Core,
+    client: u64,
+    method: str,
+    request: str,
+    params: [u8],
+) -> u64 needs { std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.ProcSys } fails { bc.api.Refusal } {
+    let i = c.clerks.find_index(|one| one.idle) ?? start_clerk(mut c)?
+    c.clerks[i].client = client
+    c.clerks[i].request = request.clone()
+    c.clerks[i].deadline = std.sys.Clock.now() + FILE_NS
+    c.clerks[i].idle = false
+    c.clerks[i].conn.tx.push_str("$method ${params.len()} $request\n")
+    c.clerks[i].conn.tx.push_bytes(params)
+    i
+}
+
+priv fn start_clerk(
+    mut c: Core,
+) -> u64 needs { std.sys.Env, std.sys.Net, std.sys.Unix, std.sys.ProcSys } fails { bc.api.Refusal } {
+    let args = [CLERK, c.lock_path.clone()].to_vec()
+    let (pid, io) = bc.child.writer("bc", args, ["HOME=${home()}"], []) catch {
+        _ => fail bc.api.refuse("unavailable", "cannot start the process that does it"),
+    }
+    c.clerks.push(
+        Clerk {
+            client: NOBODY,
+            left: false,
+            request: "",
+            reads: true,
+            conn: bc.conn.Conn.new(move io),
+            watch: bc.conn.IDLE,
+            token: c.next_client,
+            pid,
+            deadline: 0,
+            idle: true,
+            timed_out: false,
+            denied: .None,
+            begun: "",
+            again: std.bytes.Bytes.new(),
+        },
+    )
+    c.next_client += 1
+    c.clerks.len() - 1
+}
+
+/// Hands the requests over, as far as the clerks take them.
+priv fn settle_clerks(mut c: Core) needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    for i in 0..c.clerks.len() {
+        let _ = c.clerks[i].conn.flush()
+        let want = bc.conn.Watch { read: true, write: c.clerks[i].conn.backlog() > 0, hangup: true }
+        let have = c.clerks[i].watch
+        let token = std.sys.Token { raw: c.clerks[i].token }
+        c.clerks[i].conn.watch(mut c.poller, token, mut have, want)?
+        c.clerks[i].watch = have
+    }
+}
+
+/// `false` if the event is of no clerk. The answer is one line; before it, a change says which file it begins with.
+priv fn attend_clerk(
+    mut c: Core,
+    token: u64,
+) -> bool needs { std.sys.Env, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.ProcSys, std.sys.Clock } {
+    let .Some(i) = c.clerks.find_index(|one| one.token == token) else { return false }
+    let open = c.clerks[i].hears()
+    let size = c.clerks[i].conn.rx.len()
+    let whole = size > 0 && c.clerks[i].conn.rx.view_of()[size - 1] == '\n'
+    if !whole && open { return true }
+    let begun = std.mem.replace(mut c.clerks[i].begun, "")
+    let again = std.mem.replace(mut c.clerks[i].again, std.bytes.Bytes.new())
+    if whole {
+        let line = std.text.from_utf8_lossy(c.clerks[i].conn.rx.view_range(0, size - 1))
+        answer_from(mut c, i, line)
+        c.clerks[i].conn.rx = std.bytes.Bytes.new()
+    } else if !c.clerks[i].idle {
+        let ended = c.clerks[i].timed_out || c.clerks[i].denied is .Some(_)
+        if !ended && begun.is_empty() && !again.is_empty() && redone(mut c, i, move again) {
+            dismiss(mut c, i)
+            return true
+        }
+        unsure(mut c, i, !begun.is_empty(), "the process that did it ended")
+        if !begun.is_empty() { clear_away(mut c, begun, c.clerks[i].pid) }
+    }
+    let ended = c.clerks[i].timed_out || c.clerks[i].denied is .Some(_)
+    if open && !ended && !(c.clerks.any { one => one.idle }) {
+        c.clerks[i].client = NOBODY
+        c.clerks[i].left = false
+        c.clerks[i].idle = true
+    } else { dismiss(mut c, i) }
+    true
+}
+
+/// Takes what the clerk said. `false` once it has ended.
+fn Clerk.hears(mut one: Clerk) -> bool needs { std.sys.Net } {
+    let open = one.conn.fill()
+    let size = one.conn.rx.len()
+    if size == 0 || one.conn.rx.view_of()[0] != '"' { return open }
+    let end = std.bytes.find_byte(one.conn.rx.view_of(), 0, size, '\n')
+    if end < size {
+        one.begun = std.json.decode<str>(
+            std.text.from_utf8_lossy(one.conn.rx.view_range(0, end)),
+        ) ?? ""
+        one.conn.rx.consume(end + 1)
+    }
+    open
+}
+
+/// Gives the work of a clerk that died before it changed anything to another one. That one is the last.
+priv fn redone(
+    mut c: Core,
+    i: u64,
+    move work: std.bytes.Bytes,
+) -> bool needs { std.sys.Env, std.sys.Net, std.sys.Unix, std.sys.ProcSys } {
+    let n = start_clerk(mut c) catch { bc.api.Refusal { .. } => return false }
+    c.clerks[n].client = c.clerks[i].client
+    c.clerks[n].left = c.clerks[i].left
+    c.clerks[n].request = c.clerks[i].request.clone()
+    c.clerks[n].reads = c.clerks[i].reads
+    c.clerks[n].deadline = c.clerks[i].deadline
+    c.clerks[n].idle = false
+    c.clerks[n].conn.tx = move work
+    true
+}
+
+/// Removes what a clerk that was killed left beside the file that it changed.
+priv fn clear_away(
+    mut c: Core,
+    path: str,
+    pid: i32,
+) needs { std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.ProcSys } {
+    let what = std.json.encode(Leftover { path: path.clone(), pid })
+    let i = give(mut c, OWN, CLEAR, "0", std.bytes.of_str(what).view_of()) catch {
+        bc.api.Refusal { .. } => return,
+    }
+    c.clerks[i].left = true
+    c.clerks[i].reads = true
+}
+
+/// Answers the client of clerk `i`, if it still waits.
+priv fn answer_from(mut c: Core, i: u64, line: str) {
+    if c.clerks[i].left { return }
+    c.clerks[i].left = true
+    let (client, request) = (c.clerks[i].client, c.clerks[i].request.clone())
+    reply_to(mut c, client, request, line)
+}
+
+/// Without a wait: a clerk ends when its core has closed the connection.
+priv fn dismiss(mut c: Core, i: u64) needs { std.sys.Net, std.sys.Poll } {
+    let .Some(one) = c.clerks.try_remove(i) else { return }
+    one.conn.watch(
+        mut c.poller,
+        std.sys.Token { raw: one.token },
+        mut one.watch,
+        bc.conn.IDLE,
+    ) ?? ()
+    c.keeper.ending.push(one.pid)
+    close_clerk(move one)
+}
+
+priv fn unsure(mut c: Core, i: u64, begun: bool, why: str) {
+    let more = if c.clerks[i].reads { "" } else if !begun { "; the file is as it was" } else {
+        "; the file may already have changed"
+    }
+    let refusal = if c.clerks[i].denied is .Some(hint) {
+        bc.api.advise("denied", "the right to this was taken away${more}", hint)
+    } else { bc.api.refuse("unavailable", "${why}${more}") }
+    let line = refusal_line(c.clerks[i].request, refusal)
+    answer_from(mut c, i, line)
+}
+
+/// Gives up on the late ones. A write must not happen after its answer, so they end as soon as the system lets them.
+priv fn clerks_due(mut c: Core, now: u64) needs { std.sys.ProcSys } {
+    for i in 0..c.clerks.len() {
+        if c.clerks[i].idle || c.clerks[i].timed_out || c.clerks[i].deadline > now { continue }
+        c.clerks[i].timed_out = true
+        bc.child.end(c.clerks[i].pid)
+        unsure(mut c, i, true, "the disk takes too long")
+    }
+}
+
+/// `client` waits for no answer any more, or for none to `request`. A write goes on to its end.
+priv fn drop_clerks(mut c: Core, client: u64, request: Option<str>) needs { std.sys.ProcSys } {
+    for i in 0..c.clerks.len() {
+        if c.clerks[i].client != client || c.clerks[i].left
+            || !(request is .None || request == .Some(c.clerks[i].request.clone())) { continue }
+        c.clerks[i].left = true
+        if !c.clerks[i].reads { continue }
+        c.clerks[i].again = std.bytes.Bytes.new()
+        bc.child.end(c.clerks[i].pid)
+    }
+}
+
+/// `client` has no longer the right to files. A change that has begun goes on to its end and its answer; the rest is
+/// answered when its clerk has ended, because only then nothing can change any more.
+priv fn cut_clerks(mut c: Core, client: u64, hint: str) needs { std.sys.ProcSys, std.sys.Net } {
+    for i in 0..c.clerks.len() {
+        if c.clerks[i].client != client { continue }
+        let _ = c.clerks[i].hears()
+        if !c.clerks[i].begun.is_empty() { continue }
+        c.clerks[i].denied = .Some(hint.clone())
+        bc.child.end(c.clerks[i].pid)
+    }
+}
+
+priv fn close_clerk(move one: Clerk) needs { std.sys.Net } {
+    let Clerk { conn, .. } = move one
+    bc.conn.Conn.close(move conn)
+}
+
+/// Does the requests that come on stdin, and writes a line that answers each, until the core closes it. One that is
+/// not whole by then is not done. After `REST_NS` without work it gives back the memory that a large file took.
+pub fn clerk(
+    lock: str,
+) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Signals } fails { std.sys.IoError } {
+    let unheard = std.sys.Signals.open(ENDS)?
+    defer std.sys.Signals.close(move unheard) ?? ()
+    let conn = bc.conn.Conn.new(std.os.from_raw(0))
+    defer bc.conn.Conn.close(move conn)
+    let poller = std.sys.Poll.open()?
+    defer std.sys.Poll.close(mut poller) ?? ()
+    let watch = bc.conn.IDLE
+    let events: Vec<std.sys.PollEvent> = []
+    let rest: Option<u64> = .None
+    while conn.fill() {
+        if do_whole(mut conn, lock) { rest = .Some(REST_NS) }
+        if !conn.flush() { return }
+        let want = bc.conn.Watch { read: true, write: conn.backlog() > 0, hangup: true }
+        bc.conn.watch(mut poller, 0, DISK, mut watch, want)?
+        std.sys.Poll.wait(mut poller, mut events, rest)?
+        if events.is_empty() {
+            let _ = std.mem.trim_heap()
+            rest = .None
+        }
+    }
+}
+
+/// Does the request that has arrived, if it is whole: the method, the size of the params and the id in one line, and
+/// then the params. A function of its own, so that no answer is kept during a wait.
+priv fn do_whole(
+    mut conn: bc.conn.Conn,
+    lock: str,
+) -> bool needs { std.sys.Fs, std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Net } {
+    let end = std.bytes.find_byte(conn.rx.view_of(), 0, conn.rx.len(), '\n')
+    if end == conn.rx.len() { return false }
+    let head = std.text.from_utf8_lossy(conn.rx.view_range(0, end))
+    let method = std.text.split_once(head, " ") catch { std.NotFound { .. } => return false }
+    let size = std.text.split_once(method.after, " ") catch { std.NotFound { .. } => return false }
+    if conn.rx.len() - end - 1 < (std.text.parse_u64(size.before) ?? 0) { return false }
+    let id = size.after
+    let rx = std.mem.replace(mut conn.rx, std.bytes.Bytes.new())
+    let params = std.json.Cursor.new(rx.view_range(end + 1, rx.len()))
+    let line = try { result_line(id, file_work(mut conn, method.before, lock, params)?) } catch {
+        bc.api.Refusal { kind, message, hint } => refusal_line(
+            id,
+            bc.api.Refusal { kind, message, hint },
+        ),
+        std.json.Bad { field, expected, found, .. } => refusal_line(
+            id,
+            misfit(field, expected, found),
+        ),
+    }
+    conn.tx.push_str("$line\n")
+    true
+}
+
+priv fn file_work(
+    mut conn: bc.conn.Conn,
+    method: str,
+    lock: str,
+    p: std.json.Cursor,
+) -> str needs { std.sys.Fs, std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Net } fails { bc.api.Refusal, std.json.Bad } {
+    match method {
+        "file.read" => bc.quote.file(read_file(p.decode<bc.ask.FileRead>()?)?),
+        "file.write" => {
+            let a = p.decode<bc.ask.FileWrite>()?
+            let turn = turn_of(file_path(a.path, a.cwd)?, lock)?
+            defer std.sys.Net.close_quiet(move turn)
+            std.json.encode(write_file(mut conn, a)?)
+        },
+        _ if method == CLEAR => {
+            sweep_left(p.decode<Leftover>()?)
+            "{}"
+        },
+        _ => {
+            let a = p.decode<bc.ask.FileEdit>()?
+            let turn = turn_of(file_path(a.path, a.cwd)?, lock)?
+            defer std.sys.Net.close_quiet(move turn)
+            std.json.encode(edit_file(mut conn, a)?)
+        },
+    }
+}
+
+/// Tells the core which file changes from now on. `false` if the core is gone, and then nothing may change.
+priv fn announce(mut conn: bc.conn.Conn, path: str) -> bool needs { std.sys.Net } {
+    conn.tx.push_str("${std.json.encode(path)}\n")
+    conn.flush()
+}
+
+/// Removes the hidden files that `std.sys.AtomicFile` had not finished when the clerk `pid` was killed.
+priv fn sweep_left(a: Leftover) needs { std.sys.Fs } {
+    let folder = std.path.parent(a.path) ?? "/"
+    let name = std.path.file_name(a.path) ?? return
+    let start = ".${name}$STAGED${a.pid}-"
+    for one in std.sys.Fs.list(folder) ?? [] {
+        if one.kind == .File && one.name.starts_with(start) {
+            std.sys.Fs.remove(std.path.join(folder, one.name)) ?? ()
+        }
+    }
+}
+
+/// Waits until no other clerk changes the same file, because of two edits at once one would be lost. Each file has its
+/// own byte in the lock file of the core, which the whole-file lock of the core does not touch.
+priv fn turn_of(
+    path: str,
+    lock: str,
+) -> std.os.Fd needs { std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Net } fails { bc.api.Refusal } {
+    let real = std.sys.Fs.resolve(path) catch { std.sys.IoError { .. } => path.clone() }
+    let h = std.hash.Blake3.new()
+    std.hash.Blake3.update(mut h, std.bytes.of_str(real).view_of())
+    let sum = std.hash.Blake3.finish(h)
+    let start: u64 = 0
+    for i in 0..7 { start = start * 256 + sum[i].to_u64() }
+    let file = bc.session.private_file(lock) catch { e => fail trouble(lock, e) }
+    errdefer std.sys.Net.close_quiet(move file)
+    loop {
+        try {
+            std.sys.Fs.lock(file, .RangeExclusive { start, len: 1 })?
+            return move file
+        } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => {
+                std.sys.Clock.sleep(std.time.millis(LOCK_WAIT_MS))
+            },
+            e => fail trouble(lock, e),
+        }
+    }
+}

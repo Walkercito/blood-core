@@ -1,0 +1,260 @@
+namespace bc.child
+
+/// The end of the socket pair that a guard shares with its core.
+const LIFE: i32 = 3
+const PR_SET_CHILD_SUBREAPER: i32 = 36
+const F_SETFD: i32 = 2
+const MAX_WORDS: u64 = 4096
+
+/// Parents to look through at most: a process that is deeper has no guard to find.
+const MAX_DEPTH: u64 = 256
+
+/// The first word for a guard: what is left when the program ends by itself.
+pub const NOTHING: str = "nothing"
+pub const DAEMONS: str = "daemons"
+const MAX_LISTED: u64 = 65536
+const ANY_CHILD: i32 = -1
+const WNOHANG: i32 = 1
+
+/// More than the system lets a process start with.
+const MAX_ENVIRON: u64 = 8388608
+
+/// Only in the environment that a core or a holder starts with, so that nobody takes it for a leftover. No program
+/// gets it.
+pub const RUNTIME: str = "BC_RUNTIME"
+pub const MARK: str = "${RUNTIME}=1"
+
+/// In the environment of each program of a terminal, new for each start: whatever it leaves is found by it when the
+/// holder that owned it is gone.
+pub const SCOPE: str = "BC_SCOPE"
+pub const SWEEPER: str = "sweep"
+
+/// A program between its fork and its exec does not show its environment yet.
+const SOON_MS: i64 = 50
+
+/// What is left gets these signals, and this long after each.
+const STEPS: Vec<(i32, u64)> = [
+    (std.os.SIGHUP, 500000000),
+    (std.os.SIGTERM, 500000000),
+    (std.sys.SIGKILL, 2000000000),
+]
+
+/// How soon it looks what is left, twice as long each time up to the most.
+const LOOK_MS: i64 = 1
+const MAX_LOOK_MS: i64 = 16
+const CORE: std.sys.Token = std.sys.Token { raw: 0 }
+const PROGRAM: std.sys.Token = std.sys.Token { raw: 1 }
+
+/// What a guard tells its core, a line for each: the number of the program once it runs, and then how that ended, in the
+/// words of `waitpid`; or why it did not start.
+@derive(std.Json)
+pub struct Ending {
+    pub status: Option<i32> = .None,
+    pub errno: Option<i32> = .None,
+    pid: Option<i32> = .None,
+    /// Whether the core had it ended.
+    pub stopped: bool = false,
+}
+
+/// Runs one program for a core, as a process between the two. A core that crashes cannot end its programs, but the
+/// system then closes its end of the pair. The guard also becomes the parent of whatever the program loses, so one
+/// that made its own session is still found. With `DAEMONS`, a program that ends by itself keeps what it put into
+/// another session.
+pub fn guard(
+    leaves: str,
+    argv: Vec<str>,
+) needs { std.sys.ProcSys, std.os.Libc, bc.pidfd.Sys, Linux, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Env, std.sys.Clock } fails { std.sys.IoError, std.os.Errno } {
+    let life = std.os.from_raw(LIFE)
+    defer std.sys.Net.close_quiet(move life)
+    std.os.Libc.fcntl(LIFE, F_SETFD, std.os.FD_CLOEXEC)?
+    Linux.prctl(PR_SET_CHILD_SUBREAPER, 1)?
+    let poller = std.sys.Poll.open()?
+    defer std.sys.Poll.close(mut poller) ?? ()
+    let env: Vec<str> = []
+    for (k, v) in std.sys.Env.vars() { env.push("${k}=${v}") }
+    let pid = spawn(argv[0], argv, ".", env, [0, 1, 2]) catch {
+        std.os.Errno { code } => {
+            tell(life, Ending { errno: .Some(code) })
+            return
+        },
+    }
+    tell(life, Ending { pid: .Some(pid) })
+    let done = await(mut poller, life, pid) ?? false
+    let status = if done && leaves == DAEMONS {
+        end(pid)
+        Option<i32>.None
+    } else { sweep(pid, []) }
+    tell(life, Ending { status: .Some(status ?? waited(pid)), stopped: !done })
+}
+
+/// `true` once the program has ended, `false` when the core wants its end or is gone.
+priv fn await(
+    mut poller: std.sys.Poller,
+    life: std.os.Fd,
+    pid: i32,
+) -> bool needs { bc.pidfd.Sys, std.sys.Net, std.sys.Poll } fails { std.sys.IoError, std.os.Errno } {
+    let exit = std.os.from_raw(bc.pidfd.open(pid.to_u32())?)
+    defer std.sys.Net.close_quiet(move exit)
+    std.sys.Poll.register_fd(mut poller, exit.borrow(), PROGRAM, std.sys.Interest.of(.Readable))?
+    std.sys.Poll.register_fd(mut poller, life.borrow(), CORE, std.sys.Interest.of(.Readable))?
+    let events: Vec<std.sys.PollEvent> = []
+    while events.is_empty() { std.sys.Poll.wait(mut poller, mut events, .None)? }
+    for event in events { if event.token == PROGRAM { return true } }
+    false
+}
+
+/// Ends what the programs with these tokens left, with all that is beneath it. It runs as a process of its own, because
+/// it takes up to three seconds and a core must not wait.
+pub fn leftovers(
+    tokens: Vec<str>,
+) needs { std.sys.ProcSys, std.sys.Fs, std.sys.Net, std.sys.Clock } {
+    if tokens.is_empty() { return }
+    if family(tokens, []).is_empty() { std.sys.Clock.sleep(std.time.millis(SOON_MS)) }
+    let _ = sweep(0, tokens)
+}
+
+/// Whether something of the programs with these tokens still runs.
+pub fn runs(tokens: Vec<str>) -> bool needs { std.sys.Fs, std.sys.Net } {
+    !tokens.is_empty() && !family(tokens, []).is_empty()
+}
+
+/// Ends every descendant, or what `tokens` find if there are any, and returns the status of `pid`, which is one of
+/// them. Each step looks again, because they may start more. A core or a holder stays, with all that is beneath it: a
+/// command may start those of another session, which are not its own.
+priv fn sweep(pid: i32, tokens: Vec<str>) -> Option<
+    i32,
+> needs { std.sys.ProcSys, std.sys.Fs, std.sys.Net, std.sys.Clock } {
+    let found = Option<i32>.None
+    let known: Vec<bc.resume.Being> = []
+    for (signal, wait) in STEPS {
+        for one in family(tokens, known) {
+            if bc.resume.being(one.to_u32()) is .Some(b) && !known.contains(b) { known.push(b) }
+            let _ = std.sys.ProcSys.kill(one, signal)
+        }
+        let until = std.sys.Clock.now() + wait
+        let look = LOOK_MS
+        loop {
+            if collect(pid) is .Some(status) { found = .Some(status) }
+            let left = family(tokens, known)
+            if left.is_empty() { return found }
+            if std.sys.Clock.now() >= until { break }
+            if signal == std.sys.SIGKILL {
+                for one in left {
+                    let _ = std.sys.ProcSys.kill(one, signal)
+                }
+            }
+            std.sys.Clock.sleep(std.time.millis(look))
+            look = std.num.min(look * 2, MAX_LOOK_MS)
+        }
+    }
+    found
+}
+
+/// Takes in the children that have ended, and returns the status of `pid` if it was among those.
+priv fn collect(pid: i32) -> Option<i32> needs { std.sys.ProcSys } {
+    let found = Option<i32>.None
+    loop {
+        let status = std.sys.SpawnStatus { value: 0 }
+        let who = std.sys.ProcSys.wait(ANY_CHILD, mut status, WNOHANG) catch {
+            std.os.Errno { .. } => { return found },
+        }
+        if who == 0 { return found }
+        if who == pid { found = .Some(status.value) }
+    }
+}
+
+/// Every descendant, or what `tokens` find, but a core or a holder and what is beneath those. One of `known` that lost
+/// its parent stays in it.
+priv fn family(tokens: Vec<str>, known: Vec<bc.resume.Being>) -> Vec<
+    i32,
+> needs { std.sys.Fs, std.sys.Net } {
+    let all: Vec<i32> = []
+    let next = if tokens.is_empty() { children("thread-self") } else { carriers(tokens) }
+    for one in known {
+        if bc.resume.being(one.pid) == .Some(one) { next.push(one.pid.to_i32()) }
+    }
+    while !next.is_empty() {
+        let kids: Vec<i32> = []
+        for one in next {
+            if all.contains(one) || serves(one) { continue }
+            all.push(one)
+            for task in std.sys.Fs.list("/proc/${one}/task") ?? [] {
+                kids.append_move(children("${one}/task/${task.name}"))
+            }
+        }
+        next = kids
+    }
+    all
+}
+
+priv fn carriers(tokens: Vec<str>) -> Vec<i32> needs { std.sys.Fs } {
+    let all: Vec<i32> = []
+    for one in std.sys.Fs.list("/proc") ?? [] {
+        let pid = std.num.parse_i32(one.name) catch {
+            std.Overflow { .. } => { continue },
+            std.Malformed { .. } => { continue },
+        }
+        let vars = std.text.split(proc_text("${pid}/environ", MAX_ENVIRON), "\0")
+        if (tokens.any { token => vars.contains("${SCOPE}=${token}") }) { all.push(pid) }
+    }
+    all
+}
+
+/// Whether it is a core or a holder, of whichever `bc`.
+priv fn serves(pid: i32) -> bool needs { std.sys.Fs } {
+    std.text.split(proc_text("${pid}/environ", MAX_ENVIRON), "\0").contains(MARK)
+}
+
+/// Whether this process comes from a program whose guard leaves `leaves`.
+pub fn guarded(leaves: str) -> bool needs { std.sys.Fs } {
+    let pid = "self"
+    for _ in 0..MAX_DEPTH {
+        let stat = proc_text("${pid}/stat", MAX_WORDS)
+        let after = std.text.rfind(stat, ") ") ?? stat.len()
+        let fields = std.text.split(stat[after..stat.len()].clone(), " ")
+        if fields.len() < 3 || fields[2] == "0" { return false }
+        pid = fields[2].clone()
+        let words = std.text.split(proc_text("${pid}/cmdline", MAX_WORDS), "\0")
+        if words.len() > 2 && words[0] == "bc" && words[1] == "guard" && words[2] == leaves {
+            return true
+        }
+    }
+    false
+}
+
+priv fn proc_text(of: str, max: u64) -> str needs { std.sys.Fs } {
+    try {
+        let read = std.sys.Fs.read_regular_bounded("/proc/${of}", max)?
+        std.text.from_utf8_lossy(read.view_of())
+    } catch { std.sys.IoError { .. } => { return "" } }
+}
+
+/// Empty as well where the system does not tell; then only the group of the program ends.
+priv fn children(of: str) -> Vec<i32> needs { std.sys.Fs, std.sys.Net } {
+    let kids: Vec<i32> = []
+    let fd = std.sys.Fs.open("/proc/${of}/children", .Read) catch {
+        std.sys.IoError { .. } => { return kids },
+    }
+    defer std.sys.Net.close_quiet(move fd)
+    let text = std.bytes.Bytes.with_capacity(MAX_LISTED)
+    std.sys.Fs.read_some(fd, mut text) ?? 0
+    for word in std.text.split(std.text.from_utf8_lossy(text.view_of()), " ") {
+        let kid = std.num.parse_i32(word) catch {
+            std.Overflow { .. } => { continue },
+            std.Malformed { .. } => { continue },
+        }
+        kids.push(kid)
+    }
+    kids
+}
+
+priv fn waited(pid: i32) -> i32 needs { std.sys.ProcSys } {
+    let status = std.sys.SpawnStatus { value: 0 }
+    std.sys.ProcSys.wait(pid, mut status, 0) catch { std.os.Errno { .. } => 0 }
+    status.value
+}
+
+/// A core that is gone does not listen.
+priv fn tell(life: std.os.Fd, word: Ending) needs { std.sys.Net } {
+    std.sys.Net.send(life, std.bytes.of_str("${std.json.encode(word)}\n").view_of()) ?? ()
+}

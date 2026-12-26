@@ -1,0 +1,157 @@
+namespace bc.core
+
+/// Requests that one member may leave open here, over all its lines. Behind it are all the callers of its core.
+const MEMBER_WAITS: u64 = 64
+
+/// Texts in new output that this core looks for on behalf of one member: each costs time for every byte of output.
+const MEMBER_SEARCHES: u64 = 16
+
+/// Event streams of one member. A core needs one.
+const MEMBER_SUBS: u64 = 4
+
+/// Steps of one member that may wait to be typed in one terminal. All members together have as many as the person here.
+const MEMBER_TYPING: u64 = 32
+const MEMBER_TYPING_BYTES: u64 = 2 * MAX_TEXT
+
+/// Out of the 16 places for files on their way here, and out of the 16 for programs without a terminal: what one member
+/// and what all members together may take. The rest is for the person here.
+const MEMBER_PLACES: u64 = 8
+const MEMBERS_PLACES: u64 = 12
+
+/// Input that all members together may have on its way to one program: the other half is for the person here.
+const MEMBERS_LOAD: u64 = bc.holder.INPUT_BACKLOG / 2
+
+/// Bytes that this core keeps for one member: requests, answers, waits and events. The longest request and its answer
+/// fit. What needs the right to everything has its own limits.
+const MEMBER_KEPT: u64 = 2 * MAX_LINE
+
+/// The longest text to look for when another machine asks.
+const FAR_NEEDLE: u64 = 4096
+
+/// Bytes of all texts that this core looks for.
+const MAX_NEEDLES: u64 = 8 * MAX_TEXT
+
+/// The key of the member behind a client. `.None` for everyone else, and when the space let go of its line.
+priv fn key_behind(c: Core, i: u64) -> Option<bc.key.Key> {
+    key_at(c, c.clients[i].side.member()?)
+}
+
+priv fn key_at(c: Core, from: Origin) -> Option<bc.key.Key> {
+    let r = room_at(c, from.room)?
+    .Some(c.rooms[r].node.caller(from.link)?.key)
+}
+
+/// Whether a member of a space asked. What it asks for keeps nothing from the person here.
+priv fn is_guest(c: Core, client: u64) -> bool {
+    seat(c, client) is .Some(i) && c.clients[i].side.member() is .Some(_)
+}
+
+/// The clients that are lines of the member behind client `i`, by their numbers. Empty when that is no member.
+priv fn wires_of(c: Core, i: u64) -> Vec<u64> {
+    let list: Vec<u64> = []
+    let .Some(key) = key_behind(c, i) else { return list }
+    for k in 0..c.clients.len() {
+        if key_behind(c, k) is .Some(other) {
+            if other.raw == key.raw { list.push(c.clients[k].id) }
+        }
+    }
+    list
+}
+
+/// Refuses one more request of a member that has its share already.
+priv fn check_share(c: Core, i: u64) fails { bc.api.Refusal } {
+    let lines = wires_of(c, i)
+    let open: u64 = 0
+    for one in lines { open += waiting(c, one) }
+    if open >= MEMBER_WAITS {
+        fail bc.api.refuse("busy", "this member already waits for ${MEMBER_WAITS} answers")
+    }
+}
+
+/// Whether `client` is a member that may take no more of some places. `holders` has the client of each place that is
+/// taken. One whose client has left counts for the members, so that they win nothing when they leave.
+priv fn is_out_of_places(c: Core, client: u64, holders: Vec<u64>) -> bool {
+    let .Some(i) = seat(c, client) else { return false }
+    let lines = wires_of(c, i)
+    if lines.is_empty() { return false }
+    let own: u64 = 0
+    let all: u64 = 0
+    for one in holders {
+        if lines.contains(one) { own += 1 }
+        if seat(c, one) is .None || is_guest(c, one) { all += 1 }
+    }
+    own >= MEMBER_PLACES || all >= MEMBERS_PLACES
+}
+
+/// Whether this core keeps too much for the member behind client `i`.
+priv fn is_over_share(c: Core, i: u64) -> bool {
+    let kept: u64 = 0
+    let lines = wires_of(c, i)
+    if lines.is_empty() { return false }
+    for one in c.clients {
+        if lines.contains(one.id) { kept += one.conn.rx.len() + one.conn.backlog() }
+    }
+    let key = key_behind(c, i)
+    for w in c.waits {
+        if lines.contains(w.client) || w.is_parked() && w.is_of(key) { kept += w.weight() }
+    }
+    for f in c.flows {
+        if lines.contains(f.client) {
+            kept += f.input.len() + f.out.bytes.len() + f.err.bytes.len()
+        }
+    }
+    for s in c.subs { if lines.contains(s.pipe.client) { kept += s.pipe.out.len() } }
+    kept > MEMBER_KEPT
+}
+
+fn Wait.weight(w: Wait) -> u64 {
+    w.request.len() + w.caller.len() + w.mark.len()
+        + if w.search is .Some(s) { s.weight() } else { 0 }
+}
+
+/// The text that client `i` wants to find, if there is room for one more.
+priv fn search_for(mut c: Core, client: u64, text: str) -> Search fails { bc.api.Refusal } {
+    let i = seat(c, client) ?? c.clients.len()
+    let far = i < c.clients.len() && c.clients[i].side != .Local
+    let most = if far { FAR_NEEDLE } else { MAX_TEXT }
+    if text.is_empty() || text.len() > most {
+        fail bc.api.refuse("invalid_params", "the output to wait for has 1 to ${most} bytes")
+    }
+    let key: Option<bc.key.Key> = if far { key_behind(c, i) } else { .None }
+    let (bytes, theirs, parked) = (text.len(), 0u64, 0u64)
+    for w in c.waits {
+        let .Some(s) = w.search else { continue }
+        bytes += s.text.len()
+        if w.is_of(key) {
+            theirs += 1
+            if w.is_parked() { parked += 1 }
+        }
+    }
+    if theirs >= MEMBER_SEARCHES && parked > 0 && key is .Some(k) {
+        unpark_oldest(mut c, k)
+        theirs -= 1
+    }
+    if theirs >= MEMBER_SEARCHES {
+        fail bc.api.refuse(
+            "busy",
+            "this member already waits for ${MEMBER_SEARCHES} texts in the output here",
+        )
+    }
+    if bytes > MAX_NEEDLES {
+        fail bc.api.refuse(
+            "busy",
+            "the texts that are waited for have more than ${MAX_NEEDLES} bytes",
+        )
+    }
+    Search.new(text)
+}
+
+/// Refuses an event stream that is more than the share of the member behind client `i`.
+priv fn check_subs(c: Core, i: u64) fails { bc.api.Refusal } {
+    let lines = wires_of(c, i)
+    let open: u64 = 0
+    for s in c.subs { if lines.contains(s.pipe.client) { open += 1 } }
+    if open >= MEMBER_SUBS {
+        fail bc.api.refuse("busy", "this member already has ${MEMBER_SUBS} event streams")
+    }
+}

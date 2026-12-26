@@ -1,0 +1,35 @@
+namespace bc.service
+
+test "an environment file says each value as systemd reads it" {
+    assert environment([("A", "a \"b\" \\ `c` $$HOME\nd"), ("B", "")])
+        == "A=\"a \\\"b\\\" \\\\ \\`c\\` \\$$HOME\nd\"\nB=\"\"\n"
+}
+
+test "a service gets the caller's variables, but nothing of a login or of another service" {
+    let env: Vec<str> = [
+        "A=1=2",
+        "SSH_CONNECTION=here",
+        "INVOCATION_ID=1",
+        "DISPLAY=:1",
+        "BASH_FUNC_x%%=() { :; }",
+        "2A=1",
+        "none",
+    ]
+    assert passed(env, false) == [("A", "1=2"), ("DISPLAY", ":1")]
+    assert passed(env, true) == [("A", "1=2")]
+}
+
+test "what the manager knows from elsewhere does not choose the session" {
+    let names = missing([("HOME", "/a"), ("BC_SESSION", "x")])
+    assert names.contains("BC_SOCKET") && names.contains("SSH_TTY")
+    assert !names.contains("HOME") && !names.contains("BC_SESSION")
+}
+
+test "systemd puts nothing into the words of a command" {
+    assert literal("/a/$$HOME") == "/a/$$$$HOME"
+}
+
+test "only the input of a service counts as left by a core" {
+    assert left("/run/user/1/bc-core-0a/bc-next (deleted)")
+    assert !left("/home/a/bc-next") && !left("/run/user/1/bc-core-0a/environment")
+}

@@ -1,0 +1,289 @@
+namespace bc.core
+
+/// Bytes of the last lines of a child that a note quotes. A core that sends more gets no quote.
+const MAX_LOOK: u64 = 65536
+
+/// The part of an address of another machine that the core there knows.
+priv fn bare(address: str) -> str {
+    let cut = std.text.split_once(address, "/") catch {
+        std.NotFound { .. } => return address.clone(),
+    }
+    cut.after.clone()
+}
+
+/// Terminal `i` did something that its parent should hear of. A parent on another machine is told by its own
+/// core, which compares this count with what it told already. So nothing is lost while no line is up, and the
+/// count is saved before that core can see it.
+priv fn tell_parent(mut c: Core, i: u64) {
+    if c.terms[i].info.parent is .Some(p) && std.text.contains(p, "/") {
+        c.terms[i].news += 1
+        c.shelf.dirty = true
+    } else { c.terms[i].unheard = parent_of(c, i) is .Some(_) }
+}
+
+/// The terminal of another machine with this address or name there.
+priv fn far_kid(c: Core, m: u64, there: str) -> Option<u64> {
+    let address = "${c.links.machines[m].known.name}/${there}"
+    let at: Option<u64> = .None
+    for k in 0..c.links.machines[m].terms.len() {
+        if c.links.machines[m].terms[k].address == address { return .Some(k) }
+        if c.links.machines[m].terms[k].name is .Some(n) && n == there
+            && (at is .None || c.links.machines[m].terms[k].live()) { at = .Some(k) }
+    }
+    at
+}
+
+/// All children on other machines of the terminal here with this address.
+priv fn far_children(c: Core, parent: str) -> Vec<(u64, u64)> {
+    let list: Vec<(u64, u64)> = []
+    for m in 0..c.links.machines.len() {
+        for k in 0..c.links.machines[m].terms.len() {
+            if c.links.machines[m].terms[k].parent is .Some(p) && p == parent { list.push((m, k)) }
+        }
+    }
+    list
+}
+
+/// Whether child `k` of machine `m` did something that its parent here does not know.
+priv fn has_news(c: Core, m: u64, k: u64) -> bool {
+    if !(c.links.machines[m].terms[k].parent is .Some(p) && number(p) is .Some(_)) { return false }
+    let there = bare(c.links.machines[m].terms[k].address)
+    (c.links.machines[m].heard.get_cloned(there) ?? 0)
+        > (c.links.machines[m].known.told.get_cloned(there) ?? 0)
+}
+
+/// The parent of that child knows all that it did.
+priv fn told(mut c: Core, m: u64, k: u64) needs { std.os.Libc } {
+    if !has_news(c, m, k) { return }
+    let there = bare(c.links.machines[m].terms[k].address)
+    let news = c.links.machines[m].heard.get_cloned(there) ?? 0
+    let _ = c.links.machines[m].looks.remove(there)
+    c.links.machines[m].known.told.insert(there, news)
+    note_links(mut c)
+}
+
+/// The terminal at `caller` spoke to or looked at the one at `other`, and one of them is the parent of the other.
+priv fn told_between(mut c: Core, child: str, parent: str) needs { std.os.Libc } {
+    let cut = std.text.split_once(child, "/") catch { std.NotFound { .. } => return }
+    let .Some(m) = c.links.at(cut.before) else { return }
+    let .Some(k) = far_kid(c, m, cut.after) else { return }
+    if c.links.machines[m].terms[k].parent is .Some(p) && p == parent { told(mut c, m, k) }
+}
+
+/// A call of a terminal here was answered there, so both know what they said.
+priv fn acquaint(mut c: Core, m: u64, one: Call) needs { std.os.Libc } {
+    if one.caller.is_empty() || one.there.is_empty() { return }
+    let other = "${c.links.machines[m].known.name}/${one.there}"
+    if one.method == "terminal.read" || one.method == "terminal.wait"
+        || one.method == "terminal.get" { told_between(mut c, other, one.caller) }
+    if one.method != "terminal.send" { return }
+    for i in 0..c.terms.len() {
+        if c.terms[i].info.address == one.caller && c.terms[i].info.parent is .Some(p) && p == other {
+            c.terms[i].spoke = true
+        }
+    }
+}
+
+/// When to tell the parent here of child `k` of machine `m` about it. The last lines of a child are fetched
+/// first, so without a line that note waits.
+priv fn far_note(c: Core, m: u64, k: u64) -> Option<Note> {
+    if !has_news(c, m, k) || !c.links.machines[m].terms[k].notify
+        || !worth_a_note(c.links.machines[m].terms[k]) { return .None }
+    let address = (c.links.machines[m].terms[k].parent ?? "").clone()
+    let .Some(p) = find(c, number(address) ?? 0) else { return .None }
+    let .Some(at) = listens_at(c, p) else { return .None }
+    for one in c.links.calls {
+        if one.machine != c.links.machines[m].n { continue }
+        if one.caller == address && one.kind is .Start { return .None }
+        if (one.caller == address || one.kind is .Look) && !one.there.is_empty()
+            && far_kid(c, m, one.there) == .Some(k) { return .None }
+    }
+    if c.links.machines[m].state != "connected" && quotes(c, p, c.links.machines[m].terms[k])
+        && !c.links.machines[m].looks.contains(bare(c.links.machines[m].terms[k].address)) {
+        return .None
+    }
+    .Some(Note { parent: p, at, kid: .Far(m, k) })
+}
+
+/// The last lines of a child for the note about it. `.None` when they are still to come.
+priv fn last_lines(mut c: Core, p: u64, m: u64, k: u64) -> Option<
+    str,
+> needs { std.sys.Clock, std.sys.Fs, std.os.Libc } {
+    if !quotes(c, p, c.links.machines[m].terms[k]) { return .Some("") }
+    let there = bare(c.links.machines[m].terms[k].address)
+    if c.links.machines[m].looks.get_cloned(there) is .Some(text) { return .Some(text) }
+    let asked = try {
+        submit(
+            mut c,
+            m,
+            Call {
+                machine: c.links.machines[m].n,
+                method: "terminal.read",
+                kind: .Look,
+                there: there.clone(),
+                parts: [part("terminal", there), "\"lines\":${NOTE_LINES}"],
+            },
+        )?
+        true
+    } catch { bc.api.Refusal { .. } => false }
+    if asked { .None } else { .Some("") }
+}
+
+/// What a machine answered to a look, or empty when it refused.
+priv fn looked(mut c: Core, m: u64, there: str, text: str) {
+    c.links.machines[m].looks.insert(
+        there.clone(),
+        if text.len() > MAX_LOOK { "" } else { bc.api.printable(text) },
+    )
+}
+
+/// Ends the children on other machines whose parent here has ended. One that no line reaches ends when the
+/// line is back.
+priv fn end_far_orphans(mut c: Core) needs { std.sys.Clock, std.sys.Fs, std.os.Libc } {
+    for m in 0..c.links.machines.len() {
+        if c.links.machines[m].state != "connected" { continue }
+        for k in 0..c.links.machines[m].terms.len() {
+            let .Some(id) = number(c.links.machines[m].terms[k].parent ?? "") else { continue }
+            if find(c, id) is .Some(p) && c.terms[p].live() { continue }
+            told(mut c, m, k)
+            if !c.links.machines[m].terms[k].live() || !c.links.machines[m].terms[k].die_with_parent {
+                continue
+            }
+            let there = bare(c.links.machines[m].terms[k].address)
+            submit(
+                mut c,
+                m,
+                Call {
+                    machine: c.links.machines[m].n,
+                    method: "terminal.kill",
+                    parts: [part("terminal", there)],
+                    there,
+                },
+            ) ?? ()
+        }
+    }
+}
+
+/// From now on machine `m` may reach the terminal here at `address`, because that one starts work there. The
+/// right is saved before the work leaves, after the terminal that it names, and nothing that the other core says
+/// can make one. Says whether it is new.
+priv fn grant(
+    mut c: Core,
+    m: u64,
+    address: str,
+) -> bool {
+    let .Some(i) = find(c, number(address) ?? 0) else { return false }
+    let created = c.terms[i].info.created_ms
+    if c.links.machines[m].known.rights.get_cloned(address) == .Some(created) { return false }
+    c.links.machines[m].known.rights.insert(address.clone(), created)
+    note_links(mut c)
+    true
+}
+
+/// Whether the right of machine `m` to the terminal at `address` is not on disk yet.
+priv fn right_waits(c: Core, m: u64, address: str) -> bool {
+    let n = c.links.machines[m].n
+    c.owed.any { o => o.then is .Pass(call, of) && call.machine == n && of == address }
+}
+
+/// Whether a right can be of a terminal in `terms`, or of one before them: `next` is the next number.
+priv fn plausible(address: str, created: u64, terms: [bc.term.Term], next: u32) -> bool {
+    let id = number(address) ?? next
+    for t in terms { if t.id == id { return t.info.created_ms == created } }
+    id < next
+}
+
+/// Forgets the counts of terminals that machine `m` does not have any more, and the rights whose work is over:
+/// nothing there names the terminal as its parent, and nothing is on its way.
+priv fn prune_kin(mut c: Core, m: u64) needs { std.os.Libc } {
+    let used = std.Map<str, bool>.new()
+    for one in c.links.calls {
+        if one.machine == c.links.machines[m].n && !one.parent.is_empty() {
+            used.insert(one.parent.clone(), true)
+        }
+    }
+    for one in c.owed {
+        if one.then is .Pass(_, address) { used.insert(address.clone(), true) }
+    }
+    let counts = std.Map<str, u64>.new()
+    let heard = std.Map<str, u64>.new()
+    for t in c.links.machines[m].terms {
+        if t.parent is .Some(p) { used.insert(p.clone(), true) }
+        let there = bare(t.address)
+        if c.links.machines[m].heard.get_cloned(there) is .Some(n) {
+            heard.insert(there.clone(), n)
+        }
+        if c.links.machines[m].known.told.get_cloned(there) is .Some(n) { counts.insert(there, n) }
+    }
+    c.links.machines[m].heard = heard
+    let rights = c.links.machines[m].known.rights.clone().filter(
+        { address, _ => used.contains(address) },
+    )
+    if counts.len() == c.links.machines[m].known.told.len()
+        && rights.len() == c.links.machines[m].known.rights.len() { return }
+    c.links.machines[m].known.told = counts
+    c.links.machines[m].known.rights = rights
+    note_links(mut c)
+}
+
+/// The one place that says what a machine may ask of the core that dialed it: to reach the terminals that
+/// started work there, as a child does. It can neither answer their questions nor learn of anything else.
+priv fn guest_params(
+    c: Core,
+    client: u64,
+    row: Method,
+    p: std.json.Cursor,
+) -> str fails { bc.api.Refusal, std.json.Bad } {
+    let .Some(m) = c.links.behind(client) else {
+        fail bc.api.refuse("denied", "nobody knows this machine")
+    }
+    let name = c.links.machines[m].known.name.clone()
+    let no = bc.api.advise(
+        "denied",
+        "${name} may only reach the terminals here that started its own",
+        "start that work from the terminal that it should reach",
+    )
+    if !row.guest { fail no }
+    if row.reach == .Here || row.reach == .Followed {
+        return "{${std.text.join(parts_of(p, [])?, ",")}}"
+    }
+    if p.get_field("on")? is .Some(_) { fail no }
+    let want = p.str_or("terminal", "")?
+    let address = ""
+    for i in 0..c.terms.len() {
+        let t = c.terms[i].info.clone()
+        if c.links.machines[m].known.rights.get_cloned(t.address) != .Some(t.created_ms) {
+            continue
+        }
+        if t.address == want || c.terms[i].live() && t.name is .Some(n) && n == want {
+            address = t.address.clone()
+        }
+    }
+    if address.is_empty() { fail no }
+    if p.bool_or("force", false)? || p.opt_str("children")? is .Some(_) {
+        fail bc.api.refuse("denied", "${name} may not use force or children here")
+    }
+    let parts = parts_of(p, ["terminal", "caller", "parent"])?
+    parts.push(part("terminal", address))
+    let caller = p.str_or("caller", "")?
+    if caller.starts_with("${name}/") && good_path(bare(caller)) {
+        parts.push(part("caller", caller))
+    }
+    "{${std.text.join(parts, ",")}}"
+}
+
+/// Machine `old` is called `new` now, also as the home of parents and of who sent a message. The event has the whole
+/// record, because the core over there finds its own terminals by the name that it has here.
+priv fn rename_parents(mut c: Core, old: str, new: str) needs { std.sys.Clock } {
+    for i in 0..c.terms.len() {
+        if c.terms[i].mail.clone() is .Some((turn, from)) && from.starts_with("${old}/") {
+            c.terms[i].mail = .Some((turn, "${new}/${bare(from)}"))
+        }
+        let was = c.terms[i].info.clone()
+        let .Some(parent) = was.parent.clone() else { continue }
+        if !parent.starts_with("${old}/") { continue }
+        c.terms[i].info.parent = .Some("${new}/${bare(parent)}")
+        c.shelf.dirty = true
+        emit_change(mut c, i, "created", std.json.encode(c.terms[i].info), was)
+    }
+}

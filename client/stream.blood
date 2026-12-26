@@ -1,0 +1,276 @@
+namespace bc.stream
+
+const STDIN: i32 = 0
+const STDOUT: i32 = 1
+const STDERR: i32 = 2
+
+/// More than this is not taken in while it waits to go out.
+const MAX_UNSENT: u64 = 65536
+
+/// A pipe that is ready takes this much without blocking (`PIPE_BUF`). Our stdout may be shared with other
+/// programs, so it cannot be made non-blocking.
+const SURE: u64 = 4096
+
+/// What a shell adds to the number of a signal.
+const BY_SIGNAL: u8 = 128
+const SIGPIPE: u8 = 13
+
+const SIGNALS: std.sys.Token = std.sys.Token { raw: 0 }
+const CORE: std.sys.Token = std.sys.Token { raw: 1 }
+const INPUT: std.sys.Token = std.sys.Token { raw: 2 }
+const OUTPUT: std.sys.Token = std.sys.Token { raw: 3 }
+const ERRORS: std.sys.Token = std.sys.Token { raw: 4 }
+
+/// stdin, stdout or stderr of this process.
+struct Port {
+    fd: i32,
+    token: std.sys.Token,
+    /// Out: what still has to be written.
+    bytes: std.bytes.Bytes,
+    watch: bc.conn.Watch = bc.conn.IDLE,
+    /// A file cannot be waited for; it is always ready.
+    always: bool = false,
+    ready: bool = false,
+    open: bool = true,
+}
+
+fn Port.new(fd: i32, token: std.sys.Token) -> Port {
+    Port { fd, token, bytes: std.bytes.Bytes.new() }
+}
+
+fn Port.want(mut p: Port, mut poller: std.sys.Poller, want: bc.conn.Watch) needs { std.sys.Poll } {
+    if p.always { return }
+    bc.conn.watch(mut poller, p.fd, p.token, mut p.watch, want) catch {
+        std.sys.IoError { .. } => { p.always = true },
+    }
+}
+
+/// It has bytes to write, and no event will tell when.
+fn Port.eager(p: Port) -> bool { p.always && !p.bytes.is_empty() }
+
+/// `false` when nobody reads it any more.
+fn Port.write(mut p: Port) -> bool needs { std.os.Libc } fails { std.sys.IoError } {
+    while !p.bytes.is_empty() && (p.ready || p.always) {
+        p.ready = false
+        let n = std.num.min(p.bytes.len(), SURE)
+        let took = std.os.Libc.write(p.fd, p.bytes.view_range(0, n)) catch {
+            std.os.Errno { code } => {
+                let why = std.sys.io_of(code, "<stdout>")
+                if why.kind is .WouldBlock { return true }
+                p.bytes.clear()
+                p.open = false
+                if code != std.os.EPIPE { fail why }
+                return false
+            },
+        }
+        p.bytes.consume(took.to_u64())
+    }
+    true
+}
+
+linear struct Pipe {
+    core: bc.conn.Conn,
+    link: bc.conn.Watch,
+    poller: std.sys.Poller,
+    events: Vec<std.sys.PollEvent>,
+    input: Port,
+    output: Port,
+    errors: Port,
+    /// The core takes nothing more; what it has sent is still read.
+    mute: bool,
+    /// The core has sent all that it will send.
+    gone: bool,
+    end: Option<bc.api.StreamEnd>,
+}
+
+fn Pipe.close(move p: Pipe) needs { std.sys.Net, std.sys.Poll } {
+    let Pipe { core, poller, .. } = move p
+    bc.conn.Conn.close(move core)
+    std.sys.Poll.close(mut poller) ?? ()
+}
+
+/// `bc stream --on M <cmd...>`: runs a program there as if it were here, and gives its exit code.
+pub fn run(
+    mut ask: bc.args.Ask,
+    s: bc.session.Session,
+) -> u8 needs { std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Poll, std.sys.Signals, std.os.Libc, bc.pidfd.Sys, std.sys.ProcSys, bc.child.Linux, bc.native.Quic, std.sys.Random } fails { std.sys.IoError, std.json.Bad, bc.api.Refusal, bc.args.Misuse } {
+    if !ask.has("on") { fail bc.args.misuse("stream needs --on <M>; for this machine use bc exec") }
+    if ask.words.is_empty() { fail bc.args.misuse("stream needs a command") }
+    bc.work.program(mut ask)
+    ask.text("kind", "exec")
+    let signals = std.sys.Signals.open([.Int, .Term, .Hup, .Quit])?
+    defer std.sys.Signals.close(move signals) ?? ()
+    let l = bc.link.Link.new(bc.server.open(s)?)
+    let _ = l.call("stream.open", ask.params()) catch {
+        e => {
+            bc.link.Link.close(move l)
+            fail e
+        },
+    }
+    let core = l.stream()
+    let poller = std.sys.Poll.open() catch {
+        e => {
+            bc.conn.Conn.close(move core)
+            fail e
+        },
+    }
+    let p = Pipe {
+        core,
+        link: bc.conn.IDLE,
+        poller,
+        events: [],
+        input: Port.new(STDIN, INPUT),
+        output: Port.new(STDOUT, OUTPUT),
+        errors: Port.new(STDERR, ERRORS),
+        mute: false,
+        gone: false,
+        end: .None,
+    }
+    defer Pipe.close(move p)
+    if std.sys.Signals.poll_fd(signals) is .Some(fd) {
+        std.sys.Poll.register_fd(mut p.poller, fd, SIGNALS, std.sys.Interest.of(.Readable))?
+    }
+    loop {
+        if p.settle()? is .Some(code) { return code }
+        let idle = p.input.always && p.takes_input() || p.output.eager() || p.errors.eager()
+        std.sys.Poll.wait(mut p.poller, mut p.events, if idle { .Some(0) } else { .None })?
+        for i in 0..p.events.len() {
+            let event = p.events[i]
+            if event.token == SIGNALS {
+                let .Some(signal) = std.sys.Signals.try_recv(signals)? else { continue }
+                return by_signal(signal)
+            }
+            if event.token == INPUT { p.input.ready = event.readable || event.hangup }
+            if event.token == OUTPUT { p.output.ready = true }
+            if event.token == ERRORS { p.errors.ready = true }
+            if event.token == CORE && event.readable && p.takes_output() && !p.core.fill() {
+                p.gone = true
+            }
+        }
+        if p.input.ready || p.input.always { p.take() }
+    }
+}
+
+pub fn by_signal(signal: std.sys.Signal) -> u8 {
+    BY_SIGNAL
+        + match signal {
+            .Hup => 1,
+            .Int => 2,
+            .Quit => 3,
+            _ => 15,
+        }
+}
+
+priv fn cut_off() -> bc.api.StreamEnd {
+    bc.api.StreamEnd {
+        error: .Some(
+            bc.api.refuse("lost", "${bc.link.GONE}; it ran until now, look at what it did"),
+        ),
+    }
+}
+
+fn Pipe.takes_input(p: Pipe) -> bool {
+    p.input.open && !p.mute && p.core.backlog() < MAX_UNSENT && p.end is .None
+}
+
+fn Pipe.takes_output(p: Pipe) -> bool {
+    p.output.bytes.len() < MAX_UNSENT && p.errors.bytes.len() < MAX_UNSENT && p.end is .None
+}
+
+/// Moves what can move. Gives the exit code once all is over.
+fn Pipe.settle(
+    mut p: Pipe,
+) -> Option<
+    u8,
+> needs { std.sys.Net, std.sys.Poll, std.os.Libc } fails { std.sys.IoError, bc.api.Refusal } {
+    loop {
+        p.hear()?
+        let full = !p.takes_output()
+        if !p.output.write()? { return .Some(BY_SIGNAL + SIGPIPE) }
+        let _ = p.errors.write() ?? false
+        if !full || !p.takes_output() { break }
+    }
+    if p.end is .Some(end) && p.output.bytes.is_empty() && p.errors.bytes.is_empty() {
+        if end.error is .Some(why) { fail why.clone() }
+        if end.code is .Some(code) { return .Some(code.to_u8()) }
+        if end.signal is .Some(n) { return .Some(BY_SIGNAL + n.to_u8()) }
+        fail bc.api.refuse("lost", "the other machine did not say how it ended")
+    }
+    if !p.mute && !p.core.flush() {
+        p.mute = true
+        p.core.took(p.core.backlog())
+    }
+    let more = p.takes_output() && !p.gone
+    let left = p.core.backlog() > 0
+    p.core.watch(
+        mut p.poller,
+        CORE,
+        mut p.link,
+        bc.conn.Watch { read: more, write: left, hangup: false },
+    )?
+    let input = bc.conn.Watch { read: p.takes_input(), ..bc.conn.IDLE }
+    p.input.want(mut p.poller, input)
+    let output = bc.conn.Watch { write: !p.output.bytes.is_empty(), ..bc.conn.IDLE }
+    p.output.want(mut p.poller, output)
+    let errors = bc.conn.Watch { write: !p.errors.bytes.is_empty(), ..bc.conn.IDLE }
+    p.errors.want(mut p.poller, errors)
+    .None
+}
+
+/// Sorts what the core has sent.
+fn Pipe.hear(mut p: Pipe) fails { bc.api.Refusal } {
+    let at: u64 = 0
+    while p.takes_output() {
+        let next = next_frame(p.core.rx, at)?
+        let .Some(head) = next else { break }
+        at = head.to
+        let bytes = p.core.rx.view_range(head.from, head.to)
+        match (head.channel, head.kind) {
+            (bc.wire.STREAM, bc.wire.DATA) => if p.output.open { p.output.bytes.push_bytes(bytes) },
+            (bc.wire.STDERR, bc.wire.DATA) => if p.errors.open { p.errors.bytes.push_bytes(bytes) },
+            (bc.wire.CONTROL, bc.wire.CLOSE) => { p.end = .Some(end_of(bytes)?) },
+            _ => {},
+        }
+    }
+    p.core.rx.consume(at)
+    if p.gone && p.takes_output() { p.end = .Some(cut_off()) }
+}
+
+pub fn next_frame(rx: std.bytes.Bytes, at: u64) -> Option<bc.frame.Head> fails { bc.api.Refusal } {
+    bc.frame.next(rx, at) catch {
+        bc.frame.TooLong { .. } => fail bc.api.refuse("unavailable", "the core sent a bad frame"),
+    }
+}
+
+pub fn end_of(bytes: [u8]) -> bc.api.StreamEnd fails { bc.api.Refusal } {
+    std.json.decode_bytes<bc.api.StreamEnd>(bytes) catch {
+        std.json.Bad { .. } => fail bc.api.refuse("unavailable", "the core sent a bad frame"),
+    }
+}
+
+/// Reads stdin once.
+fn Pipe.take(mut p: Pipe) needs { std.sys.Fs } {
+    p.input.ready = false
+    if !p.takes_input() { return }
+    let fd = std.os.from_raw(p.input.fd)
+    let n = std.sys.Fs.read_some(fd, mut p.input.bytes) catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => {
+            let _ = std.os.into_raw(move fd)
+            return
+        },
+        std.sys.IoError { .. } => 0,
+    }
+    let _ = std.os.into_raw(move fd)
+    if n == 0 { p.input.open = false }
+    push(mut p.core.tx, mut p.input.bytes, n == 0)
+}
+
+/// Puts `from` in frames of the stream; with `over` nothing more comes.
+pub fn push(mut out: std.bytes.Bytes, mut from: std.bytes.Bytes, over: bool) {
+    while !from.is_empty() {
+        let n = std.num.min(from.len(), bc.wire.MAX_PIECE)
+        bc.frame.push(mut out, bc.wire.STREAM, bc.wire.DATA, from.view_range(0, n))
+        from.consume(n)
+    }
+    if over { bc.frame.push(mut out, bc.wire.STREAM, bc.wire.CLOSE, []) }
+}

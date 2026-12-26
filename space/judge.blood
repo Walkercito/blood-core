@@ -1,0 +1,103 @@
+/// Which entries count. The rule: every removal counts, judged only by its own past, so a later entry never undoes it.
+/// Any other entry is void when a removal of its author stands beside it, neither before nor after, and when the author
+/// was an admin only through void entries. The answer depends on the set of entries, never on the order they came in.
+namespace bc.space
+
+/// All that comes before some point of a log, and which of it is void from there. What is void in a part of the log is
+/// void in the whole, so a view grows from the views of its parents, and a log costs no more than its length.
+struct View { seen: std.BitSet, void: std.BitSet }
+
+fn View.counts(v: View, i: u64) -> bool { v.seen.get(i) && !v.void.get(i) }
+
+/// Up to these entries, with them.
+fn Log.view(l: Log, tips: [u64]) -> View {
+    let v = View { seen: std.BitSet.new(), void: std.BitSet.new() }
+    for i in tips {
+        v.seen.union_with(l.views[i].seen)
+        v.seen.set(i)
+        v.void.union_with(l.views[i].void)
+    }
+    if tips.len() > 1 { l.settle(mut v, tips) }
+    v
+}
+
+/// Only where branches meet can a removal come to stand beside an entry, or an entry be void that one branch still
+/// counted. Everything that rests on such an entry has a higher index.
+priv fn Log.settle(l: Log, mut v: View, tips: [u64]) {
+    for r in l.ousters { if v.seen.get(r) { v.void.union_with(l.beside[r]) } }
+    v.void.intersection_with(v.seen)
+    let news = std.BitSet.new()
+    for t in tips {
+        let mine = v.void.intersection(l.views[t].seen)
+        mine.difference_with(l.views[t].void)
+        news.union_with(mine)
+        if v.void.get(t) { news.set(t) }
+    }
+    let .Some(first) = news.first_set() else { return }
+    let shaken = std.BitSet.new()
+    for i in first..l.len() {
+        if !v.seen.get(i) || l.entries[i].act.is_removal() || l.by[i] == NOBODY { continue }
+        if !v.void.get(i) {
+            if !shaken.get(l.by[i]) || l.leads(l.people[l.by[i]], l.views[i].seen, v.void) {
+                continue
+            }
+            v.void.set(i)
+        } else if !news.get(i) { continue }
+        match l.entries[i].act {
+            .Add { key, .. } => if l.who(key) is .Some(p) { shaken.set(p) },
+            .Admin { key } => if l.who(key) is .Some(p) { shaken.set(p) },
+            _ => {},
+        }
+    }
+}
+
+/// Is this key an admin, for one who sees only this?
+fn Log.commands(l: Log, key: bc.key.Key, v: View) -> bool {
+    let .Some(p) = l.who(key) else { return false }
+    l.leads(l.people[p], v.seen, v.void)
+}
+
+fn Log.leads(l: Log, p: Person, seen: std.BitSet, void: std.BitSet) -> bool {
+    belongs(p, seen, void) && l.is_on(p.admin, seen, void)
+}
+
+/// A revoked key never comes back, not even with a new `Add`: whoever stole it still has it.
+fn belongs(p: Person, seen: std.BitSet, void: std.BitSet) -> bool {
+    !p.revokes.any(|r| seen.get(r)) && p.adds.any(|a| seen.get(a) && !void.get(a))
+}
+
+fn Log.is_on(l: Log, t: Thing, seen: std.BitSet, void: std.BitSet) -> bool {
+    let off = t.off.intersection(seen)
+    let i = t.on.len()
+    while i > 0 {
+        i -= 1
+        let on = t.on[i]
+        if seen.get(on) && !void.get(on) && off.is_subset(l.views[on].seen) { return true }
+    }
+    false
+}
+
+/// The entries that turn this on and are newer than every removal in sight. Some can be void.
+fn Log.kept(l: Log, t: Thing, v: View) -> Vec<u64> {
+    let off = t.off.intersection(v.seen)
+    let out = t.on.clone()
+    out.retain(|i| v.seen.get(i) && off.is_subset(l.views[i].seen))
+    out
+}
+
+/// The valid ones of these entries that no other valid one replaces. More than one: written side by side.
+fn Log.last(l: Log, v: View, writes: [u64]) -> Vec<u64> {
+    let out = l.limits(v, writes)
+    out.retain(|i| v.counts(i))
+    out
+}
+
+/// The same with the void ones. For what an entry can narrow the lowest of these holds, so that a removal, which only
+/// makes more entries void, never gives anyone more than before.
+fn Log.limits(l: Log, v: View, writes: [u64]) -> Vec<u64> {
+    let replaced = std.BitSet.new()
+    for i in writes { if v.counts(i) { replaced.union_with(l.views[i].seen) } }
+    let out: Vec<u64> = []
+    for i in writes { if v.seen.get(i) && !replaced.get(i) { out.push(i) } }
+    out
+}

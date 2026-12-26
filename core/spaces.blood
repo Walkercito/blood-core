@@ -1,0 +1,374 @@
+namespace bc.core
+
+/// Lines that one connection of a member may have open here. A core needs one.
+const MAX_WIRES: u64 = 4
+
+/// The address and port of a space, as text, in its folder.
+const BIND: str = "bind"
+const MAX_BIND: u64 = 64
+
+/// How long until a member that is being called is asked for again, should no word of the call come.
+const CALL_AGAIN_NS: u64 = 10000000000
+
+/// One space that this core is in, with its connections.
+linear struct Room {
+    /// Numbers are not used again, so an old `Origin` cannot mean a new space. The poller knows it by the same number.
+    n: u64,
+    /// Its folder.
+    dir: str,
+    node: bc.net.Node,
+    watch: bc.conn.Watch,
+    /// `Node.version` when the machines were last compared with the members.
+    seen: u64,
+    /// When the space ends, after this core asked to leave it. 0: an admin has not written it down yet.
+    leaving: Option<u64>,
+    /// Why the last try to join failed, as `Node` says it. It counts only while this core is joining.
+    not_in: Option<str>,
+    /// As last told in an event.
+    behind: bool,
+    asked: Vec<Asked>,
+    /// The relays of `Node.shunned_relays` that the log names already.
+    shunned: Vec<str>,
+}
+
+priv fn fresh_room(
+    n: u64,
+    dir: str,
+    move node: bc.net.Node,
+) -> Room needs { std.sys.Env, std.os.Libc } {
+    node.set_proxy(proxy())
+    Room {
+        n,
+        dir: dir.clone(),
+        node: move node,
+        watch: bc.conn.IDLE,
+        seen: 0,
+        leaving: .None,
+        not_in: .None,
+        behind: false,
+        asked: [],
+        shunned: [],
+    }
+}
+
+/// A line inside a connection of a space. It stands where other clients have a descriptor.
+@derive(Copy)
+struct Wire {
+    from: Origin,
+    stream: i64,
+    /// More can be read now. No event comes again for what was left.
+    more: bool,
+}
+
+/// Opens every space that this core is in. One that does not open is named on the log, and the core starts without it.
+priv fn open_rooms(
+    mut c: Core,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.os.Libc, bc.native.Quic, std.sys.Env } {
+    let all = spaces(c.shelf.dir)
+    for entry in std.sys.Fs.list(all) ?? [] {
+        let dir = "${all}/${entry.name}"
+        open_room(mut c, dir) catch {
+            bc.space.Refusal { code, message } => {
+                std.os.eprint("bc: the space in ${dir} stays closed (${code}): ${message}\n") ?? ()
+            },
+        }
+    }
+    note_members(mut c)
+}
+
+priv fn open_room(
+    mut c: Core,
+    dir: str,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, bc.native.Quic, std.os.Libc, std.sys.Env } fails { bc.space.Refusal } {
+    let Some(at) = bound(dir) else {
+        fail bc.space.refuse("damaged", "${dir}/${BIND} names no address")
+    }
+    let node = bc.net.Node.open(dir, at, std.sys.Clock.now(), wall_ns())?
+    c.rooms.push_linear(fresh_room(c.next_client, dir, move node))
+    c.next_client += 1
+}
+
+priv fn bound(dir: str) -> Option<std.sys.SocketAddr> needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read_regular_bounded_nofollow("${dir}/${BIND}", MAX_BIND) catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    let at = std.sys.SocketAddr.parse(
+        std.text.trim(std.text.from_utf8_lossy(raw.view_of())),
+    ) catch { std.Malformed { .. } => return .None }
+    .Some(at)
+}
+
+priv fn wall_ns() -> u64 needs { std.sys.Clock } { std.sys.Clock.wall().ns.to_u64() }
+
+priv fn close_rooms(
+    move rooms: Vec<Room>,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, bc.native.Quic } {
+    let now = std.sys.Clock.now()
+    for one in move rooms {
+        let Room { node, .. } = move one
+        bc.net.Node.shut(move node, now)
+    }
+}
+
+priv fn room_at(c: Core, n: u64) -> Option<u64> {
+    for r in 0..c.rooms.len() { if c.rooms[r].n == n { return .Some(r) } }
+    .None
+}
+
+/// One turn of every space, before the core does anything else: rights that fell are gone before a call is served.
+priv fn turn_rooms(
+    mut c: Core,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.ProcSys, std.os.Libc, bc.native.Quic, std.sys.Env } {
+    if !c.entered && c.welcomed {
+        c.entered = true
+        open_rooms(mut c)
+        for m in 0..c.links.machines.len() {
+            if c.links.machines[m].known.member is .Some(_) && c.links.machines[m].known.dials() {
+                begin(mut c, m)
+            }
+        }
+    }
+    if c.rooms.is_empty() { return }
+    let now = std.sys.Clock.now()
+    let wall = wall_ns()
+    for r in 0..c.rooms.len() {
+        for one in c.rooms[r].node.step(now, wall) { hear_room(mut c, r, one, now) }
+        let behind = c.rooms[r].node.is_clock_behind(wall)
+        if behind && !c.rooms[r].behind { tell_room(mut c, r, "clock", .None, .None) }
+        c.rooms[r].behind = behind
+    }
+    end_left(mut c, now)
+    note_members(mut c)
+}
+
+priv fn hear_room(
+    mut c: Core,
+    r: u64,
+    one: bc.net.News,
+    now: u64,
+) needs { std.sys.Net, std.sys.Clock, std.sys.ProcSys, bc.native.Quic, std.sys.Fs } {
+    let room = c.rooms[r].n
+    match one {
+        .Line { id, stream, fresh, read, .. } => {
+            let from = Origin { room, link: id }
+            if fresh { take_wire(mut c, r, Wire { from, stream, more: true }) } else if read {
+                for i in 0..c.clients.len() {
+                    if c.clients[i].wire is .Some(w) {
+                        if w.from == from && w.stream == stream {
+                            c.clients[i].wire = .Some(Wire { more: true, ..w })
+                        }
+                    }
+                }
+            }
+        },
+        .Up { caller, .. } => {
+            for m in 0..c.links.machines.len() {
+                if !c.links.machines[m].waits_for(caller.key) { continue }
+                c.links.machines[m].retry_at = .Some(now)
+            }
+        },
+        .Unreachable { key, why } => {
+            for m in 0..c.links.machines.len() {
+                if !c.links.machines[m].waits_for(key) { continue }
+                failed(mut c, m, unreached(c.links.machines[m].known.name, why), now)
+            }
+            if c.rooms[r].node.home() is .None {
+                c.rooms[r].not_in = .Some(bc.api.clip(bc.api.clean(why), MAX_NAME))
+                tell_room(mut c, r, "unreachable", .Some(why.clone()), .None)
+            }
+        },
+        .Down { id, why, .. } => { lose_wires(mut c, Origin { room, link: id }, why) },
+        .Level { id, level } => {
+            let from = Origin { room, link: id }
+            if level.cmp(.Full) == .Less { cut_member(mut c, from) }
+            if level == .Nothing { lose_wires(mut c, from, "no_right") }
+        },
+        .Ready => tell_room(mut c, r, "joined", .None, .None),
+        .Out { why } => tell_room(mut c, r, "out", .Some(why.clone()), .None),
+        .Outgrown { why, .. } => tell_room(mut c, r, "outgrown", .Some(why.message.clone()), .None),
+        .Recovered { change, .. } => {
+            tell_room(mut c, r, "recovered", .None, .Some(change_shown(change)))
+        },
+        _ => {},
+    }
+}
+
+/// This core opens the line, and it is not there yet.
+fn Machine.waits_for(m: Machine, key: bc.key.Key) -> bool {
+    let .Some(place) = m.known.member else { return false }
+    m.known.dials() && m.line == 0 && place.key == std.enc.hex_str(key.raw)
+}
+
+priv fn unreached(name: str, why: str) -> bc.api.Refusal {
+    if bc.net.step_after(why) is .Some(_) {
+        let words = if why == "twice" { "it still holds the line from before" } else {
+            std.text.replace(why, "_", " ")
+        }
+        return in_words(why, "no line to ${name}: ${words}")
+    }
+    bc.api.advise(
+        "unreachable",
+        "no line to ${name}: ${bc.api.clip(bc.api.clean(why), MAX_NAME)}",
+        "check that its bc runs and that its network is up",
+    )
+}
+
+/// A member opened a line to this core.
+priv fn take_wire(mut c: Core, r: u64, wire: Wire) needs { bc.native.Quic } {
+    let open: u64 = 0
+    for one in c.clients { if one.side.member() == .Some(wire.from) { open += 1 } }
+    if open >= MAX_WIRES || c.stopping {
+        c.rooms[r].node.link.drop(wire.from.link, wire.stream, bc.quic.CODE_BUSY)
+        return
+    }
+    admit(mut c, bc.conn.Conn.carried(), .Member(wire.from), .Some(wire))
+}
+
+/// The connection `from` is over, or gives nothing any more.
+priv fn lose_wires(mut c: Core, from: Origin, why: str) {
+    for i in 0..c.clients.len() {
+        let .Some(wire) = c.clients[i].wire else { continue }
+        if wire.from != from { continue }
+        c.clients[i].gone = true
+        for m in 0..c.links.machines.len() {
+            if c.links.machines[m].line != c.clients[i].id || c.links.machines[m].fault is .Some(_) {
+                continue
+            }
+            c.links.machines[m].fault = .Some(unreached(c.links.machines[m].known.name, why))
+        }
+    }
+}
+
+/// Ends what runs or streams here for a member that has no longer the right to everything.
+priv fn cut_member(mut c: Core, from: Origin) needs { std.sys.Net, std.sys.ProcSys, std.sys.Fs } {
+    let why = bc.api.refuse(
+        "denied",
+        "the right to this was taken away; it was stopped, and ran until now: look at what it did",
+    )
+    if way_back(c, from) is .Some(hint) { why.hint = .Some(hint) }
+    let cut: Vec<(u64, str)> = []
+    for i in 0..c.clients.len() {
+        if c.clients[i].side.member() != .Some(from) { continue }
+        let id = c.clients[i].id
+        for j in c.jobs { if j.client == id { cut.push((id, j.request.clone())) } }
+        for a in c.asks { if a.client == id { cut.push((id, a.request.clone())) } }
+        for n in 0..c.viewers.len() {
+            if c.viewers[n].pipe.client != id || c.viewers[n].ending is .Some(_) { continue }
+            c.viewers[n].paint = false
+            c.viewers[n].ending = .Some(
+                std.json.encode(
+                    bc.api.Ending { reason: "denied", message: .Some(why.message.clone()) },
+                ),
+            )
+        }
+        end_transfers_of(mut c, id)
+        cut_clerks(mut c, id, why.hint ?? "")
+        for k in 0..c.flows.len() { if c.flows[k].client == id { cut_flow(mut c, k, why) } }
+    }
+    for (client, request) in cut {
+        drop_jobs(mut c, client, .Some(request.clone()))
+        reply_to(mut c, client, request, refusal_line(request, why))
+    }
+}
+
+/// Takes what a line brought, a piece in a step. What stays there holds the sender back.
+priv fn hear_wires(
+    mut c: Core,
+) needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Fs, std.os.Libc, std.sys.ProcSys, bc.native.Quic, std.sys.Random } {
+    if c.rooms.is_empty() { return }
+    for i in 0..c.clients.len() {
+        let .Some(wire) = c.clients[i].wire else { continue }
+        if !c.clients[i].listens() { continue }
+        let .Some(r) = room_at(c, wire.from.room) else {
+            c.clients[i].gone = true
+            continue
+        }
+        let had = c.clients[i].conn.rx.len()
+        let got = c.rooms[r].node.link.recv(
+            wire.from.link,
+            wire.stream,
+            mut c.clients[i].conn.rx,
+            bc.conn.READ_CHUNK,
+        )
+        let more = c.clients[i].conn.rx.len() - had == bc.conn.READ_CHUNK
+        c.clients[i].wire = .Some(Wire { more, ..wire })
+        heard(mut c, i, got == .More)
+    }
+}
+
+/// There is something to read on its line, and room for it.
+fn Client.listens(one: Client) -> bool {
+    let .Some(wire) = one.wire else { return false }
+    wire.more && !one.closed && !one.gone && !one.held && roomy(one)
+}
+
+/// Gives the connection what it takes now. False when the line is over.
+priv fn send_wire(mut c: Core, i: u64, wire: Wire) -> bool needs { bc.native.Quic } {
+    if c.clients[i].conn.backlog() == 0 { return true }
+    let .Some(r) = room_at(c, wire.from.room) else { return false }
+    let .Some(n) = c.rooms[r].node.link.send(
+        wire.from.link,
+        wire.stream,
+        c.clients[i].conn.rest(),
+    ) else { return false }
+    c.clients[i].conn.took(n)
+    true
+}
+
+/// What the connection already took still goes out.
+priv fn drop_wire(mut c: Core, wire: Wire) needs { bc.native.Quic } {
+    let .Some(r) = room_at(c, wire.from.room) else { return }
+    c.rooms[r].node.link.finish(wire.from.link, wire.stream)
+    c.rooms[r].node.link.drop(wire.from.link, wire.stream, bc.quic.CODE_DONE)
+}
+
+priv fn settle_rooms(
+    mut c: Core,
+) needs { std.sys.Poll, std.sys.Clock, bc.native.Quic } fails { std.sys.IoError } {
+    for r in 0..c.rooms.len() {
+        c.rooms[r].node.link.flush(std.sys.Clock.now())
+        let have = c.rooms[r].watch
+        bc.conn.watch(
+            mut c.poller,
+            c.rooms[r].node.link.fd(),
+            std.sys.Token { raw: c.rooms[r].n },
+            mut have,
+            bc.conn.Watch { read: true, ..bc.conn.IDLE },
+        )?
+        c.rooms[r].watch = have
+    }
+}
+
+/// Packets came for the space with this number.
+priv fn attend_room(mut c: Core, n: u64) -> bool needs { std.sys.Clock, bc.native.Quic } {
+    let .Some(r) = room_at(c, n) else { return false }
+    c.rooms[r].node.link.readable(std.sys.Clock.now())
+    true
+}
+
+priv fn rooms_next(c: Core, first: Option<u64>, now: u64) -> Option<u64> {
+    let at = first
+    for r in 0..c.rooms.len() {
+        at = bc.conn.sooner(at, c.rooms[r].node.deadline(now))
+        for a in c.rooms[r].asked { at = bc.conn.sooner(at, a.again) }
+    }
+    at
+}
+
+priv fn tell_room(
+    mut c: Core,
+    r: u64,
+    what: str,
+    why: Option<str>,
+    change: Option<bc.api.NetworkChange>,
+) needs { std.sys.Clock } {
+    publish_network(
+        mut c,
+        bc.api.NetworkNews {
+            space: c.rooms[r].called(),
+            what: what.clone(),
+            why: why.clone(),
+            change: change.clone(),
+        },
+    )
+}

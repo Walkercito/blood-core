@@ -1,0 +1,307 @@
+namespace bc.session
+
+/// The variables that belong to a session and not to the person who starts it: where it has its files, how it is
+/// reached, and how long a test lets it wait. Another environment does not change them.
+pub const PLACES: Vec<str> = [
+    "BC_SESSION",
+    "BC_SOCKET",
+    "HOME",
+    "XDG_RUNTIME_DIR",
+    "XDG_STATE_HOME",
+    "XDG_CONFIG_HOME",
+    bc.local.TRANSPORT,
+    "BC_SETTLE_MS",
+    "BC_READY_MS",
+    "BC_QUIET_MS",
+    "BC_DRAFT_MS",
+    "BC_STARTED_MS",
+    "BC_HEARTBEAT_MS",
+    "BC_FOREGROUND_MS",
+    "BC_IMAGE_ANSWER_MS",
+    "BC_TEST_ISOLATED",
+]
+
+const DEFAULT: str = "default"
+const MAX_NAME: u64 = 40
+const MAX_TEMPLATE_NAME: u64 = 200
+
+/// What Linux allows for the path of a socket, without its end.
+pub const MAX_SOCKET: u64 = 107
+
+/// `std.sys.Unix.listen_with_mode` first binds at `<folder>/.bs<8 letters>/s`, which has to fit too.
+const STAGED: u64 = 14
+
+const CORE: str = "core.sock"
+pub const HOLDER: str = "holder.sock"
+const LOCK: str = "core.lock"
+
+/// Only the owner may enter: whoever reaches a socket can run programs.
+pub const PRIVATE: u32 = 448
+
+/// 0600.
+pub const PRIVATE_FILE: u32 = 384
+
+/// The rights of others to change what is in a folder.
+const OTHERS_WRITE: u32 = 18
+
+/// The rights of everybody but the owner.
+pub const OTHERS: u32 = 63
+
+/// Stays in a state folder that others could enter, until a core has read it: closing the folder must not hide that.
+const OPENED: str = "was-open"
+
+/// Where one core keeps its sockets and, in the directory `state`, its records. `BC_SESSION` names an isolated core.
+/// Two locks, because two cores can differ in either: `lock` guards the sockets and `owner` the records.
+pub struct Session {
+    name: str,
+    run: str,
+    core: str,
+    holder: str,
+    lock: str,
+    owner: str,
+    state: str,
+    log: str,
+    config: str,
+}
+
+@derive(Eq, Show)
+pub struct BadSession { why: str, next: str }
+
+pub fn Session.open() -> Session needs { std.sys.Env, std.sys.Fs, std.os.Libc } fails { std.sys.IoError, BadSession } {
+    let name = std.text.trim(std.sys.Env.var_non_empty("BC_SESSION") ?? "")
+    Session.named(if name.is_empty() { DEFAULT } else { name })?
+}
+
+/// The environment in which this is the session, whatever the caller's says: a core that starts there serves it too.
+/// A session has a valid name, so `set` takes it.
+pub fn Session.chosen(s: Session) -> std.sys.EnvPatch {
+    let patch = std.sys.EnvPatch.new().unset("BC_SOCKET")
+    patch.set("BC_SESSION", s.name) ?? std.sys.EnvPatch.new()
+}
+
+pub fn Session.named(
+    name: str,
+) -> Session needs { std.sys.Env, std.sys.Fs, std.os.Libc } fails { std.sys.IoError, BadSession } {
+    if name.len() > MAX_NAME {
+        fail BadSession {
+            why: "the name in BC_SESSION is too long: ${name.len()} letters, and ${MAX_NAME} are allowed",
+            next: "use a shorter BC_SESSION",
+        }
+    }
+    if !valid(name) {
+        fail BadSession {
+            why: "BC_SESSION ${name} is not a name of letters, digits, - or _",
+            next: "correct BC_SESSION",
+        }
+    }
+    let home = std.sys.Env.var_non_empty("HOME") ?? "/"
+    let state_home = state_home()
+    let config_home = std.sys.Env.var_non_empty("XDG_CONFIG_HOME") ?? "${home}/.config"
+    let run_home = std.sys.Env.var_non_empty("XDG_RUNTIME_DIR") ?? state_home.clone()
+    let run = "${run_home}/blood-core/${name}"
+    let state = "${state_home}/blood-core/${name}"
+    for home in [run_home, state_home] {
+        std.sys.Fs.make_dir_all(home)?
+        private_dir("${home}/blood-core")?
+    }
+    note_open(state)?
+    private_dir(state)?
+    private_dir(run)?
+    placed(
+        Session {
+            name: name.clone(),
+            run: run.clone(),
+            core: "",
+            holder: "",
+            lock: "",
+            owner: "${state}/owner.lock",
+            state: state.clone(),
+            log: "${state}/core.log",
+            config: "${config_home}/blood-core",
+        },
+        "${run}/${CORE}",
+    )?
+}
+
+/// The same session with its core at `socket`, and with what belongs beside that.
+pub fn Session.at(
+    s: Session,
+    socket: str,
+) -> Session needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, BadSession } {
+    if !socket.starts_with("/") || socket.ends_with("/") || socket.contains("\n")
+        || socket.contains("\0") {
+        fail BadSession {
+            why: "the socket ${socket} is not a whole path of a file",
+            next: "correct BC_SOCKET, or socket in ${s.config}/config.toml: /a/folder/core.sock",
+        }
+    }
+    let out = placed(s.clone(), socket)?
+    let dir = std.path.parent(socket) ?? "/"
+    if !std.sys.Fs.exists(dir)? {
+        std.sys.Fs.make_dir_all(std.path.parent(dir) ?? "/")?
+        private_dir(dir)?
+    }
+    let fd = std.sys.Fs.open(dir, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let found = fd.fstat() catch { std.os.Errno { code } => fail std.sys.io_of(code, dir) }
+    if std.os.current_euid() == .Some(std.sys.stat_uid(found))
+        && std.sys.Fs.stat_fd(fd)?.mode.to_u32() & OTHERS_WRITE == 0 { return out }
+    fail BadSession {
+        why: "others could take the place of the socket in ${dir}",
+        next: "use a folder that is yours and that only you can change",
+    }
+}
+
+priv fn placed(move s: Session, socket: str) -> Session fails { BadSession } {
+    let out = Session {
+        core: socket.clone(),
+        holder: beside(socket, HOLDER),
+        lock: beside(socket, LOCK),
+        ..s,
+    }
+    let staged = (std.path.parent(socket) ?? "/").len() + STAGED
+    let longest = std.num.max(staged, std.num.max(out.core.len(), out.holder.len()))
+    if longest > MAX_SOCKET {
+        fail BadSession {
+            why: "the socket path of session ${out.name} is too long here: ${longest} bytes, and this system allows ${MAX_SOCKET}",
+            next: "use a shorter BC_SESSION, or set BC_SOCKET to a shorter path",
+        }
+    }
+    out
+}
+
+/// The file `name` that belongs to the core at `socket`. Two sockets with other names can share a folder.
+pub fn beside(socket: str, name: str) -> str {
+    if socket.ends_with("/${CORE}") { return "${std.text.strip_suffix(socket, CORE) ?? ""}${name}" }
+    "${std.text.strip_suffix(socket, ".sock") ?? socket}.${name}"
+}
+
+/// The file of the template `name`, or `.None` if none can have that name.
+pub fn template(config: str, name: str) -> Option<str> {
+    if name.is_empty() || name.len() > MAX_TEMPLATE_NAME || name.contains("/")
+        || name.contains("\0") {
+        return .None
+    }
+    .Some("${config}/templates/${name}.md")
+}
+
+/// The other sessions of this user that have left a folder, whether or not they run.
+pub fn Session.others(s: Session) -> Vec<
+    Session,
+> needs { std.sys.Env, std.sys.Fs, std.os.Libc } fails { std.sys.IoError, BadSession } {
+    let out: Vec<Session> = []
+    for one in std.sys.Fs.list(std.path.parent(s.run) ?? s.run)? {
+        if one.name != s.name && valid(one.name) { out.push(Session.named(one.name)?) }
+    }
+    out
+}
+
+pub fn valid(name: str) -> bool {
+    if name.len() == 0 || name.len() > MAX_NAME { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        let plain = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+            || b == '-' || b == '_'
+        if !plain { return false }
+    }
+    true
+}
+
+/// The mark in the state folder `dir` that says that others could enter it.
+pub fn opened(dir: str) -> str { "${dir}/${OPENED}" }
+
+/// Whether others could enter the state folder `dir` since a core last read it. What cannot be told counts as open.
+pub fn was_open(dir: str) -> bool needs { std.sys.Fs } {
+    let _ = std.sys.Fs.lstat(opened(dir)) catch { e => { return e.kind != .NotFound } }
+    true
+}
+
+/// Leaves the mark before the folder is closed, and again after it: until then others could have removed it.
+priv fn note_open(dir: str) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let found = std.sys.Fs.lstat(dir) catch { e => { return if e.kind != .NotFound { fail e } } }
+    if found.mode.to_u32() & OTHERS == 0 { return }
+    mark(dir) ?? ()
+    private_dir(dir)?
+    mark(dir)?
+}
+
+priv fn mark(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if was_open(dir) { return }
+    std.sys.Fs.close_quiet(
+        std.sys.Fs.open_mode_os(
+            std.path.OsPath.from_str(opened(dir)),
+            .CreateNew,
+            PRIVATE_FILE,
+        )?,
+    )
+}
+
+priv fn private_dir(path: str) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(path)? {
+        std.sys.Fs.create_dir_mode(path, PRIVATE) catch { e => if e.kind != .Exists { fail e } }
+    }
+    close_to_others(std.sys.Fs.open(path, .Read)?, path, PRIVATE)?
+}
+
+/// Opens `path` for its owner only, also when an earlier bc or a loose umask left it open to others.
+pub fn private_file(
+    path: str,
+) -> std.os.Fd from {} needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(
+        std.path.OsPath.from_str(path),
+        .ReadWriteCreate,
+        PRIVATE_FILE,
+    )?
+    guarded(fd, path, PRIVATE_FILE) catch {
+        e => {
+            std.sys.Fs.close_quiet(move fd)
+            fail e
+        },
+    }
+    move fd
+}
+
+/// Puts `bytes` in place of the file as a whole. Nobody else may read it, whatever the umask is. With `sync` it is on the
+/// disk before this returns, also when the power fails; that can take long.
+pub fn replace_private(
+    path: str,
+    bytes: [u8],
+    sync: Option<std.os.SyncMode>,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.AtomicFile.create(path, PRIVATE_FILE)?
+    std.sys.AtomicFile.write_all(file, bytes) catch {
+        e => {
+            std.sys.AtomicFile.abort(move file)
+            fail e
+        },
+    }
+    std.sys.AtomicFile.commit_with(move file, sync)?
+}
+
+priv fn close_to_others(
+    move fd: std.os.Fd,
+    path: str,
+    mode: u32,
+) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    defer std.sys.Fs.close_quiet(move fd)
+    guarded(fd, path, mode)?
+}
+
+/// Only the owner can change a mode, so what belongs to somebody else and is open is refused.
+priv fn guarded(
+    fd: std.os.Fd,
+    path: str,
+    mode: u32,
+) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    if std.sys.Fs.stat_fd(fd)?.mode.to_u32() & OTHERS == 0 { return }
+    std.os.fchmod(fd.borrow().raw_fd(), mode) catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, path),
+    }
+}
+
+/// Where programs of this user keep what must outlive a restart.
+pub fn state_home() -> str needs { std.sys.Env } {
+    std.sys.Env.var_non_empty("XDG_STATE_HOME") ?? {
+        "${std.sys.Env.var_non_empty("HOME") ?? "/"}/.local/state"
+    }
+}

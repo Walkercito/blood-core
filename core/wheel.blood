@@ -1,0 +1,64 @@
+namespace bc.term
+
+/// A cell in pixels, for a program that counts in them before a viewer has told its own.
+const CELL_WIDTH: u16 = 8
+const CELL_HEIGHT: u16 = 16
+
+/// The oldest way to report the mouse knows no column or row above this.
+const FAR_CELL: u64 = 222
+
+/// Whether it is a full-screen program that gets the wheel. Without a mouse the wheel would press its arrow keys.
+pub fn Term.wheels(t: Term) -> bool {
+    let .Some(held) = t.screen else { return false }
+    let screen = held.view()
+    screen.is_alt_screen()
+        && match screen.modes().mouse_tracking {
+            .None | .X10 => false,
+            _ => true,
+        }
+}
+
+/// Whether it holds back a frame that is not finished.
+pub fn Term.drawing(t: Term) -> bool { t.screen is .Some(s) && s.view().modes().sync_output }
+
+/// These steps of the wheel, in the middle of the screen.
+pub fn Term.turn_wheel(t: Term, up: bool, notches: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let .Some(held) = t.screen else { return out }
+    let screen = held.view()
+    let col = std.num.min(screen.cols() / 2, FAR_CELL)
+    let row = std.num.min(screen.rows() / 2, FAR_CELL)
+    let width = CELL_WIDTH
+    let height = CELL_HEIGHT
+    if t.display.cell is .Some(cell) && cell.len() == 2 {
+        width = cell[0]
+        height = cell[1]
+    }
+    let one = screen.encode_mouse(
+        vt.MouseEvent {
+            button: if up { .WheelUp } else { .WheelDown },
+            col,
+            row,
+            px_x: col.to_u32() * width.to_u32(),
+            px_y: row.to_u32() * height.to_u32(),
+        },
+    )
+    for _ in 0..notches { out.push_bytes(one.view_of()) }
+    out
+}
+
+pub fn Term.page(mut t: Term) -> bc.stitch.Page {
+    t.draw()
+    let rows: Vec<bc.stitch.Row> = []
+    let .Some(held) = t.screen else { return bc.stitch.Page.of(rows) }
+    let screen = held.view()
+    for i in 0..screen.rows() {
+        rows.push(
+            bc.stitch.Row {
+                text: screen.row_text(i),
+                edge: bc.stitch.Edge.of(screen.cell(i, screen.cols() - 1).codepoint()),
+            },
+        )
+    }
+    bc.stitch.Page.of(rows)
+}

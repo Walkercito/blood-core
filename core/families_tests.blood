@@ -1,0 +1,40 @@
+namespace bc.core
+
+priv fn child(state: str) -> bc.api.Terminal {
+    let t = bc.term.sample().info.clone()
+    t.address = "t7"
+    t.name = .Some("re\x1b[31mviewer")
+    t.state = state.clone()
+    t
+}
+
+priv fn report(state: str, msg: Option<str>, kind: Option<str>) -> bc.api.Report {
+    bc.api.Report {
+        state: state.clone(),
+        title: .None,
+        msg: msg.clone(),
+        app: .None,
+        kind: kind.clone(),
+    }
+}
+
+test "a note says why the child stopped and where to read more" {
+    let t = child("live")
+    t.status = .Some(report("blocked", .None, .Some("permission")))
+    assert note_text(t, "") == "<bc>t7 re[31mviewer is blocked (permission). See: bc read t7</bc>"
+    t.status = .Some(report("error", .Some("rate limited.\nmore"), .None))
+    assert note_text(t, "")
+        == "<bc>t7 re[31mviewer hit an error: rate limited. See: bc read t7</bc>"
+    t.status = .None
+    t.records.insert("ask", report("blocked", .None, .None))
+    assert note_text(t, "") == "<bc>t7 re[31mviewer is blocked (waiting). See: bc read t7</bc>"
+}
+
+test "the note of an ended child carries its last lines only when it never reported" {
+    let t = child("finished")
+    t.exit_code = .Some(3)
+    assert note_text(t, "one\ntwo")
+        == "<bc>t7 re[31mviewer exited (exit 3). Last lines:\none\ntwo\nRead: bc read t7</bc>"
+    t.reported = true
+    assert note_text(t, "one\ntwo") == "<bc>t7 re[31mviewer exited (exit 3). Read: bc read t7</bc>"
+}

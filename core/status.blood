@@ -1,0 +1,111 @@
+namespace bc.term
+
+/// Parts of one program that may have a status of their own; past it the oldest goes.
+const MAX_PARTS: u64 = 256
+const MAX_PROGRESS: u8 = 100
+
+/// Takes in one OSC 7501 report. With an `id` it is about one part of the program, such as a helper, and
+/// never about its turn.
+fn Term.told(mut t: Term, state: vt.ProgramState, fields: [vt.KittyKv], mut news: Vec<News>) {
+    let was = t.info.word()
+    let report = bc.api.Report {
+        state: word(state),
+        title: .None,
+        msg: .None,
+        app: .None,
+        kind: .None,
+    }
+    let id = ""
+    for f in fields {
+        let v = f.value.clone()
+        match f.key {
+            "id" => id = bc.api.clip(v, MAX_FIELD),
+            "title" => report.title = .Some(plain(v)),
+            "msg" => report.msg = .Some(plain(v)),
+            "app" => report.app = .Some(bc.api.clip(v, MAX_FIELD)),
+            "kind" => report.kind = .Some(bc.api.clip(v, MAX_FIELD)),
+            "progress" => report.progress = percent(v),
+            _ => {},
+        }
+    }
+    if id.is_empty() { return t.report(move report, was, mut news) }
+    t.info.reported = true
+    if report.state == "clear" { t.forget_parts(id) } else {
+        t.info.records.insert(id, report)
+        if t.info.records.len() > MAX_PARTS { t.info.records.remove(t.info.records.keys()[0]) }
+    }
+    news.push(.Status(t.info.status.clone(), t.info.word(), t.info.word() != was))
+}
+
+priv fn Term.report(
+    mut t: Term,
+    move report: bc.api.Report,
+    was: Option<str>,
+    mut news: Vec<News>,
+) {
+    let worked = t.info.status is .Some(_) && t.working()
+    let cleared = report.state == "clear"
+    let ends = report.state == "done" || report.state == "blocked" || report.state == "error"
+    let state = report.state.clone()
+    if cleared { t.info.records.clear() }
+    t.info.reported = true
+    t.info.status = if cleared { .None } else { .Some(report) }
+    let moved = t.info.word() != was
+    news.push(.Status(t.info.status.clone(), t.info.word(), moved))
+    let turned = worked && !t.working()
+    if turned {
+        t.info.turn += 1
+        news.push(.Turn(t.info.turn, state))
+    }
+    if (turned || ends) && t.task_over() { news.push(.Task(!turned && !(moved && t.stuck()))) }
+}
+
+/// Removes the part `id` and the parts of that part.
+priv fn Term.forget_parts(mut t: Term, id: str) {
+    for key in t.info.records.keys() {
+        if key == id || key.starts_with("${id}/") { t.info.records.remove(key) }
+    }
+}
+
+priv fn word(s: vt.ProgramState) -> str {
+    match s {
+        .Idle => "idle",
+        .Working => "working",
+        .Done => "done",
+        .Waiting => "blocked",
+        .Failed => "error",
+        .Clear => "clear",
+    }
+}
+
+/// It needs help before it goes on.
+pub fn Term.stuck(t: Term) -> bool { t.info.word() is .Some(s) && (s == "blocked" || s == "error") }
+
+priv fn percent(v: str) -> Option<u8> {
+    if v.is_empty() || v.len() > 3 { return .None }
+    let n: u16 = 0
+    for i in 0..v.len() {
+        if v.byte(i) < '0' || v.byte(i) > '9' { return .None }
+        n = n * 10 + (v.byte(i) - '0').to_u16()
+    }
+    if n > MAX_PROGRESS.to_u16() { .None } else { .Some(n.to_u8()) }
+}
+
+/// Titles and messages travel as base64, which the emulator checks but leaves encoded.
+priv fn plain(v: str) -> str {
+    let kind: std.enc.Base64 = if v.ends_with("=") || v.len() % 4 == 0 { .Standard } else {
+        .StandardNoPad
+    }
+    let bytes = std.Vec.filled<u8>(v.len(), 0)
+    let n = std.enc.base64_decode_into(std.bytes.of_str(v).view_of(), kind, mut bytes) catch {
+        std.Malformed { .. } => { return bc.api.clip(v, MAX_FIELD) },
+    }
+    bytes.truncate(n)
+    bc.api.clip(std.text.from_utf8_lossy(bytes), MAX_FIELD)
+}
+
+/// The status in which it is not to be scrolled: its screen changes, or a person has to look at it.
+pub fn Term.occupied(t: Term) -> Option<str> {
+    let .Some(word) = t.info.word() else { return .None }
+    if word == "working" || t.stuck() { .Some(word) } else { .None }
+}

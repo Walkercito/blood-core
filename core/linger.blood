@@ -1,0 +1,155 @@
+namespace bc.core
+
+/// The client of the programs that the core runs for itself.
+const OWN: u64 = 1
+const LINGER: str = "linger"
+const DELAY: str = "delay"
+
+/// Without a person who answers, loginctl can wait 25 s for the permission.
+const LINGER_LIMIT_NS: u64 = 30000000000
+const DELAY_LIMIT_NS: u64 = 1000000000
+const DELAY_FRESH_NS: u64 = 60000000000
+
+/// systemd writes a delay without end like this.
+const NEVER: str = "18446744073709551615"
+
+/// What happens to the programs of a core when the last login of its user ends.
+@derive(std.Json)
+struct Outlives {
+    /// `.None` when that is not known, or when there is no systemd.
+    keeps_running_after_logout: Option<bool> = .None,
+    logout_linger_user: Option<str> = .None,
+}
+
+@derive(std.Json)
+struct Beat {
+    seq: u64,
+    keeps_running_after_logout: Option<bool> = .None,
+    logout_linger_user: Option<str> = .None,
+}
+
+struct Logout {
+    manager: Option<bc.manager.Manager>,
+    /// The first program has not answered yet.
+    asking: bool,
+    /// systemd said that it ends the programs of a user who left. Only this proves it: another delay for one user
+    /// goes before the common one.
+    ends: bool = false,
+    asked_at: Option<u64> = .None,
+}
+
+/// The first programs of a core: a user who lingers keeps the programs over the last logout, so it asks for that once.
+priv fn first_asks(
+    manager: Option<bc.manager.Manager>,
+) -> Vec<Ask> needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    if manager is .Some(m) && !m.lingers() {
+        return [
+            own(
+                LINGER,
+                [m.tool("loginctl"), "--no-ask-password", "enable-linger", "--", m.user.clone()],
+                LINGER_LIMIT_NS,
+            ),
+        ]
+    }
+    []
+}
+
+priv fn own(
+    request: str,
+    argv: Vec<str>,
+    timeout_ns: u64,
+) -> Ask needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    let env = inherited(std.Map<str, str>.new()).entries().map { pair => "${pair.0}=${pair.1}" }
+    Ask {
+        client: OWN,
+        request: request.clone(),
+        own: Own { argv: argv.clone(), cwd: "/", env },
+        input: .None,
+        timeout_ns,
+    }
+}
+
+/// As it is known now. It asks systemd again in the background when the last answer is old.
+priv fn outlives(
+    mut c: Core,
+) -> Outlives needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Clock } {
+    let .Some(m) = c.logout.manager else { return Outlives {} }
+    let lingers = m.lingers()
+    let now = std.sys.Clock.now()
+    if !lingers && !c.logout.asking
+        && (c.logout.asked_at is .None
+            || c.logout.asked_at is .Some(at) && now >= at + DELAY_FRESH_NS) {
+        c.logout.asked_at = .Some(now)
+        c.asks.push(
+            own(
+                DELAY,
+                [
+                    m.tool("busctl"),
+                    "--timeout=1",
+                    "get-property",
+                    "org.freedesktop.login1",
+                    "/org/freedesktop/login1",
+                    "org.freedesktop.login1.Manager",
+                    "UserStopDelayUSec",
+                ],
+                DELAY_LIMIT_NS,
+            ),
+        )
+    }
+    Outlives {
+        keeps_running_after_logout: if lingers { .Some(true) } else if c.logout.ends {
+            .Some(false)
+        } else { .None },
+        logout_linger_user: .Some(m.user.clone()),
+    }
+}
+
+/// Takes in what a program of the core itself said. `.None` when it did not start or did not succeed.
+priv fn own_done(
+    mut c: Core,
+    request: str,
+    said: Option<str>,
+) needs { std.sys.Clock, std.sys.Fs, std.os.Libc } {
+    if request == SESSION {
+        hear_desktop(mut c, said)
+        return
+    }
+    let .Some(m) = c.logout.manager else { return }
+    if request == DELAY {
+        c.logout.ends = said is .Some(text) && finite(text)
+    } else {
+        c.logout.asking = false
+        let line = if said is .Some(_) {
+            "turned on lingering for ${m.user}, so that programs outlive the last logout"
+        } else {
+            "programs may end with your last logout; `sudo loginctl enable-linger -- ${m.user}` keeps them"
+        }
+        bc.login.note(m.log, line)
+    }
+    let now = std.sys.Clock.now()
+    for s in mut c.subs { s.beat_at = now }
+}
+
+/// What another machine says about itself. The name goes into a command that a person copies.
+priv fn far_outlives(keeps: Option<bool>, user: Option<str>) -> Outlives {
+    Outlives {
+        keeps_running_after_logout: keeps,
+        logout_linger_user: if user is .Some(name) && bc.manager.plain(name) {
+            .Some(name.clone())
+        } else { .None },
+    }
+}
+
+/// Reads `t 10000000`, the answer of busctl.
+priv fn finite(said: str) -> bool {
+    let words = std.text.split_whitespace(said)
+    words.len() == 2 && words[0] == "t" && words[1] != NEVER && is_number(words[1])
+}
+
+priv fn is_number(word: str) -> bool {
+    let _ = std.num.parse_u64(word) catch {
+        std.Malformed { .. } => { return false },
+        std.Overflow { .. } => { return false },
+    }
+    true
+}

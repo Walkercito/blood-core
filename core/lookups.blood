@@ -1,0 +1,100 @@
+namespace bc.core
+
+/// At the same time, for all spaces. They do not count as programs of a client.
+const MAX_LOOKUPS: u64 = 4
+const LOOKUP_NS: u64 = 20000000000
+
+/// A relay that does not answer may have moved.
+const LOOK_AGAIN_NS: u64 = 300000000000
+
+/// After a lookup that found nothing: the network may be down for a moment.
+const LOOK_SOON_NS: u64 = 60000000000
+
+const ONLY_HERE: str = "its address means the computer that asks, or no computer"
+
+/// The host and port that a job looks up, and the space that waits for it.
+struct Question { room: u64, at: str }
+
+/// A name that is not looked up again before `again`.
+struct Asked { at: str, again: u64 }
+
+/// Looks up the relays and the proxy that have a name and that no space reaches now.
+priv fn start_lookups(
+    mut c: Core,
+) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Env, std.os.Libc, std.sys.ProcSys, bc.pidfd.Sys, bc.child.Linux, std.sys.Unix } fails { std.sys.IoError } {
+    let now = std.sys.Clock.now()
+    for r in 0..c.rooms.len() {
+        c.rooms[r].name_shunned()
+        c.rooms[r].asked.retain(|a| a.again > now)
+        for at in c.rooms[r].node.relay_names() {
+            if c.rooms[r].asked.any(|a| a.at == at) { continue }
+            if lookups(c) >= MAX_LOOKUPS { return }
+            c.rooms[r].asked.push(Asked { at: at.clone(), again: now + LOOK_SOON_NS })
+            look_up(mut c, Question { room: c.rooms[r].n, at: at.clone() })?
+        }
+    }
+}
+
+/// Each one once, while the space has it.
+fn Room.name_shunned(mut r: Room) needs { std.os.Libc } {
+    let shunned = r.node.shunned_relays()
+    for at in shunned {
+        if r.shunned.contains(at) { continue }
+        std.os.eprint("bc: the relay ${at} is not used: ${ONLY_HERE}\n") ?? ()
+    }
+    r.shunned = shunned
+}
+
+priv fn lookups(c: Core) -> u64 {
+    let n: u64 = 0
+    for j in c.jobs { if j.question is .Some(_) { n += 1 } }
+    n
+}
+
+priv fn look_up(
+    mut c: Core,
+    question: Question,
+) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Env, std.os.Libc, std.sys.ProcSys, bc.pidfd.Sys, bc.child.Linux, std.sys.Unix } fails { std.sys.IoError } {
+    let env: Vec<str> = []
+    for (k, v) in inherited(std.Map.new()).entries() { env.push("${k}=${v}") }
+    let started = try {
+        Option.Some(
+            bc.child.start(
+                bc.child.NOTHING,
+                [bc.child.SELF, bc.net.HELPER, question.at.clone()],
+                "/",
+                env,
+                .None,
+            )?,
+        )
+    } catch {
+        _ => {
+            std.os.eprint("bc: cannot start the lookup of ${question.at}\n") ?? ()
+            Option<bc.child.Child>.None
+        },
+    }
+    let .Some(child) = move started else { return }
+    take_job(mut c, move child, NOBODY, "", bc.child.SELF, LOOKUP_NS, .Some(question.clone()))?
+}
+
+/// The answer of a lookup. One that found nothing leaves the addresses that are known.
+priv fn hear_lookup(mut c: Core, q: Question, text: str) needs { std.sys.Clock } {
+    let places = bc.net.read_places(text)
+    let .Some(r) = room_at(c, q.room) else { return }
+    if places.is_empty() { return }
+    c.rooms[r].node.resolve(q.at, places)
+    for a in mut c.rooms[r].asked {
+        if a.at == q.at { a.again = std.sys.Clock.now() + LOOK_AGAIN_NS }
+    }
+}
+
+/// The proxy that the environment names. A setting that cannot be used is named on the log without its value, which can hold a
+/// password, and the spaces do without a proxy.
+priv fn proxy() -> Option<bc.net.Proxy> needs { std.sys.Env, std.os.Libc } {
+    bc.net.Proxy.read(std.sys.Env.snapshot()) catch {
+        bc.space.Refusal { code, message } => {
+            std.os.eprint("bc: no proxy for the spaces (${code}): ${message}\n") ?? ()
+            .None
+        },
+    }
+}

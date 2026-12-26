@@ -1,0 +1,372 @@
+namespace bc.login
+
+/// The hidden word of `bc`. With a csh it becomes that shell, as at a login; alone it prints its own variables.
+pub const HELPER: str = "__login"
+
+/// Tells the login shell where this program is.
+pub const SELF: str = "BC_LOGIN"
+const SCRIPT: str = "exec \"$$BC_LOGIN\" __login"
+const BEGIN: str = "\0BC_LOGIN_BEGIN\0"
+const END_NAME: str = "BC_LOGIN_END"
+const END: str = "\0${END_NAME}\0"
+
+/// How long a startup file may take, and how long its programs then have to go.
+const LIMIT_NS: u64 = 5000000000
+const LEAVE_NS: u64 = 1000000000
+const MAX_OUTPUT: u64 = 1048576
+const MAX_ACCOUNTS: u64 = 4194304
+const READ_SIZE: u64 = 65536
+const SYSTEM_PATH: str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+const SYSTEM_TEMP: str = "/tmp"
+const OUT: std.sys.Token = std.sys.Token { raw: 0 }
+const ERR: std.sys.Token = std.sys.Token { raw: 1 }
+const EXIT: std.sys.Token = std.sys.Token { raw: 2 }
+
+/// Who the user is: a login has it before its shell starts.
+const PERSON: Vec<str> = [
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "LC_COLLATE",
+    "LC_MESSAGES",
+    "LC_MONETARY",
+    "LC_NUMERIC",
+    "LC_TIME",
+]
+
+/// Which desktop the user has now. systemd knows it too, when the desktop tells it.
+pub const DESKTOP: Vec<str> = [
+    "DISPLAY",
+    "WAYLAND_DISPLAY",
+    "XAUTHORITY",
+    "DBUS_SESSION_BUS_ADDRESS",
+    "SSH_AUTH_SOCK",
+    "XDG_SESSION_TYPE",
+    "XDG_SESSION_CLASS",
+    "XDG_SESSION_DESKTOP",
+    "XDG_SESSION_ID",
+    "XDG_CURRENT_DESKTOP",
+    "DESKTOP_SESSION",
+]
+
+/// Where an account has what a login must know.
+const ACCOUNT: Vec<(str, u64)> = [("USER", 0), ("LOGNAME", 0), ("SHELL", 6)]
+
+/// A startup file may ask for these, but no program of the core may take that login for its own.
+pub const REMOTE: Vec<str> = ["SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"]
+
+pub struct Unusable { why: str }
+
+/// Whether this process runs in the login shell of a core that is about to start. The variable alone does not say so:
+/// a daemon that a startup file left, and all that it starts, keep it.
+pub fn capturing() -> bool needs { std.sys.Env, std.sys.Fs } {
+    std.sys.Env.var_non_empty(SELF) is .Some(_) && bc.child.guarded(bc.child.DAEMONS)
+}
+
+/// The environment for a core that some command or app needs at once: what this user gets at a login, and not what
+/// that one caller happened to have. Of the caller only the folders of its `PATH` are added, at the end. When the
+/// startup files are of no use the log says why, and the core starts without them.
+pub fn environment(
+    log: str,
+) -> Vec<
+    str,
+> needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.os.Libc, bc.pidfd.Sys, bc.child.Linux, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock } {
+    let caller = own()
+    let lost = bc.variables.unreadable()
+    lost.retain { name => name == "PATH" || known_before(name) }
+    after_login(log, person(caller), caller.lookup("PATH") ?? "", move lost)
+}
+
+/// The environment for a core that somebody starts on purpose in a shell that came over ssh, or `.None`: then it is
+/// that of the shell. Such a shell often has less than a login, because sshd starts it without one for a command.
+/// What it has stays, unless a startup file sets it.
+pub fn over_ssh(
+    log: str,
+) -> Option<
+    Vec<str>,
+> needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.os.Libc, bc.pidfd.Sys, bc.child.Linux, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock } {
+    let caller = own()
+    if caller.contains(bc.child.SCOPE) || !REMOTE.any(|name| caller.contains(name)) {
+        return .None
+    }
+    .Some(after_login(log, caller, "", bc.variables.unreadable()))
+}
+
+priv fn own() -> std.Map<str, str> needs { std.sys.Env } {
+    let env = std.Map<str, str>.new()
+    for (k, v) in std.sys.Env.vars() { env.insert(k.clone(), v.clone()) }
+    env
+}
+
+/// `seed` after the startup files, or as it is when they are of no use.
+priv fn after_login(
+    log: str,
+    seed: std.Map<str, str>,
+    caller_path: str,
+    move lost: Vec<str>,
+) -> Vec<
+    str,
+> needs { std.sys.Process, std.sys.ProcSys, std.os.Libc, bc.pidfd.Sys, bc.child.Linux, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Env } {
+    let shell = seed.lookup("SHELL") ?? "/bin/sh"
+    let found = seed.clone()
+    try {
+        let text = capture(shell, seed)?
+        found = variables(text)?
+        lost.append_move(unreadable_in(text))
+    } catch {
+        Unusable { why } => note(
+            log,
+            "the login shell ${bc.api.inert(shell)} gave no environment: ${why}",
+        ),
+    }
+    if !lost.is_empty() { note(log, bc.variables.left_out(lost)) }
+    let all: Vec<str> = []
+    for (k, v) in merged(found, seed, caller_path).entries() { all.push("${k}=${v}") }
+    all
+}
+
+priv fn known_before(name: str) -> bool {
+    PERSON.contains(name) || REMOTE.contains(name) || bc.session.PLACES.contains(name)
+}
+
+/// What a login knows before any startup file runs.
+priv fn person(caller: std.Map<str, str>) -> std.Map<
+    str,
+    str,
+> needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    let known = std.Map<str, str>.new()
+    for names in [PERSON.clone(), DESKTOP.clone(), REMOTE.clone(), bc.session.PLACES.clone()] {
+        for name in names {
+            if caller.lookup(name) is .Some(v) { known.insert(name.clone(), v.clone()) }
+        }
+    }
+    known.insert("PATH", SYSTEM_PATH.clone())
+    known.insert("TMPDIR", SYSTEM_TEMP.clone())
+    if !["USER", "LOGNAME", "SHELL"].to_vec().all(|k| known.contains(k))
+        && account() is .Some(fields) {
+        for (name, at) in ACCOUNT {
+            if !known.contains(name) && !fields[at].is_empty() {
+                known.insert(name.clone(), fields[at].clone())
+            }
+        }
+    }
+    known
+}
+
+/// The line of this user in the list of accounts.
+pub fn account() -> Option<Vec<str>> needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    let .Some(me) = bc.resume.user() else { return .None }
+    let all = std.sys.Fs.read_regular_bounded("/etc/passwd", MAX_ACCOUNTS) catch {
+        std.sys.IoError { .. } => { return .None },
+    }
+    for line in std.text.split(std.text.from_utf8_lossy(all.view_of()), "\n") {
+        let fields = std.text.split(line, ":")
+        if fields.len() == 7 && fields[2] == "${me}" { return .Some(fields) }
+    }
+    .None
+}
+
+/// `login` as the environment of a core. Where the core lives stays as the caller has it, so that both mean the same.
+pub fn merged(
+    login: std.Map<str, str>,
+    known: std.Map<str, str>,
+    caller_path: str,
+) -> std.Map<str, str> {
+    let env = login.clone()
+    for name in [SELF, bc.core.TOKEN] { env.remove(name) }
+    for name in REMOTE { env.remove(name) }
+    for name in bc.session.PLACES {
+        env.remove(name)
+        if known.lookup(name) is .Some(v) { env.insert(name.clone(), v.clone()) }
+    }
+    let folders: Vec<str> = []
+    for path in [
+        login.lookup("PATH") ?? "",
+        if (login.lookup("PATH") ?? "").is_empty() { SYSTEM_PATH } else { "" },
+        caller_path.clone(),
+    ] {
+        for folder in std.text.split(path, ":") {
+            if !folder.is_empty() && !folders.contains(folder) { folders.push(folder.clone()) }
+        }
+    }
+    env.insert("PATH", std.text.join(folders, ":"))
+    env
+}
+
+/// The variables between the marks in `text`. Startup files may print what they like around them.
+pub fn variables(text: str) -> std.Map<str, str> fails { Unusable } {
+    let nothing = "it did not get as far as to show it"
+    let after = std.text.split_once(text, BEGIN) catch {
+        std.NotFound { .. } => fail Unusable { why: nothing },
+    }
+    let shown = std.text.split_once(after.after, END) catch {
+        std.NotFound { .. } => fail Unusable { why: nothing },
+    }
+    let env = std.Map<str, str>.new()
+    for one in std.text.split(shown.before, "\0") {
+        let pair = std.text.split_once(one, "=") catch { std.NotFound { .. } => { continue } }
+        if !pair.before.is_empty() { env.insert(pair.before.clone(), pair.after.clone()) }
+    }
+    env
+}
+
+/// The names of the variables that `show` could not print. A variable always has a name, so `=` marks them.
+pub fn unreadable_in(text: str) -> Vec<str> {
+    let names: Vec<str> = []
+    let shown = std.text.split_once(text, BEGIN) catch { std.NotFound { .. } => { return names } }
+    for one in std.text.split(shown.after, "\0") {
+        if one == END_NAME { break }
+        if one.starts_with("=") { names.push(one[1..one.len()].clone()) }
+    }
+    names
+}
+
+/// What the login shell printed. Once it has ended nothing of its group is left; a daemon that it put into a session
+/// of its own, as an ssh agent, belongs to the user and stays. The pipes stay open until the shell is
+/// gone: a program that lost its reader would end, and the shell would go on with the next line.
+priv fn capture(
+    shell: str,
+    known: std.Map<str, str>,
+) -> str needs { std.sys.Process, std.sys.ProcSys, std.os.Libc, bc.pidfd.Sys, bc.child.Linux, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Env } fails { Unusable } {
+    try {
+        let me = bc.server.program()?
+        let env: Vec<str> = ["${SELF}=${me}"]
+        for (k, v) in known.entries() { env.push("${k}=${v}") }
+        let child = bc.child.start(
+            bc.child.DAEMONS,
+            login_words(me, shell),
+            known.lookup("HOME") ?? "/",
+            env,
+            .None,
+        )?
+        defer bc.child.Child.close(move child)
+        let poller = std.sys.Poll.open()?
+        defer std.sys.Poll.close(mut poller) ?? ()
+        std.sys.Poll.register_fd(
+            mut poller,
+            child.exit.borrow(),
+            EXIT,
+            std.sys.Interest.of(.Readable),
+        )?
+        let text = std.bytes.Bytes.new()
+        let trouble = listen(mut poller, child, mut text) catch {
+            std.sys.IoError { kind, .. } => Option.Some("${kind}"),
+        }
+        if trouble is .Some(why) {
+            child.stop()
+            for pipe in [child.out.borrow(), child.err.borrow()] {
+                std.sys.Poll.deregister_fd(mut poller, pipe) ?? ()
+            }
+            let events: Vec<std.sys.PollEvent> = []
+            std.sys.Poll.wait(mut poller, mut events, .Some(LEAVE_NS))?
+            fail Unusable { why }
+        }
+        let end = child.ending()
+        if end.status != .Some(0) { fail Unusable { why: ended(end) } }
+        text.into_str_lossy()
+    } catch {
+        std.sys.IoError { kind, path } => fail Unusable { why: "${path}: ${kind}" },
+        std.os.Errno { code } => fail Unusable {
+            why: "it cannot be run: ${std.os.Errno { code }.message()}",
+        },
+        Unusable { why } => fail Unusable { why },
+    }
+}
+
+/// Reads until the shell has ended. `.Some` is the reason to end it.
+priv fn listen(
+    mut poller: std.sys.Poller,
+    child: bc.child.Child,
+    mut text: std.bytes.Bytes,
+) -> Option<str> needs { std.sys.Fs, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    std.sys.Poll.register_fd(mut poller, child.out.borrow(), OUT, std.sys.Interest.of(.Readable))?
+    std.sys.Poll.register_fd(mut poller, child.err.borrow(), ERR, std.sys.Interest.of(.Readable))?
+    let until = std.sys.Clock.now() + LIMIT_NS
+    let noise = std.bytes.Bytes.new()
+    let events: Vec<std.sys.PollEvent> = []
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= until { return .Some("it took longer than ${LIMIT_NS / 1000000000} s") }
+        std.sys.Poll.wait(mut poller, mut events, .Some(until - now))?
+        let done = false
+        for event in events { if event.token == EXIT { done = true } }
+        if !drain(child.out, mut text) {
+            std.sys.Poll.deregister_fd(mut poller, child.out.borrow()) ?? ()
+        }
+        if !drain(child.err, mut noise) {
+            std.sys.Poll.deregister_fd(mut poller, child.err.borrow()) ?? ()
+        }
+        if text.len() + noise.len() > MAX_OUTPUT {
+            return .Some("it printed more than ${MAX_OUTPUT} bytes")
+        }
+        if done { return .None }
+    }
+}
+
+/// Adds what is there to `into`, a little more than the limit at most. False at the end of `fd`.
+priv fn drain(fd: std.os.Fd, mut into: std.bytes.Bytes) -> bool needs { std.sys.Fs } {
+    while into.len() <= MAX_OUTPUT {
+        let more = std.bytes.Bytes.with_capacity(READ_SIZE)
+        let n = std.sys.Fs.read_some(fd, mut more) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => { return true },
+            std.sys.IoError { .. } => 0,
+        }
+        if n == 0 { return false }
+        into.push_bytes(more.view_of())
+    }
+    true
+}
+
+priv fn ended(end: bc.child.Ending) -> str {
+    if end.errno is .Some(code) { return "it cannot be run: ${std.os.Errno { code }.message()}" }
+    match std.sys.wait_exit(end.status ?? 0) {
+        .Code(n) => "it ended with status ${n}",
+        .Signal(n) => "it was ended by signal ${n}",
+        _ => "it ended in a way that the system does not name",
+    }
+}
+
+/// What a line begins with that explains, but never says why a program ended.
+pub const NOTE: str = "bc: note: "
+
+/// Adds a line for the user.
+pub fn note(log: str, line: str) needs { std.sys.Fs, std.os.Libc } {
+    try {
+        let fd = bc.session.private_file(log)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let _ = std.os.Fd.lseek(fd, 0, SEEK_END) ?? 0
+        std.sys.Fs.write_all(fd, std.bytes.of_str("${NOTE}${line}\n").view_of())?
+    } catch { std.sys.IoError { .. } => { return } }
+}
+
+const SEEK_END: i32 = 2
+
+/// The command that runs `shell` as at a login. csh knows one only by its name, so this program has to become it.
+priv fn login_words(me: str, shell: str) -> Vec<str> {
+    if ["csh", "tcsh"].to_vec().contains(bc.launch.file_name(shell)) {
+        return [me.clone(), HELPER, shell.clone()]
+    }
+    [shell.clone(), "-l", "-c", SCRIPT]
+}
+
+/// Becomes the csh at `shell`, under the name that makes it a login shell.
+pub fn become(shell: str) needs { std.sys.Env, std.sys.ProcSys } fails { std.os.Errno } {
+    std.sys.exec_replace(
+        shell,
+        ["-${bc.launch.file_name(shell)}", "-c", SCRIPT],
+        std.sys.Env.snapshot(),
+    )?
+}
+
+/// Prints the variables of this process for `variables`.
+pub fn show() needs { std.sys.Env, std.os.Libc } fails { std.os.Errno } {
+    let text = std.bytes.Bytes.new()
+    text.push_str(BEGIN)
+    for (k, v) in std.sys.Env.vars() { text.push_str("${k}=${v}\0") }
+    for name in bc.variables.unreadable() { text.push_str("=${name}\0") }
+    text.push_str(END)
+    std.os.print(text.into_str_lossy())?
+}

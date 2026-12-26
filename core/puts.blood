@@ -1,0 +1,136 @@
+namespace bc.core
+
+/// Room for a suffix in the 255 bytes that a file system takes.
+const MAX_PUT_NAME: u64 = 200
+const MAX_SAME_NAME: u64 = 1000
+const PUT_FILE: u32 = 384
+
+/// How the name of an unfinished file starts. `plain_name` gives no name with a dot at its start.
+const PART_PREFIX: str = ".bc-put-"
+
+/// Files for the program in a terminal, one folder for each. They go when the record of it goes.
+priv fn puts(dir: str) -> str { "${dir}/files" }
+
+priv fn put_folder(dir: str, id: u32) -> str { "${puts(dir)}/${bc.term.address(id)}" }
+
+priv fn put_file(
+    c: Core,
+    a: bc.ask.Put,
+) -> bc.api.FileDone needs { std.sys.Fs } fails { bc.api.Refusal } {
+    let i = named(c, a.terminal)?
+    let name = put_name(a.name)?
+    let bytes = decoded(a.data, MAX_PIECE)?
+    let part = new_part(c, i, "whole")?
+    errdefer std.sys.Fs.remove(part) ?? ()
+    write_part(part, 0, bytes.view_of())?
+    land(c, i, name, part, bytes.len())?
+}
+
+priv fn put_name(asked: str) -> str fails { bc.api.Refusal } {
+    let name = plain_name(asked)
+    if name.len() > MAX_PUT_NAME {
+        fail bc.api.refuse("invalid_params", "the name has at most ${MAX_PUT_NAME} bytes")
+    }
+    name
+}
+
+/// A new hidden file beside terminal `i`, for bytes that are no file yet.
+priv fn new_part(
+    c: Core,
+    i: u64,
+    id: str,
+) -> str needs { std.sys.Fs } fails { bc.api.Refusal } {
+    if !c.terms[i].live() {
+        fail bc.api.refuse("finished", "${c.terms[i].info.address} has finished")
+    }
+    let folder = put_folder(c.shelf.dir, c.terms[i].id)
+    let part = "${folder}/${PART_PREFIX}${id}"
+    try {
+        for one in [puts(c.shelf.dir), folder] {
+            if !std.sys.Fs.exists(one)? { std.sys.Fs.create_dir_mode(one, bc.session.PRIVATE)? }
+        }
+        create_empty(part)?
+    } catch { e => fail not_kept(e) }
+    part
+}
+
+priv fn create_empty(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, PUT_FILE)?
+    std.sys.Fs.close_quiet(move fd)
+}
+
+priv fn not_kept(e: std.sys.IoError) -> bc.api.Refusal {
+    bc.api.refuse("io", "cannot keep the file: ${e.kind}")
+}
+
+priv fn write_part(
+    part: str,
+    at: u64,
+    bytes: [u8],
+) needs { std.sys.Fs } fails { bc.api.Refusal } {
+    try {
+        let fd = std.sys.Fs.open(part, .WriteOnlyNoFollow)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let done: u64 = 0
+        while done < bytes.len() {
+            done += std.sys.Fs.write_at(fd, at + done, bytes[done..bytes.len()])?
+        }
+    } catch { e => fail not_kept(e) }
+}
+
+/// Gives a whole part its name beside terminal `i`, and never that of another file.
+priv fn land(
+    c: Core,
+    i: u64,
+    name: str,
+    part: str,
+    size: u64,
+) -> bc.api.FileDone needs { std.sys.Fs } fails { bc.api.Refusal } {
+    let folder = put_folder(c.shelf.dir, c.terms[i].id)
+    for n in 1..=MAX_SAME_NAME {
+        let path = "${folder}/${numbered(name, n)}"
+        create_empty(path) catch {
+            std.sys.IoError { kind: .Exists, .. } => { continue },
+            e => fail not_kept(e),
+        }
+        std.sys.Fs.rename(part, path) catch {
+            e => {
+                std.sys.Fs.remove(path) ?? ()
+                fail not_kept(e)
+            },
+        }
+        return bc.api.FileDone { path, bytes: size }
+    }
+    fail bc.api.refuse("unavailable", "${MAX_SAME_NAME} files there already have the name ${name}")
+}
+
+/// Removes the parts that a core left when it ended before they were whole.
+priv fn sweep_parts(folder: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for entry in std.sys.Fs.list(folder)? {
+        if entry.name.starts_with(PART_PREFIX) {
+            std.sys.Fs.remove("${folder}/${entry.name}") ?? ()
+        }
+    }
+}
+
+/// The last part of a path, in letters that need no quotes in a shell. It never starts with a dot or a dash,
+/// so it is no hidden file and no option.
+priv fn plain_name(given: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let from: u64 = 0
+    for i in 0..given.len() { if given.byte(i) == '/' || given.byte(i) == '\\' { from = i + 1 } }
+    for ch in given[from..given.len()].chars() {
+        let plain = ch >= 'a' && ch <= 'z' || ch >= 'A' && ch <= 'Z' || ch >= '0' && ch <= '9'
+            || ch == '.' || ch == '-' || ch == '_'
+        if out.len() == 0 && (ch == '.' || ch == '-') { continue }
+        out.push_byte(if plain { ch.to_u8() } else { '_' })
+    }
+    if out.len() == 0 { "file" } else { out.into_str_lossy() }
+}
+
+/// `shot.png`, then `shot-2.png`.
+priv fn numbered(name: str, n: u64) -> str {
+    if n == 1 { return name.clone() }
+    let dot = std.text.rfind(name, ".") ?? name.len()
+    "${name[0..dot]}-${n}${name[dot..name.len()]}"
+}

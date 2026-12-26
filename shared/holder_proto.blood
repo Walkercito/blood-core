@@ -1,0 +1,86 @@
+namespace bc.holder
+
+/// The core and its holder speak in `bc.frame` frames; a frame's channel is the terminal's number.
+/// Raise this when either side stops understanding the other.
+pub const VERSION: u32 = 2
+
+/// Kinds below 100 go from the core to the holder, the rest come back.
+pub const SPAWN: u8 = 2
+pub const INPUT: u8 = 3
+pub const RESIZE: u8 = 4
+pub const SIGNAL: u8 = 5
+
+/// Forget a terminal, ending its program first if it still runs.
+pub const RELEASE: u8 = 6
+
+/// The core is leaving. `shutdown` ends every program and the holder; otherwise it waits for a new core.
+pub const GOODBYE: u8 = 7
+
+/// Leave what a program prints unread for now, or no longer: the core has enough of it. An older holder does not know it.
+pub const HOLD: u8 = 8
+
+pub const WELCOME: u8 = 101
+
+/// The end of what a terminal printed before this core connected, after a u64 LE count of all it printed.
+/// The count tells a core which of these bytes the core before it already saw.
+pub const TAIL: u8 = 102
+pub const OUTPUT: u8 = 103
+pub const SPAWNED: u8 = 104
+pub const SPAWN_FAILED: u8 = 105
+pub const EXITED: u8 = 106
+
+/// A u32 LE count of `INPUT` bytes a program took, so the core knows how much is still waiting.
+pub const TAKEN: u8 = 107
+
+/// `INPUT` a program has not read. The core refuses more; a core that sends it anyway is broken.
+pub const INPUT_BACKLOG: u64 = 16777216
+
+@derive(std.Json)
+pub struct Spawn {
+    program: str,
+    args: Vec<str>,
+    cwd: str,
+    env: Vec<EnvVar>,
+    rows: u16,
+    cols: u16,
+}
+
+@derive(std.Json)
+pub struct EnvVar { name: str, value: str }
+
+@derive(std.Json, Copy, Eq, bc.schema.Described)
+pub struct Size { rows: u16, cols: u16 }
+
+@derive(std.Json, Copy)
+pub struct SignalTo { signal: Signal }
+
+@derive(std.Json, Copy, Eq, Show)
+pub enum Signal { Hangup, Terminate, Kill }
+
+@derive(std.Json, Copy)
+pub struct Hold { on: bool }
+
+@derive(std.Json, Copy)
+pub struct Goodbye { shutdown: bool }
+
+@derive(std.Json)
+pub struct Welcome {
+    version: u32,
+    /// Only the system can tell a core this over a Unix socket, and nobody over TCP. An older holder leaves it out.
+    pid: Option<u32>,
+    /// Every terminal the holder still has; a `TAIL` for each follows.
+    terminals: Vec<Held>,
+}
+
+@derive(std.Json, Copy)
+pub struct Held { id: u32, pid: u32, rows: u16, cols: u16, unread: u64, ended: Option<Exited> }
+
+@derive(std.Json, Copy)
+pub struct Spawned { pid: u32 }
+
+@derive(std.Json)
+pub struct SpawnFailed { reason: str }
+
+/// How a program ended. Neither field is set when the system did not say.
+@derive(std.Json, Copy, Eq, Show)
+pub struct Exited { code: Option<u32>, signal: Option<u32> }

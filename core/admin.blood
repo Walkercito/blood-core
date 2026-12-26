@@ -1,0 +1,308 @@
+namespace bc.core
+
+/// The member that `text` names, and the room of its space: a name of `bc machine ls`, a name in a space, or the start
+/// of a key. Only members of the own spaces: over those of a linked space its own admins decide.
+priv fn member_at(c: Core, text: str) -> (u64, bc.space.Member) fails { bc.api.Refusal } {
+    let shown = bc.api.clip(bc.api.clean(text), MAX_NAME)
+    let place: Option<Place> = if c.links.at(text) is .Some(m) {
+        c.links.machines[m].known.member.clone()
+    } else {
+        .None
+    }
+    let found: Vec<(u64, bc.space.Member)> = []
+    for r in 0..c.rooms.len() {
+        let .Some(home) = c.rooms[r].node.home() else { continue }
+        for m in home.members {
+            let key = std.enc.hex_str(m.key.raw)
+            let fits = if place is .Some(p) {
+                p.key == key && p.space == std.enc.hex_str(home.id)
+            } else { m.name == text || text.len() >= MIN_PREFIX && key.starts_with(text) }
+            if fits { found.push((r, m.clone())) }
+        }
+    }
+    if found.len() == 1 { return found[0].clone() }
+    if found.len() > 1 {
+        fail bc.api.advise(
+            "invalid_params",
+            "$shown is a member of more than one space",
+            "use the name of bc machine ls",
+        )
+    }
+    if place is .Some(p) {
+        fail bc.api.refuse(
+            "denied",
+            "$shown belongs to the space ${p.within}; only an admin there can do this",
+        )
+    }
+    fail bc.api.advise(
+        "machine_unknown",
+        "no member $shown in a space of this core",
+        "names: bc space ls",
+    )
+}
+
+priv fn machine_access(
+    mut c: Core,
+    a: bc.ask.MachineAccess,
+) -> str needs { std.sys.Fs, std.sys.Clock, bc.native.Quic } fails { bc.api.Refusal } {
+    if a.no_expiry && a.extend is .Some(_) {
+        fail bc.api.refuse("invalid_params", "cannot combine --no-expiry and --extend")
+    }
+    let (r, m) = member_at(c, a.machine)?
+    let own = m.key == c.rooms[r].node.me
+    let acts: Vec<bc.space.Act> = []
+    if a.inbound is .Some(_) || a.outbound is .Some(_) {
+        let rights = bc.space.Rights {
+            gets: if a.outbound is .Some(w) { level(w)? } else { m.rights.gets },
+            gives: if a.inbound is .Some(w) { level(w)? } else { m.rights.gives },
+        }
+        some_use(rights)?
+        acts.push(.Rights { key: m.key, rights })
+    }
+    if a.no_expiry { acts.push(.Expiry { key: m.key, until: bc.space.NEVER }) }
+    if a.extend is .Some(text) {
+        acts.push(.Expiry { key: m.key, until: c.rooms[r].node.clock() + seconds(text)? })
+    }
+    if a.admin is .Some(on) {
+        acts.push(
+            if on { bc.space.Act.Admin { key: m.key } } else { bc.space.Act.Demote { key: m.key } },
+        )
+    }
+    if acts.is_empty() {
+        fail bc.api.advise(
+            "invalid_params",
+            "nothing to change was given",
+            "bc space rights NAME --gets LEVEL, --gives LEVEL, --admin on|off, --extend 7d or --no-expiry",
+        )
+    }
+    if own && acts.len() > 1 && a.admin == .Some(false) {
+        fail bc.api.refuse(
+            "invalid_params",
+            "cannot demote this device and change its access in one command",
+        )
+    }
+    change_all(mut c, r, acts)?
+    let home = home_of(c, r)?
+    let now = home.member(m.key) ?? m
+    std.json.encode(
+        bc.api.Access {
+            key: std.enc.hex_str(now.key.raw),
+            name: now.name.clone(),
+            admin: now.admin,
+            inbound: now.rights.gives.word(),
+            outbound: now.rights.gets.word(),
+            expires_at: end_of(now.until),
+            rev: c.rooms[r].node.rev(),
+        },
+    )
+}
+
+priv fn network_revoke(
+    mut c: Core,
+    a: bc.ask.MachineRm,
+) -> str needs { std.sys.Fs, std.sys.Clock, bc.native.Quic } fails { bc.api.Refusal } {
+    let (r, m) = member_at(c, a.machine)?
+    if m.key == c.rooms[r].node.me {
+        fail bc.api.advise("invalid_params", "${m.name} is this core", "bc space leave")
+    }
+    change_all(mut c, r, [.Revoke { key: m.key }])?
+    std.json.encode(
+        bc.api.Revoked {
+            key: std.enc.hex_str(m.key.raw),
+            name: m.name.clone(),
+            rev: c.rooms[r].node.rev(),
+        },
+    )
+}
+
+/// Only for this core, and by key: a core that is in two spaces is blocked in both.
+priv fn machine_block(
+    mut c: Core,
+    a: bc.ask.MachineBlock,
+) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.ProcSys, std.os.Libc, bc.native.Quic } fails { bc.api.Refusal } {
+    let m = known_machine(c, a.machine)?
+    let .Some(place) = c.links.machines[m].known.member.clone() else {
+        fail bc.api.advise(
+            "invalid_params",
+            "${c.links.machines[m].known.name} is no member of a space",
+            "bc machine rm ${c.links.machines[m].known.name}",
+        )
+    }
+    let same: Vec<u64> = []
+    for i in 0..c.links.machines.len() {
+        if c.links.machines[i].known.member is .Some(p) { if p.key == place.key { same.push(i) } }
+    }
+    for i in same { c.links.machines[i].known.blocked = !a.off }
+    note_links(mut c)
+    if a.off {
+        for i in same { if c.links.machines[i].known.dials() { begin(mut c, i) } }
+    } else {
+        shut_out(mut c, place.key)
+        for i in same {
+            give_up(mut c, i, c.links.machines[i].known.no_way("denied"))
+            shut_member(mut c, i)
+        }
+    }
+    std.json.encode(bc.api.Blocked { key: place.key.clone(), blocked: !a.off })
+}
+
+/// Ends what the member with `key` runs, streams or has open here.
+priv fn shut_out(
+    mut c: Core,
+    key: str,
+) needs { std.sys.Net, std.sys.ProcSys, bc.native.Quic, std.sys.Fs } {
+    let lines: Vec<Origin> = []
+    for one in c.clients {
+        let .Some(wire) = one.wire else { continue }
+        if lines.contains(wire.from) { continue }
+        let .Some(r) = room_at(c, wire.from.room) else { continue }
+        if c.rooms[r].node.caller(wire.from.link) is .Some(who) {
+            if std.enc.hex_str(who.key.raw) == key { lines.push(wire.from) }
+        }
+    }
+    for from in lines {
+        cut_member(mut c, from)
+        lose_wires(mut c, from, "blocked")
+    }
+}
+
+priv fn network_history(c: Core, a: bc.ask.NetworkOf) -> str fails { bc.api.Refusal } {
+    let r = room_for(c, a.space)?
+    let out: Vec<bc.api.LogLine> = []
+    for one in c.rooms[r].node.history() {
+        out.push(
+            bc.api.LogLine {
+                id: std.enc.hex_str(one.id),
+                by: one.by.clone(),
+                what: one.what.clone(),
+            },
+        )
+    }
+    std.json.encode(bc.api.NetworkHistory { entries: out })
+}
+
+priv fn network_plan(
+    c: Core,
+    a: bc.ask.NetworkPlan,
+) -> str needs { bc.native.Quic } fails { bc.api.Refusal } {
+    let r = room_for(c, a.space)?
+    let undo: Vec<[u8; 32]> = []
+    let lines = c.rooms[r].node.history()
+    for text in a.undo {
+        let shown = bc.api.clip(bc.api.clean(text), MAX_NAME)
+        let ids: Vec<[u8; 32]> = []
+        for one in lines {
+            if text.len() >= MIN_PREFIX && std.enc.hex_str(one.id).starts_with(text) {
+                ids.push(one.id)
+            }
+        }
+        if ids.len() != 1 {
+            fail bc.api.advise(
+                "invalid_params",
+                if ids.is_empty() { "no entry $shown in the log" } else {
+                    "$shown means more than one entry"
+                },
+                "ids: bc space log",
+            )
+        }
+        undo.push(ids[0])
+    }
+    let out: Vec<bc.key.Key> = []
+    for text in a.out { out.push(leaver(c, r, text)?) }
+    let plan = c.rooms[r].node.preview(undo, out) catch {
+        why => fail in_words(why.code, why.message),
+    }
+    let base: Vec<str> = []
+    for id in plan.base { base.push(std.enc.hex_str(id)) }
+    let keys: Vec<str> = []
+    for k in plan.out { keys.push(std.enc.hex_str(k.raw)) }
+    std.json.encode(
+        bc.api.NetworkPlan {
+            space: std.enc.hex_str(plan.space),
+            round: plan.round,
+            base,
+            out: keys,
+            change: change_shown(plan.change),
+            too_long: plan.too_long,
+        },
+    )
+}
+
+/// A whole key is taken as it is: it can be one that is a member only after the undo.
+priv fn leaver(c: Core, r: u64, text: str) -> bc.key.Key fails { bc.api.Refusal } {
+    if text.len() == 64 { return key_of(text)? }
+    for m in home_of(c, r)?.members { if m.name == text { return m.key } }
+    fail bc.api.advise(
+        "machine_unknown",
+        "no member ${bc.api.clip(bc.api.clean(text), MAX_NAME)} in this space",
+        "use its whole key when it is no member now: bc space log",
+    )
+}
+
+priv fn change_shown(change: bc.space.Change) -> bc.api.NetworkChange {
+    let out = bc.api.NetworkChange { back: [], gone: [], changed: [], links: [], relays: [] }
+    for m in change.back { out.back.push(named_member(m)) }
+    for m in change.gone { out.gone.push(named_member(m)) }
+    for (was, now) in change.changed {
+        out.changed.push(
+            bc.api.Moved { name: now.name.clone(), before: standing(was), after: standing(now) },
+        )
+    }
+    for (was, now) in change.links {
+        out.links.push(
+            bc.api.Moved {
+                name: std.enc.hex_str(now.space),
+                before: was.gets.word(),
+                after: now.gets.word(),
+            },
+        )
+    }
+    for (was, now) in change.relays {
+        out.relays.push(
+            bc.api.Moved {
+                name: std.enc.hex_str(now.key.raw),
+                before: was.at.clone(),
+                after: now.at.clone(),
+            },
+        )
+    }
+    out
+}
+
+priv fn named_member(m: bc.space.Member) -> bc.api.NetworkBlocked {
+    bc.api.NetworkBlocked { key: std.enc.hex_str(m.key.raw), name: m.name.clone() }
+}
+
+priv fn standing(m: bc.space.Member) -> str {
+    let role = if m.admin { "admin, " } else { "" }
+    let end = if m.until == bc.space.NEVER { "" } else { ", until ${m.until}" }
+    "${m.name}: ${role}gets ${m.rights.gets.word()}, gives ${m.rights.gives.word()}${end}"
+}
+
+priv fn network_recover(
+    mut c: Core,
+    a: bc.ask.NetworkRecover,
+) -> str needs { std.sys.Fs, std.sys.Clock, bc.native.Quic } fails { bc.api.Refusal } {
+    let r = room_for(c, .Some(a.space.clone()))?
+    let base: Vec<[u8; 32]> = []
+    for text in a.base { base.push(key_of(text)?.raw) }
+    let out: Vec<bc.key.Key> = []
+    for text in a.out { out.push(key_of(text)?) }
+    let plan = c.rooms[r].node.planned(base, out) catch {
+        why => fail in_words(why.code, why.message),
+    }
+    if plan.round != a.round {
+        fail bc.api.advise(
+            "conflict",
+            "the space was recovered again since the preview",
+            "look at a new one: bc space recover",
+        )
+    }
+    let raw: [u8; 64] = [0; 64]
+    let n = if a.signature.len() == 128 { std.enc.hex_decode(a.signature, mut raw) ?? 0 } else { 0 }
+    if n != 64 { fail bc.api.refuse("invalid_params", "a signature is 128 hexadecimal digits") }
+    c.rooms[r].node.recover(plan, bc.key.Signature { raw }, std.sys.Clock.now()) catch {
+        why => fail in_words(why.code, why.message),
+    }
+    std.json.encode(bc.api.Recovered { round: plan.round, change: change_shown(plan.change) })
+}

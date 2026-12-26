@@ -1,0 +1,216 @@
+namespace bc.space
+
+fn Log.rescued(
+    l: Log,
+    seed: bc.key.Seed,
+    base: [[u8; 32]],
+    out: [bc.key.Key],
+) -> Log needs { bc.native.Quic } fails { Refusal } {
+    let plan = l.plan(base, out)?
+    l.recovered(plan, plan.sign(seed)?)?
+}
+
+fn recover(
+    mut log: Log,
+    seed: bc.key.Seed,
+    base: [[u8; 32]],
+    out: [bc.key.Key],
+) needs { bc.native.Quic } fails { Refusal } { log = log.rescued(seed, base, out)? }
+
+fn unable(
+    log: Log,
+    seed: bc.key.Seed,
+    base: [[u8; 32]],
+    out: [bc.key.Key],
+) -> str needs { bc.native.Quic } {
+    try {
+        let _ = log.rescued(seed, base, out)?
+        ""
+    } catch { Refusal { code, .. } => code }
+}
+
+/// Brings a log over as a peer with a better `Recover` does: that first, then its past from the end, then the rest.
+fn bring(mut into: Log, from: Log) -> bool needs { bc.native.Quic } {
+    let floor = from.floor ?? 0
+    let w = into.await_past(from.raw(floor)) ?? return false
+    let past = from.views[floor].seen.to_vec()
+    past.reverse()
+    for i in past { if w.wants(from.entries[i].id) { assert_true(w.take(into, from.raw(i))) } }
+    if !w.is_whole() || w.is_lost() { return false }
+    let next = w.build(into) ?? return false
+    into = next
+    pour(mut into, from) ?? return false
+    true
+}
+
+fn assert_true(ok: bool) { assert ok }
+
+test "the recovery key undoes every removal after the point that it names, and nothing before it" {
+    provide { std.sys.Host, bc.native.Quic } {
+        let k = seeds(5)
+        let key = bc.key.Seed.new()
+        let log = rescuable(k[0..3], key)?
+        log.append(k[0], add(k[3], "gone"))?
+        log.append(k[0], .Revoke { key: k[3].key() })?
+        let good = log.head_ids()
+        let calm = log.state()
+        let stolen = copy_of(log)
+        stolen.append(k[1], add(k[4], "thief"))?
+        stolen.append(k[1], .Revoke { key: k[0].key() })?
+        stolen.append(k[1], .Revoke { key: k[2].key() })?
+        assert !has(stolen, k[0]) && !has(stolen, k[2]) && has(stolen, k[4])
+        let next = stolen.rescued(key, good, [k[1].key()])?
+        let change = stolen.state().change(next.state())
+        assert change.back.len() == 2 && change.gone.len() == 2
+        assert has(next, k[0]) && has(next, k[2]) && !has(next, k[1]) && !has(next, k[3])
+            && !has(next, k[4])
+        assert calm.members.len() == next.state().members.len() + 1
+        assert bring(mut stolen, next) && stolen.state() == next.state()
+        assert bring(mut log, next) && log.state() == next.state()
+        let late = sign(k[1], log.id, good, add(k[4], "again"))
+        assert log.take(late.view_of())? == .Old
+        assert refused(
+            mut log,
+            sign(k[1], log.id, log.head_ids(), add(k[4], "again")).view_of(),
+        ) is .Some(.NotAdmin)
+    }
+}
+
+test "a sealed space opens again, and nothing that sealed it counts" {
+    provide { std.sys.Host, bc.native.Quic } {
+        let k = seeds(2)
+        let key = bc.key.Seed.new()
+        let log = rescuable(k[0..2], key)?
+        let good = log.head_ids()
+        while !log.is_sealed() { log.append(k[1], .Unlink { space: [9; 32] })? }
+        assert log.state().members.is_empty()
+        assert unable(log, key, log.head_ids(), []) == "base_full"
+        recover(mut log, key, good, [k[1].key()])?
+        assert has(log, k[0]) && !has(log, k[1]) && log.has_room(1000, 400)
+        log.append(k[0], add(bc.key.Seed.new(), "new"))?
+        assert unpack(log.pack().view_of(), LIMITS)?.state() == log.state()
+    }
+}
+
+test "a recovery that cannot work is refused before it is signed" {
+    provide { std.sys.Host, bc.native.Quic } {
+        let k = seeds(3)
+        let key = bc.key.Seed.new()
+        let log = rescuable(k[0..2], key)?
+        let now = log.head_ids()
+        assert unable(log, k[0], now, []) == "wrong_key"
+        assert unable(log, key, [[7u8; 32]], []) == "no_entry"
+        assert unable(log, key, [], []) == "no_base"
+        assert unable(log, key, now, [k[2].key()]) == "no_member"
+        assert unable(log, key, now, [k[0].key(), k[1].key()]) == "last_admin"
+        assert refused(
+            mut log,
+            sign(k[0], log.id, now, .Recover { round: 1, out: [] }).view_of(),
+        ) is .Some(.NotAdmin)
+        assert refused(mut log, sign(key, log.id, now, add(k[2], "x")).view_of()) is .Some(
+            .NotAdmin,
+        )
+        let last = copy_of(log)
+        let _ = last.take(sign(key, log.id, now, .Recover { round: MAX_ROUND, out: [] }).view_of())?
+        assert unable(last, key, now, []) == "too_many_rounds"
+        while log.has_room(ROOM_ORDINARY, 0) {
+            log.append(k[0], .Relay { key: k[2].key(), at: "r.example:1" })?
+        }
+        assert unable(log, key, log.head_ids(), []) == "base_full"
+        try {
+            let _ = log.before([log.entries[0].id])?
+            assert_true(false)
+        } catch { Refusal { code, .. } => { assert code == "no_base" } }
+    }
+}
+
+test "only the plan that was shown can be signed and used, and only with the key of the space" {
+    provide { std.sys.Host, bc.native.Quic } {
+        let k = seeds(4)
+        let key = bc.key.Seed.new()
+        let log = rescuable(k[0..3], key)?
+        let good = log.head_ids()
+        let plan = log.plan(good, [k[2].key(), k[1].key()])?
+        let signature = plan.sign(key)?
+        assert plan.round == 1 && plan.base == good && plan.out.len() == 2
+            && plan.out[0].raw.cmp(plan.out[1].raw) == .Less
+        assert plan.change.gone.len() == 2 && plan.change.back.is_empty()
+        let next = log.recovered(plan, signature)?
+        assert next.state().members.len() == 1 && log.state().change(next.state()) == plan.change
+        assert read_entry(next.raw(next.len() - 1)) is .Some(_)
+        assert unused(log, plan, plan.sign(k[0])?) == "wrong_key"
+        assert unused(log, plan, bc.key.Signature { raw: [0u8; 64] }) == "wrong_key"
+        let other = log.plan(good, [k[1].key()])?
+        assert unused(log, other, signature) == "wrong_key"
+        let lie = plan.clone()
+        lie.change = other.change.clone()
+        assert unused(log, lie, lie.sign(key)?) == "space_changed"
+        lie = plan.clone()
+        lie.round = MAX_ROUND
+        assert unused(log, lie, lie.sign(key)?) == "space_changed"
+        lie = plan.clone()
+        lie.space = [7u8; 32]
+        assert unused(log, lie, lie.sign(key)?) == "space_changed"
+        assert unused(next, plan, signature) == "space_changed"
+        let calm = copy_of(log)
+        log.append(k[0], add(k[3], "new"))?
+        assert unused(log, plan, signature) == "space_changed"
+            && unused(calm, plan, signature) == ""
+        while lie.base.len() <= 256 { lie.base.push([1u8; 32]) }
+        assert (try {
+            let _ = lie.sign(key)?
+            ""
+        } catch { Refusal { code, .. } => code })
+            == "no_base"
+    }
+}
+
+fn unused(log: Log, plan: Plan, signature: bc.key.Signature) -> str needs { bc.native.Quic } {
+    try {
+        let _ = log.recovered(plan, signature)?
+        ""
+    } catch { Refusal { code, .. } => code }
+}
+
+test "an old recovery cannot be played again, and of two in one round the same wins everywhere" {
+    provide { std.sys.Host, bc.native.Quic } {
+        let k = seeds(4)
+        let key = bc.key.Seed.new()
+        let log = rescuable(k[0..3], key)?
+        let good = log.head_ids()
+        let first = log.rescued(key, good, [k[1].key()])?
+        let other = log.rescued(key, good, [k[2].key()])?
+        let second = first.rescued(key, first.head_ids(), [k[2].key()])?
+        assert !bring(mut second, first) && !bring(mut second, other)
+        let (a, b) = (copy_of(first), copy_of(other))
+        let a_wins = first.rank() > other.rank()
+        assert bring(mut a, other) != a_wins && bring(mut b, first) == a_wins
+        assert a.state() == b.state() && a.head_ids() == b.head_ids()
+        assert bring(mut a, second) && a.state().members.len() == 1
+        let mark = first.mark()
+        assert !log.meets(mark) && first.meets(mark) && second.meets(mark)
+            && first.meets(log.mark())
+        assert !first.meets(Mark { rank: first.rank(), heads: [[1; 32]] })
+            && second.meets(Mark { rank: first.rank(), heads: [[1; 32]] })
+    }
+}
+
+test "what a peer holds back leaves the log as it was, and another peer can bring it" {
+    provide { std.sys.Host, bc.native.Quic } {
+        let k = seeds(3)
+        let key = bc.key.Seed.new()
+        let whole = rescuable(k[0..2], key)?
+        let behind = copy_of(whole)
+        for i in 0..5 { whole.append(k[0], .Rename { key: k[1].key(), name: "n$i" })? }
+        recover(mut whole, key, whole.head_ids(), [])?
+        let floor = whole.floor ?? 0
+        let w = behind.await_past(whole.raw(floor)) ?? fail Lost { at: "recover" }
+        assert !w.is_whole() && !w.wants(whole.entries[floor - 2].id)
+            && w.wants(whole.entries[floor - 1].id)
+        assert behind.await_past(whole.raw(floor - 1)) is .None
+        for back in 1..6 { assert w.take(behind, whole.raw(floor - back)) }
+        assert w.is_whole()
+        let built = w.build(behind) ?? fail Lost { at: "build" }
+        assert built.state() == whole.state() && behind.rank() == UNBROKEN
+    }
+}

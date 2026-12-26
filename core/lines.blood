@@ -1,0 +1,753 @@
+namespace bc.core
+
+/// Frames start after the answer to `hello`, which is a line like all before it.
+const HELLO_ID: u64 = 1
+
+/// The request that asks a silent machine for a sign of life. Calls have higher numbers.
+const SIGN_ID: u64 = 2
+
+/// What a login shell may print before `hello` is answered.
+const MAX_NOISE: u64 = 65536
+
+/// How long whoever only looks at a machine bears its silence before it is asked for a sign of life, and then once more.
+const LOOK_BEARS_NS: u64 = 2500 * MS
+const FIRST_PAUSE_NS: u64 = 250 * MS
+const MAX_PAUSE_NS: u64 = 30000 * MS
+
+/// A line that lasts this long makes the pauses short again.
+const LASTING_NS: u64 = 30000 * MS
+
+/// Every try of a login that needs a person is a failed login over there, and some machines lock out after a few.
+const LOGIN_PAUSES_NS: [u64; 3] = [120000 * MS, 300000 * MS, 600000 * MS]
+const MACHINES: str = "machines"
+
+/// This core knows `mark` and `again` of a wait.
+const MARKS: str = "marks"
+
+/// Who is at the other end of a connection.
+@derive(Copy, Eq, Show)
+enum Side {
+    /// A program on this machine, with every right.
+    Local,
+    /// A line that this core opened, before `hello` is answered.
+    Dialing,
+    /// The core at the end of such a line.
+    Machine,
+    /// A core that opened a line to this one.
+    Peer,
+    /// A member of a space, with the rights that it has there.
+    Member(Origin),
+}
+
+fn Side.member(s: Side) -> Option<Origin> { if s is .Member(from) { .Some(from) } else { .None } }
+
+/// The events of another core as they arrive.
+struct News {
+    channel: Option<u32> = .None,
+    line: std.bytes.Bytes = std.bytes.Bytes.new(),
+    /// Bytes taken since credit was last given back.
+    owed: u64 = 0,
+}
+
+/// What a line needs now: a new try, or its end after too long a silence.
+priv fn lines_due(
+    mut c: Core,
+    now: u64,
+) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Net, std.sys.Unix, std.sys.ProcSys, bc.native.Quic } {
+    calls_due(mut c, now)
+    looks_due(mut c, now)
+    signs_due(mut c, now)
+    for m in 0..c.links.machines.len() {
+        let name = c.links.machines[m].known.name.clone()
+        if c.links.machines[m].line != 0 {
+            if now < c.links.machines[m].quiet_until || c.links.machines[m].fault is .Some(_) {
+                continue
+            }
+            let why = if c.links.machines[m].up_at == 0 {
+                too_silent(c, name)
+            } else { "${name} was silent for too long" }
+            give_up_dial(
+                mut c,
+                m,
+                bc.api.advise("unreachable", why, "check that the machine and its network are up"),
+            )
+        } else if c.links.machines[m].retry_at is .Some(at) {
+            if now >= at && !c.stopping { dial(mut c, m, now) }
+        }
+    }
+}
+
+priv fn lines_next(c: Core, first: Option<u64>) -> Option<u64> {
+    let next = first
+    for m in 0..c.links.machines.len() {
+        let one = c.links.machines[m]
+        if one.line != 0 {
+            if one.fault is .None { next = bc.conn.sooner(next, one.quiet_until) }
+        } else if one.retry_at is .Some(at) { if !c.stopping { next = bc.conn.sooner(next, at) } }
+    }
+    for m in 0..c.links.machines.len() {
+        if owes_answer(c, m) {
+            next = bc.conn.sooner(next, c.links.machines[m].sign_by(c.config.last.machine_ns))
+        }
+        if looked_at(c, m) is .Some(since) {
+            next = bc.conn.sooner(next, c.links.machines[m].look_by(since))
+        }
+    }
+    for one in c.links.calls {
+        if one.ends() is .Some(at) { next = bc.conn.sooner(next, at) }
+        if one.retry_at is .Some(at) && line_up(c, one) { next = bc.conn.sooner(next, at) }
+    }
+    next
+}
+
+priv fn too_silent(c: Core, name: str) -> str { "${name} didn't answer within ${machine_s(c)} s" }
+
+priv fn machine_s(c: Core) -> str {
+    let ms = c.config.last.machine_ns / MS
+    if ms % 1000 == 0 { "${ms / 1000}" } else { "${ms.to_f64() / 1000.0}" }
+}
+
+/// Whether a call to machine `m` may take as long as it likes there, so that only the machine itself can be late.
+priv fn owes_answer(c: Core, m: u64) -> bool {
+    for one in c.links.calls {
+        if one.machine == c.links.machines[m].n && one.sent && !(one.kind is .Follow)
+            && (one.deadline is .None || one.until is .Some(_)) { return true }
+    }
+    false
+}
+
+priv fn unsent_to(c: Core, m: u64) -> u64 {
+    for one in c.clients { if one.id == c.links.machines[m].way() { return one.conn.backlog() } }
+    0
+}
+
+/// When a machine that somebody waits for has to say something: first without being asked, then as an answer.
+fn Machine.sign_by(m: Machine, patience_ns: u64) -> u64 { (m.asked_at ?? m.spoke_at) + patience_ns }
+
+/// Since when somebody only looks at machine `m` and has no answer. `None` too while a file goes there: on a slow line
+/// everything else stands behind it.
+priv fn looked_at(c: Core, m: u64) -> Option<u64> {
+    let since: Option<u64> = .None
+    for one in c.links.calls {
+        if one.machine != c.links.machines[m].n || !one.sent { continue }
+        if one.kind is .Put(_) || one.kind is .Piece(_) { return .None }
+        if one.is_look() { since = .Some(std.num.min(since ?? one.sent_at, one.sent_at)) }
+    }
+    since
+}
+
+fn Machine.look_by(m: Machine, since: u64) -> u64 {
+    std.num.max(m.asked_at ?? m.spoke_at, since) + LOOK_BEARS_NS
+}
+
+/// Whoever only looks at a machine that hangs hears so soon. The line stays: the machine has its whole time to come
+/// back, and what does more than look waits for that.
+priv fn looks_due(mut c: Core, now: u64) needs { std.sys.Clock } {
+    for m in 0..c.links.machines.len() {
+        let .Some(since) = looked_at(c, m) else { continue }
+        if now < c.links.machines[m].look_by(since) || c.links.machines[m].fault is .Some(_) {
+            continue
+        }
+        if !asked_for_sign(mut c, m, now) { continue }
+        let name = c.links.machines[m].known.name.clone()
+        let n = c.links.machines[m].n
+        let k: u64 = 0
+        while k < c.links.calls.len() {
+            if c.links.calls[k].machine != n || !c.links.calls[k].sent
+                || !c.links.calls[k].is_look() || now < c.links.calls[k].sent_at + LOOK_BEARS_NS {
+                k += 1
+                continue
+            }
+            let .Some(one) = c.links.calls.try_remove(k) else { return }
+            call_back(mut c, m, one.id, "")
+            disappoint(
+                mut c,
+                one,
+                bc.api.advise(
+                    "unavailable",
+                    "${name} does not answer now, but its line is still there",
+                    "its bc may hang or its network be down: bc ls shows the last that is known of it; repeat this later",
+                ),
+            )
+            k = 0
+        }
+    }
+}
+
+/// True when machine `m` was asked for a sign of life before. The question can stand behind a large input on a slow line:
+/// as long as that goes out, the machine is not late.
+priv fn asked_for_sign(mut c: Core, m: u64, now: u64) -> bool {
+    let ahead = unsent_to(c, m)
+    if c.links.machines[m].asked_at is .None {
+        tell_machine(mut c, m, request_line(SIGN_ID, "terminal.get", "{}"))
+    } else if ahead >= c.links.machines[m].ahead { return true }
+    c.links.machines[m].asked_at = .Some(now)
+    c.links.machines[m].ahead = ahead
+    false
+}
+
+/// A program there may keep a call waiting for hours, and a core that hangs looks the same. So a silent one is asked for
+/// a sign of life, and its line ends when none comes.
+priv fn signs_due(mut c: Core, now: u64) {
+    for m in 0..c.links.machines.len() {
+        if !owes_answer(c, m) || now < c.links.machines[m].sign_by(c.config.last.machine_ns)
+            || c.links.machines[m].fault is .Some(_) { continue }
+        if !asked_for_sign(mut c, m, now) { continue }
+        let why = too_silent(c, c.links.machines[m].known.name)
+        give_up(
+            mut c,
+            m,
+            bc.api.advise("unreachable", why, "check that the machine and its network are up"),
+        )
+    }
+}
+
+priv fn dial(
+    mut c: Core,
+    m: u64,
+    now: u64,
+) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Net, std.sys.Unix, std.sys.ProcSys, bc.native.Quic } {
+    c.links.machines[m].retry_at = .None
+    c.links.machines[m].fault = .None
+    c.links.machines[m].noise = 0
+    c.links.machines[m].last = ""
+    c.links.machines[m].up_at = 0
+    c.config.refresh()
+    if c.links.machines[m].known.member.clone() is .Some(place) {
+        call_member(mut c, m, place, now)
+        return
+    }
+    let route = c.links.machines[m].known.route()
+    let (conn, tether) = route.open(c.links.run) catch {
+        std.sys.IoError { .. } => {
+            failed(
+                mut c,
+                m,
+                bc.api.refuse("unreachable", "can't start the program of the line"),
+                now,
+            )
+            return
+        },
+        std.os.Errno { .. } => {
+            failed(
+                mut c,
+                m,
+                bc.api.refuse("unreachable", "can't start the program of the line"),
+                now,
+            )
+            return
+        },
+    }
+    c.links.machines[m].tether.push(move tether)
+    speak_first(mut c, m, move conn, .None, now)
+}
+
+/// Says `hello` on a new line to machine `m`.
+priv fn speak_first(
+    mut c: Core,
+    m: u64,
+    move conn: bc.conn.Conn,
+    wire: Option<Wire>,
+    now: u64,
+) {
+    let ask = bc.api.HelloAsk {
+        framed: true,
+        core: .Some(bc.api.CoreName { id: c.links.id.clone(), name: c.links.host.clone() }),
+        you: .Some(c.links.machines[m].known.name.clone()),
+    }
+    conn.tx.push_str("${request_line(HELLO_ID, "hello", std.json.encode(ask))}\n")
+    c.links.machines[m].line = c.next_client
+    c.links.machines[m].quiet_until = now + c.config.last.machine_ns
+    admit(mut c, move conn, .Dialing, wire)
+}
+
+priv fn request_line(id: u64, method: str, params: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":${id},\"method\":\"${method}\",\"params\":${params}}"
+}
+
+/// Ends the lines of a machine; `why` is what its callers and its state say then.
+priv fn give_up(mut c: Core, m: u64, why: bc.api.Refusal) { cut(mut c, m, true, why) }
+
+/// The same after a dial that went wrong. The line of a caller has no part in the trial of a way to it.
+priv fn give_up_dial(mut c: Core, m: u64, why: bc.api.Refusal) {
+    cut(mut c, m, !c.links.machines[m].untried, why)
+}
+
+priv fn cut(mut c: Core, m: u64, both: bool, why: bc.api.Refusal) {
+    for i in 0..c.clients.len() {
+        if c.clients[i].id != c.links.machines[m].line
+            && !(both && c.clients[i].id == c.links.machines[m].peer) { continue }
+        c.clients[i].gone = true
+        if c.links.machines[m].fault is .None { c.links.machines[m].fault = .Some(why.clone()) }
+    }
+}
+
+/// One line from a core that this one dialed: the answer to `hello`, or what its shell prints before it.
+priv fn greet(
+    mut c: Core,
+    i: u64,
+    line: [u8],
+) needs { std.sys.Clock, std.os.Libc, std.sys.ProcSys, std.sys.Net } {
+    let .Some(found) = c.links.behind(c.clients[i].id) else {
+        c.clients[i].gone = true
+        return
+    }
+    let m = found
+    let name = c.links.machines[m].known.name.clone()
+    let hello = answer_to_hello(line, name) catch {
+        why => {
+            give_up_dial(mut c, m, why)
+            return
+        },
+    }
+    let .Some(said) = hello else {
+        let words = std.text.trim(bc.api.clean(std.text.from_utf8_lossy(line)))
+        if !words.is_empty() { c.links.machines[m].last = bc.api.clip(words, MAX_WHY) }
+        c.links.machines[m].noise += line.len() + 1
+        if c.links.machines[m].noise > MAX_NOISE {
+            give_up_dial(mut c, m, no_core(c.links.machines[m]))
+        }
+        return
+    }
+    m = join_caller(mut c, m, said)
+    let known = c.links.machines[m].known.clone()
+    let next = c.links.meet(m, said) catch {
+        why => {
+            give_up_dial(mut c, m, why)
+            if c.links.machines[m].untried { take_way_back(mut c, m) }
+            return
+        },
+    }
+    let changed = c.links.machines[m].asker != 0 || std.json.encode(known) != std.json.encode(next)
+    if c.links.machines[m].untried {
+        if seat(c, c.links.machines[m].peer) is .Some(k) { c.clients[k].gone = true }
+        lose_calls(mut c, m, bc.api.refuse("unavailable", "the line to ${name} starts again"))
+    }
+    c.links.machines[m].known = next
+    c.links.machines[m].untried = false
+    c.links.machines[m].asker = 0
+    c.links.machines[m].proof = (said.pass ?? "").clone()
+    c.links.machines[m].marks = said.features.contains(MARKS)
+    c.links.machines[m].streams = said.methods.contains(STREAM_OPEN)
+    if changed { note_links(mut c) }
+    c.clients[i].framed = true
+    c.clients[i].side = .Machine
+    c.links.machines[m].up_at = std.sys.Clock.now()
+    c.links.machines[m].news = News {}
+    c.links.machines[m].outlives = far_outlives(
+        said.keeps_running_after_logout,
+        said.logout_linger_user,
+    )
+    c.links.calls.push(
+        Call {
+            machine: c.links.machines[m].n,
+            method: "events.subscribe",
+            kind: .Follow,
+            parts: ["\"records\":true"],
+        },
+    )
+    transmit(mut c, m, c.links.calls.len() - 1)
+}
+
+/// Two cores may add each other. When the core that answers as the new machine `m` proves that it is one that calls
+/// this one, `m` takes its place, with its rights and children, and with its name if `m` has the same one with a
+/// number. Then the other core has to call again, because its `hello` had the number; else its line goes on. Gives the
+/// index of `m` after that.
+priv fn join_caller(
+    mut c: Core,
+    m: u64,
+    hello: bc.api.Hello,
+) -> u64 needs { std.sys.Clock, std.sys.Net, std.sys.ProcSys } {
+    let .Some(core) = hello.core else { return m }
+    let new = c.links.machines[m].known.clone()
+    if new.id != "" || new.member is .Some(_) { return m }
+    let n = c.links.machines[m].n
+    for i in 0..c.links.machines.len() {
+        let old = c.links.machines[i].known.clone()
+        if i == m || old.id != core.id || old.dials() || old.member is .Some(_) { continue }
+        let proven = c.links.machines[i].peer != 0
+            && hello.proof == .Some(c.links.machines[i].pass.clone())
+        if !proven { return m }
+        c.links.machines[m].known.rights = old.rights.clone()
+        c.links.machines[m].known.told = old.told.clone()
+        let numbered = c.links.machines[m].numbered && new.name.starts_with("${old.name}-")
+        if numbered {
+            c.links.machines[m].known.name = old.name.clone()
+            if seat(c, c.links.machines[i].peer) is .Some(k) { c.clients[k].gone = true }
+        } else {
+            rename_parents(mut c, old.name, new.name)
+            c.links.machines[m].peer = c.links.machines[i].peer
+            c.links.machines[m].pass = c.links.machines[i].pass.clone()
+        }
+        forget_machine(mut c, i)
+        return c.links.by_number(n) ?? m
+    }
+    m
+}
+
+/// Another core answers there than the one that calls by this name, so the caller stays what it was.
+priv fn take_way_back(mut c: Core, m: u64) needs { std.os.Libc } {
+    c.links.machines[m].untried = false
+    c.links.machines[m].asker = 0
+    c.links.machines[m].known = c.links.machines[m].known.without_way()
+    c.links.machines[m].retry_at = .None
+    note_links(mut c)
+}
+
+/// After that, what waited for the way hears `why`, and the line of the caller serves again if it is there.
+priv fn settle_caller(mut c: Core, m: u64, why: bc.api.Refusal) needs { std.sys.Clock } {
+    refuse_reached(mut c, c.links.machines[m].n, why)
+    if seat(c, c.links.machines[m].peer) is .Some(_) {
+        mark(mut c, m, "connected", .None)
+        transmit_waiting(mut c, m)
+        return
+    }
+    let name = c.links.machines[m].known.name.clone()
+    mark(
+        mut c,
+        m,
+        "unreachable",
+        .Some(bc.api.refuse("unreachable", "${name} is not connected")),
+    )
+}
+
+/// Answers all who wait until machine `n` is reached or not.
+priv fn refuse_reached(mut c: Core, n: u64, why: bc.api.Refusal) {
+    let left: Vec<(u64, str)> = []
+    for w in c.waits {
+        if w.goal is .Reached(k) { if k == n { left.push((w.client, w.request.clone())) } }
+    }
+    c.waits.retain { w => if w.goal is .Reached(k) { k != n } else { true } }
+    for (client, request) in left {
+        reply_to(mut c, client, request, refusal_line(request, why))
+    }
+}
+
+/// `.None` for a line that does not answer `hello`.
+priv fn answer_to_hello(line: [u8], name: str) -> Option<bc.api.Hello> fails { bc.api.Refusal } {
+    let result = try {
+        check(line)?
+        let doc = std.json.Cursor.new(line)
+        if doc.opt_u64("id")? != .Some(HELLO_ID) || doc.get_field("method")? is .Some(_) {
+            return .None
+        }
+        if doc.get_field("error")? is .Some(e) { fail far_refusal(name, e)? }
+        doc.get_field("result")?
+    } catch {
+        std.json.Bad { .. } => { return .None },
+        _ => ?,
+    }
+    let .Some(raw) = result else { fail not_bc(name) }
+    .Some(raw.decode<bc.api.Hello>() catch { std.json.Bad { .. } => fail not_bc(name) })
+}
+
+priv fn not_bc(name: str) -> bc.api.Refusal {
+    bc.api.advise(
+        "unreachable",
+        "${name}: what answers there is not a bc core",
+        "check the target, or the command after --via",
+    )
+}
+
+priv fn no_core(m: Machine) -> bc.api.Refusal {
+    let said = if m.last.is_empty() { "" } else { ": ${m.last}" }
+    bc.api.advise(
+        "unreachable",
+        "${m.known.name} sent something else than the answer of a bc core${said}",
+        "the login shell there must print nothing when no terminal is attached",
+    )
+}
+
+/// What this core knows of machine `m` after its `hello`. An address of another core must never reach the wrong
+/// one, and an id is no secret: so it never moves what is known to another machine; only a person does, by name.
+fn Links.meet(mut l: Links, m: u64, hello: bc.api.Hello) -> Known fails { bc.api.Refusal } {
+    let known = l.machines[m].known.clone()
+    let version = bc.api.clip(bc.api.clean(hello.version), MAX_MACHINE_NAME)
+    if !hello.features.contains(MACHINES) {
+        if !hello.methods.contains("terminal.run") { fail not_bc(known.name) }
+        fail bc.api.advise(
+            "needs_update",
+            "the bc on ${known.name} (${version}) is too old for this one",
+            "bc machine update ${known.name}",
+        )
+    }
+    let .Some(core) = hello.core else { fail not_bc(known.name) }
+    if !hello.framed || !good_core(core.id) { fail not_bc(known.name) }
+    if known.member is .None { l.only_one(m, core.id)? }
+    let calls_me = (hello.you ?? "").clone()
+    let good = if known.member is .None { good_name(calls_me) } else { good_member_name(calls_me) }
+    if !good { fail not_bc(known.name) }
+    Known {
+        id: if known.member is .None { core.id.clone() } else { "" },
+        host: named_after(bc.api.clip(core.name, MAX_NAME)),
+        version,
+        calls_me,
+        ..l.machines[m].known.clone(),
+    }
+}
+
+/// The core with this id is the one that machine `m` was, and no other machine is it. Who a member is, its key says; and
+/// one core can be a member twice, so its id is not asked.
+fn Links.only_one(l: Links, m: u64, id: str) fails { bc.api.Refusal } {
+    let known = l.machines[m].known.clone()
+    if id == l.id {
+        fail bc.api.advise(
+            "invalid_params",
+            "${known.name} is this bc itself",
+            "add another machine, or another --session",
+        )
+    }
+    if known.id != "" && known.id != id && l.machines[m].untried {
+        fail bc.api.advise(
+            "name_taken",
+            "another bc calls this one as ${known.name}",
+            "another name: --name; or first: bc machine rm ${known.name}",
+        )
+    }
+    if known.id != "" && known.id != id {
+        fail bc.api.advise(
+            "unreachable",
+            "another bc than before answers as ${known.name}",
+            "if that is right: bc machine rm ${known.name}, then add it again",
+        )
+    }
+    for i in 0..l.machines.len() {
+        if i == m || l.machines[i].known.id != id { continue }
+        let other = l.machines[i].known.name.clone()
+        let next = if l.machines[i].known.dials() {
+            "use ${other}"
+        } else {
+            "if that is right: add it again with --name ${other}"
+        }
+        fail bc.api.advise(
+            "already_added",
+            "${known.name} says that it is the same bc as ${other}",
+            next,
+        )
+    }
+}
+
+priv fn good_core(id: str) -> bool {
+    if id.len() != 2 * CORE_ID_BYTES { return false }
+    for ch in id.chars() { if !(ch >= '0' && ch <= '9' || ch >= 'a' && ch <= 'f') { return false } }
+    true
+}
+
+/// A stream frame from machine `m`. `false` ends the line.
+priv fn stream_from(
+    mut c: Core,
+    i: u64,
+    m: u64,
+    head: bc.frame.Head,
+    payload: [u8],
+) -> bool needs { std.sys.Clock, std.os.Libc } {
+    if c.links.machines[m].news.channel != .Some(head.channel) {
+        return tunnel_frame(mut c, m, head, payload) ?? relay_frame(mut c, m, head, payload)
+    }
+    if head.kind != bc.wire.DATA { return false }
+    c.links.machines[m].news.owed += payload.len()
+    if c.links.machines[m].news.owed >= bc.wire.CREDIT_LUMP {
+        bc.wire.push_u32(
+            mut c.clients[i].conn.tx,
+            head.channel,
+            bc.wire.CREDIT,
+            c.links.machines[m].news.owed.to_u32(),
+        )
+        c.links.machines[m].news.owed = 0
+    }
+    hear_far(mut c, m, payload) catch { std.json.Bad { .. } => return false }
+    true
+}
+
+/// Something arrived over the line of client `i`: it is alive, and what its program said must not pile up.
+priv fn line_heard(mut c: Core, i: u64) needs { std.sys.Clock, std.sys.Fs } {
+    let .Some(m) = c.links.behind(c.clients[i].id) else { return }
+    if c.links.machines[m].way() == c.clients[i].id {
+        c.links.machines[m].spoke(std.sys.Clock.now())
+    }
+    if c.links.machines[m].line != c.clients[i].id { return }
+    for t in 0..c.links.machines[m].tether.len() { c.links.machines[m].tether[t].drain() }
+    if c.clients[i].side == .Machine {
+        c.links.machines[m].quiet_until = std.sys.Clock.now() + c.config.last.machine_ns
+            + HEARTBEAT_NS
+    }
+}
+
+fn Machine.spoke(mut m: Machine, now: u64) {
+    m.spoke_at = now
+    m.asked_at = .None
+}
+
+/// The connection `client` is closed. Whoever waited for an answer over it gets one now.
+priv fn lose_line(
+    mut c: Core,
+    client: u64,
+    side: Side,
+) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.ProcSys } {
+    let .Some(m) = c.links.behind(client) else { return }
+    let name = c.links.machines[m].known.name.clone()
+    let fault = c.links.machines[m].fault.take()
+    let broke = bc.api.refuse(
+        "unavailable",
+        if fault is .Some(why) { why.message.clone() } else {
+            "lost the line to ${name} during the call"
+        },
+    )
+    let carried = c.links.machines[m].way() == client
+    if c.links.machines[m].peer == client {
+        c.links.machines[m].peer = 0
+        c.links.machines[m].pass = ""
+        if carried { lose_calls(mut c, m, broke) }
+        if !c.links.machines[m].known.dials() {
+            mark(
+                mut c,
+                m,
+                "unreachable",
+                .Some(bc.api.refuse("unreachable", "${name} is not connected")),
+            )
+        }
+        return
+    }
+    let words = bc.api.refuse("unreachable", "lost the line to ${name}")
+    c.links.machines[m].line = 0
+    if c.links.machines[m].tether.try_remove(0) is .Some(t) {
+        if side == .Dialing { words = explained(t.why(), c.links.machines[m]) }
+        bc.reach.Tether.close(move t)
+    }
+    let why = fault ?? words
+    suspend_relays(mut c, m)
+    lose_tunnels(
+        mut c,
+        c.links.machines[m].n,
+        "the line to ${c.links.machines[m].known.name} broke; what ran there for this was stopped",
+    )
+    if carried || c.links.machines[m].peer == 0 { lose_calls(mut c, m, broke) }
+    if !c.links.machines[m].known.dials() {
+        if c.links.machines[m].known.member is .Some(_) { shut_member(mut c, m) } else {
+            settle_caller(mut c, m, why)
+        }
+        return
+    }
+    let now = std.sys.Clock.now()
+    if side == .Dialing || c.links.machines[m].state != "connected" {
+        failed(mut c, m, why, now)
+        return
+    }
+    if now - c.links.machines[m].up_at < LASTING_NS { c.links.machines[m].tries += 1 }
+    mark(mut c, m, "connecting", .Some(why))
+    c.links.machines[m].retry_at = .Some(now + pause(c.links.machines[m].tries))
+}
+
+/// The reason of the transport, with the name of the machine in the next step.
+priv fn explained(move why: bc.api.Refusal, m: Machine) -> bc.api.Refusal {
+    let name = m.known.name
+    if why.kind == "needs_login" {
+        return bc.api.advise("needs_login", why.message, "bc machine login ${name}")
+    }
+    if why.kind == "bc_missing" {
+        return bc.api.advise(
+            "bc_missing",
+            "there is no bc on ${name}",
+            "bc machine update ${name}",
+        )
+    }
+    if !m.last.is_empty() { return no_core(m) }
+    why
+}
+
+/// A dial that brought nothing: the state says why, and the next try waits longer.
+priv fn failed(mut c: Core, m: u64, move why: bc.api.Refusal, now: u64) needs { std.sys.Clock } {
+    let state = if ["needs_login", "needs_update", "bc_missing"].to_vec().contains(why.kind) {
+        why.kind.clone()
+    } else { "unreachable" }
+    mark(mut c, m, state, .Some(why))
+    refuse_unsent(mut c, m)
+    let tries = c.links.machines[m].tries
+    c.links.machines[m].tries = std.num.min(tries + 1, 1000)
+    let wait = if state == "unreachable" { pause(tries) } else {
+        LOGIN_PAUSES_NS[std.num.min(tries.to_u64(), 2)]
+    }
+    c.links.machines[m].retry_at = .Some(now + wait)
+}
+
+priv fn pause(tries: u32) -> u64 {
+    let wait = FIRST_PAUSE_NS
+    for _ in 0..std.num.min(tries, 16) { wait = std.num.min(wait * 2, MAX_PAUSE_NS) }
+    wait
+}
+
+/// Takes a machine out, with everything that waits for it. A member that found no place may have this one.
+priv fn forget_machine(mut c: Core, m: u64) needs { std.sys.Net, std.sys.ProcSys, std.sys.Clock } {
+    let n = c.links.machines[m].n
+    let name = c.links.machines[m].known.name.clone()
+    for r in 0..c.rooms.len() { c.rooms[r].seen = 0 }
+    refuse_reached(mut c, n, bc.api.refuse("machine_unknown", "${name} was removed"))
+    close_relays(mut c, n, "${name} was removed")
+    lose_tunnels(mut c, n, "${name} was removed; what ran there for this was stopped")
+    lose_calls(mut c, m, bc.api.refuse("machine_unknown", "${name} was removed"))
+    let gone = std.mem.replace(mut c.links.machines[m].terms, [])
+    for t in gone { publish(mut c, "removed", "{}", t, t, true) }
+    if c.links.machines.try_remove(m) is .Some(one) { close_machine(move one) }
+}
+
+/// A core that calls gets the name under which it is known here, or a new one.
+priv fn receive_peer(
+    mut c: Core,
+    seat: u64,
+    core: bc.api.CoreName,
+    you: str,
+) -> str needs { std.sys.Clock, std.sys.Random } fails { bc.api.Refusal } {
+    if !good_core(core.id) || !good_name(you) {
+        fail bc.api.refuse(
+            "invalid_params",
+            "hello needs the id of the calling core and its name for this one",
+        )
+    }
+    if core.id == c.links.id {
+        fail bc.api.refuse("invalid_params", "a bc core does not call itself")
+    }
+    let secret = std.sys.Random.bytes(CORE_ID_BYTES) catch {
+        std.os.Errno { .. } => fail bc.api.refuse(
+            "internal",
+            "this computer gives no random bytes",
+        ),
+    }
+    let at: Option<u64> = .None
+    for i in 0..c.links.machines.len() {
+        if c.links.machines[i].known.id == core.id { at = .Some(i) }
+    }
+    let new = at is .None
+    if new {
+        if c.links.count(false) >= MAX_MACHINES {
+            fail bc.api.refuse("too_many", "this bc knows ${MAX_MACHINES} machines already")
+        }
+        let host = named_after(bc.api.clip(core.name, MAX_NAME))
+        c.links.push(
+            Known {
+                name: c.links.free_name(host),
+                id: core.id.clone(),
+                host,
+                calls_me: you.clone(),
+            },
+            std.sys.Clock.now(),
+        )
+    }
+    let m = at ?? c.links.machines.len() - 1
+    let changed = new
+        || !c.links.machines[m].known.dials() && c.links.machines[m].known.calls_me != you
+    c.links.machines[m].known.calls_me = you.clone()
+    if changed { note_links(mut c) }
+    c.links.machines[m].pass = std.enc.hex_str(secret)
+    let old = c.links.machines[m].peer
+    if old != 0 && c.links.machines[m].way() == old {
+        lose_calls(mut c, m, bc.api.refuse("unavailable", "${core.name} calls again"))
+    }
+    for i in 0..c.clients.len() {
+        if old != 0 && c.clients[i].id == old { c.clients[i].gone = true }
+    }
+    c.links.machines[m].peer = c.clients[seat].id
+    c.links.machines[m].spoke(std.sys.Clock.now())
+    c.clients[seat].side = .Peer
+    if !c.links.machines[m].known.dials() { mark(mut c, m, "connected", .None) }
+    c.links.machines[m].known.name.clone()
+}

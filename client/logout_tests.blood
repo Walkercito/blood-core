@@ -1,0 +1,12 @@
+namespace bc.logout
+
+test "only a true user name gets into the command" {
+    assert at_logout("box", .Some("ann")).contains("enable-linger -- ann")
+    assert (at_end_of_login("box", "ann\n") ?? "").contains(
+        "enable-linger -- ann && bc server stop",
+    )
+    for said in ["", "ann;reboot", "$$(reboot)", "-x", "a b", "\u{1b}[2J", "a/b", "../x"] {
+        assert at_end_of_login("box", said) is .None
+        assert at_logout("box", .Some(said.clone())).ends_with("-- <user>")
+    }
+}

@@ -1,0 +1,14 @@
+namespace bc.core
+
+test "a document becomes one line and keeps the spaces in its strings" {
+    let json = "{ \"a b\" :\n [ 1,\t\"\\\" , \\\\\" , 2 ] }"
+    assert on_one_line(std.bytes.of_str(json).view_of()) == "{\"a b\":[1,\"\\\" , \\\\\",2]}"
+}
+
+test "a saved document that would break an answer is not sound" {
+    assert Doc { version: 1, value: "[1]" }.sound()
+    for value in ["", "[1", "1}{", "[1,\n2]"] {
+        assert !Doc { version: 1, value: value.clone() }.sound()
+    }
+    assert !Doc { version: MAX_VERSION + 1, value: "1" }.sound()
+}

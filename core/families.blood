@@ -1,0 +1,393 @@
+namespace bc.core
+
+const NOTE_LINES: u64 = 20
+
+/// Bytes of one line in a note, and of an error message.
+const NOTE_WIDTH: u64 = 300
+const MAX_WHY: u64 = 200
+
+/// The parent of a new terminal: the one asked for, else the one the caller runs in.
+priv fn parent_for(c: Core, client: u64, a: bc.ask.Run) -> Option<str> fails { bc.api.Refusal } {
+    let caller = a.caller ?? ""
+    let none = a.no_parent
+    if a.parent is .Some(want) {
+        if none { fail bc.api.refuse("invalid_params", "parent and no_parent exclude each other") }
+        if from_peer(c, client, want) { return .Some(want.clone()) }
+        let i = named(c, want)?
+        if !c.terms[i].live() {
+            fail bc.api.refuse("finished", "${c.terms[i].info.address} has finished")
+        }
+        return .Some(c.terms[i].info.address.clone())
+    }
+    if !none && from_peer(c, client, caller) { return .Some(caller.clone()) }
+    for t in c.terms {
+        if !none && t.live() && t.info.address == caller { return .Some(caller.clone()) }
+    }
+    .None
+}
+
+priv fn parent_of(c: Core, i: u64) -> Option<u64> {
+    let .Some(address) = c.terms[i].info.parent else { return .None }
+    let .Some(p) = find(c, number(address) ?? 0) else { return .None }
+    if c.terms[p].live() { .Some(p) } else { .None }
+}
+
+priv fn children_of(c: Core, parent: u32) -> Vec<u64> {
+    let address = bc.term.address(parent)
+    let list: Vec<u64> = []
+    for i in 0..c.terms.len() {
+        if c.terms[i].info.parent is .Some(p) && p == address { list.push(i) }
+    }
+    list
+}
+
+/// Ends the children that a parent left behind. It looks at all of them, because a core may have died between
+/// the end of a parent and that of its children.
+priv fn end_orphans(mut c: Core) needs { std.sys.Clock, std.sys.Fs } {
+    for i in 0..c.terms.len() {
+        if parent_of(c, i) is .Some(_)
+            || c.terms[i].info.parent is .Some(p) && std.text.contains(p, "/") { continue }
+        c.terms[i].unheard = false
+        if c.terms[i].live() && c.terms[i].info.die_with_parent { kill(mut c, i) }
+    }
+}
+
+/// Asks the program to end, then insists. One that is not there any more needs no signal. The wish is saved
+/// before the signal or an answer leaves, so the next core goes on with it.
+priv fn kill(mut c: Core, i: u64) needs { std.sys.Clock, std.sys.Fs } {
+    if !c.terms[i].live() { return }
+    if !c.terms[i].up() { return end(mut c, i, "killed", .None, .None) }
+    press(mut c, c.terms[i].id)
+    if c.terms[i].killed { return }
+    c.terms[i].killed = true
+    forget_resume(mut c, i)
+    c.shelf.dirty = true
+    c.terms[i].recorded = needed(c)
+}
+
+/// Begins the steps that end the program of terminal `term`.
+priv fn press(mut c: Core, term: u32) needs { std.sys.Clock } {
+    for k in c.kills { if k.term == term { return } }
+    c.kills.push(Kill { term, next: .Hangup, at: std.sys.Clock.now() })
+}
+
+/// `caller` has seen the state of terminal `i`, so it needs no note about it.
+priv fn seen_by(mut c: Core, i: u64, caller: str) {
+    if !c.terms[i].unheard || !(c.terms[i].info.parent is .Some(p) && p == caller) { return }
+    c.terms[i].unheard = false
+    keep_soon(mut c)
+}
+
+/// The terminal that asked knows now what it was told.
+priv fn seen_in(mut c: Core, w: Wait) needs { std.os.Libc } {
+    if w.goal is .Children(all) {
+        let kids = kids_of(c, w.term, is_guest(c, w.client))
+        if !ready(kids, all) { return }
+        for one in kids {
+            if !all && !one.fresh() { continue }
+            match one.kid {
+                .Near(i) => seen_by(mut c, i, w.caller),
+                .Far(m, k) => if bc.term.address(w.term) == w.caller { told(mut c, m, k) },
+            }
+        }
+    } else if find(c, w.term) is .Some(i) { seen_by(mut c, i, w.caller) }
+}
+
+/// Waits for the children of a terminal, by default the caller's own.
+priv fn wait_children(
+    mut c: Core,
+    client: u64,
+    request: str,
+    a: bc.ask.Wait,
+    which: str,
+) needs { std.sys.Clock, std.os.Libc, std.sys.Fs } fails { bc.api.Refusal } {
+    if which != "any" && which != "all" {
+        fail bc.api.refuse("invalid_params", "children is any or all")
+    }
+    if a.output is .Some(_) {
+        fail bc.api.refuse("invalid_params", "output and children exclude each other")
+    }
+    let caller = a.caller ?? ""
+    let want = a.terminal ?? caller
+    if want.is_empty() {
+        fail bc.api.refuse("needs_target", "say whose children, or ask from inside a terminal")
+    }
+    let deadline = patience(mut c, a.timeout)?
+    let wait = Wait.new(
+        client,
+        request,
+        c.terms[named(c, want)?].id,
+        .Children(which == "all"),
+        deadline,
+    )
+    wait.caller = caller.clone()
+    c.waits.push(wait)
+}
+
+/// A child as a wait of its parent sees it.
+struct Child {
+    kid: Kid,
+    up: bool,
+    /// It works, or has its first message still before it.
+    busy: bool,
+    /// Its parent has not heard of something.
+    news: bool,
+    task: bool,
+}
+
+/// Whether a wait for `any` child tells of it.
+fn Child.fresh(one: Child) -> bool { one.news && !one.task && !one.busy }
+
+/// A `guest` hears nothing of other machines, not even by the time that the answer takes.
+priv fn kids_of(c: Core, parent: u32, guest: bool) -> Vec<Child> {
+    let list: Vec<Child> = []
+    for i in children_of(c, parent) {
+        let task = bc.term.has_task(c.terms[i].info)
+        list.push(
+            Child {
+                kid: .Near(i),
+                up: c.terms[i].up(),
+                busy: task || !c.terms[i].rests(),
+                news: c.terms[i].unheard,
+                task,
+            },
+        )
+    }
+    let far = if guest { [] } else { far_children(c, bc.term.address(parent)) }
+    for (m, k) in far {
+        let task = bc.term.has_task(c.links.machines[m].terms[k])
+        list.push(
+            Child {
+                kid: .Far(m, k),
+                up: c.links.machines[m].terms[k].live(),
+                busy: task || !at_rest(c.links.machines[m].terms[k]),
+                news: has_news(c, m, k),
+                task,
+            },
+        )
+    }
+    list
+}
+
+/// `all` is over once none works, `any` also with the first news.
+priv fn ready(kids: [Child], all: bool) -> bool {
+    let busy = false
+    for one in kids {
+        if !all && one.fresh() { return true }
+        if one.busy { busy = true }
+    }
+    !busy
+}
+
+/// For `all`, every child. For `any`, those with news for the parent, as soon as there are any; without news in time,
+/// those that still live. A message ends either.
+priv fn children_verdict(c: Core, w: Wait, all: bool, late: bool) -> Option<str> {
+    let kids = kids_of(c, w.term, is_guest(c, w.client))
+    let done = ready(kids, all)
+    let mail = w.mail is .Some(_)
+    if !done && !late && !mail { return .None }
+    let list: Vec<bc.api.WaitResult> = []
+    for one in kids {
+        if !all && (if done || mail { !one.fresh() } else { !one.up }) { continue }
+        list.push(
+            result_of(
+                match one.kid {
+                    .Near(i) => c.terms[i].info,
+                    .Far(m, k) => c.links.machines[m].terms[k],
+                },
+                !one.busy,
+                if !one.up { "exit" } else if one.busy { "running" } else { "status" },
+            ),
+        )
+    }
+    .Some(
+        std.json.encode(
+            bc.api.WaitResult {
+                terminal: bc.term.address(w.term),
+                ended: done,
+                reason: if mail && (!done || !all && list.is_empty()) { "message" } else if done {
+                    "children"
+                } else { "timeout" },
+                turn: 0,
+                status: .None,
+                exit_code: .None,
+                signal: .None,
+                children: list,
+                from: w.from(),
+            },
+        ),
+    )
+}
+
+/// `Term.rests` for a terminal of another machine. One that waits to run again is at rest too.
+priv fn at_rest(t: bc.api.Terminal) -> bool {
+    !t.live() || t.pid is .None && t.reason is .Some(_) || !bc.term.busy(t)
+        || t.word() == .Some("blocked")
+}
+
+@derive(Copy)
+enum Kid {
+    Near(u64),
+    /// The machine, and the terminal in its list.
+    Far(u64, u64),
+}
+
+@derive(Copy)
+struct Note { parent: u64, at: u64, kid: Kid }
+
+/// Everything that parents here should be told.
+priv fn notes(c: Core) -> Vec<Note> {
+    let list: Vec<Note> = []
+    for i in 0..c.terms.len() { if note_for(c, i) is .Some(note) { list.push(note) } }
+    for m in 0..c.links.machines.len() {
+        for k in 0..c.links.machines[m].terms.len() {
+            if far_note(c, m, k) is .Some(note) { list.push(note) }
+        }
+    }
+    list
+}
+
+/// When to tell the parent of terminal `i` about it, if there is something to tell. One that waits for the
+/// child itself will know.
+priv fn note_for(c: Core, i: u64) -> Option<Note> {
+    if !c.terms[i].unheard || !c.terms[i].info.notify || !worth_a_note(c.terms[i].info) {
+        return .None
+    }
+    let .Some(p) = parent_of(c, i) else { return .None }
+    for w in c.waits {
+        if w.term == c.terms[i].id && w.caller == c.terms[p].info.address { return .None }
+    }
+    let .Some(at) = listens_at(c, p) else { return .None }
+    .Some(Note { parent: p, at, kid: .Near(i) })
+}
+
+/// The end of a turn alone is no reason to disturb the parent.
+priv fn worth_a_note(t: bc.api.Terminal) -> bool {
+    !t.live() || t.word() == .Some("blocked") || t.word() == .Some("error") || taskless(t)
+}
+
+/// When terminal `p` can take a note. Only a program that says what it does gets notes: typed into anything
+/// else they would be commands. One that waits for its children needs none.
+priv fn listens_at(c: Core, p: u64) -> Option<u64> {
+    let doing = c.terms[p].info.word()
+    if c.terms[p].info.status is .None || doing == .Some("blocked")
+        || doing == .Some(bc.term.UNKNOWN) { return .None }
+    if !c.terms[p].up() || !c.terms[p].queue.is_empty() || c.terms[p].unread > 0 { return .None }
+    for w in c.waits {
+        if w.term == c.terms[p].id && w.goal is .Children(_) && !is_guest(c, w.client) {
+            return .None
+        }
+    }
+    .Some(
+        std.num.max(
+            c.terms[p].typed_until,
+            c.terms[p].person.quiet_at(
+                true,
+                c.config.last.draft_ns ?? c.draft_ns,
+                c.config.last.quiet_ns ?? c.quiet_ns,
+            ),
+        ),
+    )
+}
+
+/// Whether the note to terminal `p` about `child` has its last lines. A program that does not know pastes would
+/// take each line as a command.
+priv fn quotes(c: Core, p: u64, child: bc.api.Terminal) -> bool {
+    c.terms[p].pastes() && !child.live() && !child.reported
+}
+
+/// Tells parents what became of their children, all there is to say in one message.
+priv fn notes_due(mut c: Core, now: u64) needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    if !c.config.last.notes { return hush(mut c) }
+    let all = notes(c)
+    for i in 0..all.len() {
+        let p = all[i].parent
+        let first = all[i].at <= now
+        for k in 0..i { if all[k].parent == p { first = false } }
+        if !first { continue }
+        let lines: Vec<str> = []
+        for one in all {
+            if one.parent != p { continue }
+            match one.kid {
+                .Near(k) => {
+                    let quote = if quotes(c, p, c.terms[k].info) {
+                        read(c.shelf.dir, mut c.terms[k], NOTE_LINES).text
+                    } else { "" }
+                    lines.push(note_text(c.terms[k].info, quote))
+                    c.terms[k].unheard = false
+                },
+                .Far(m, k) => {
+                    let .Some(output) = last_lines(mut c, p, m, k) else { continue }
+                    lines.push(note_text(c.links.machines[m].terms[k], output))
+                    told(mut c, m, k)
+                },
+            }
+        }
+        if lines.is_empty() { continue }
+        let steps = message(
+            c.terms[p],
+            std.text.join(lines, if c.terms[p].pastes() { "\n" } else { " " }),
+        )
+        let _ = type_in(mut c, p, move steps, .None, .None)
+        keep_soon(mut c)
+    }
+}
+
+/// The person wants no notes: what happened until now is not told later either.
+priv fn hush(mut c: Core) needs { std.os.Libc } {
+    for t in mut c.terms {
+        if !t.unheard { continue }
+        t.unheard = false
+        c.shelf.dirty = true
+    }
+    for m in 0..c.links.machines.len() {
+        for k in 0..c.links.machines[m].terms.len() { told(mut c, m, k) }
+    }
+}
+
+/// One line for the program in the parent. A child that never said what it did is quoted, because its exit
+/// alone tells little.
+priv fn note_text(t: bc.api.Terminal, output: str) -> str {
+    let who = if t.name is .Some(n) { "${t.address} ${bc.api.clean(n)}" } else { t.address.clone() }
+    let see = "bc read ${t.address}</bc>"
+    let end = if t.rm { "It is removed.</bc>" } else { "Read: ${see}" }
+    if t.state == "live" {
+        let blocked = t.word() == .Some("blocked")
+        let report = t.status.clone()
+        if blocked {
+            for r in t.records.values_view() {
+                if r.state == "blocked" && !(report is .Some(s) && s.state == "blocked") {
+                    report = .Some(r.clone())
+                }
+            }
+        }
+        if blocked {
+            let kind = if report is .Some(r) { bc.api.clean(r.kind ?? "waiting") } else {
+                "waiting"
+            }
+            return "<bc>${who} is blocked (${kind}). See: ${see}"
+        }
+        if t.word() != .Some("error") && taskless(t) {
+            return "<bc>${who} did not get its task (${t.task ?? UNSENT}). See: ${see}"
+        }
+        let msg = if report is .Some(r) { r.msg ?? "" } else { "" }
+        let why = std.text.trim_matches(
+            bc.api.clean(bc.api.clip(std.text.split(msg, "\n")[0], MAX_WHY)),
+            ".",
+        )
+        return "<bc>${who} hit an error${if why.is_empty() { "" } else { ": ${why}" }}. See: ${see}"
+    }
+    let how = if t.exit_code is .Some(n) { "exit ${n}" } else if t.signal is .Some(n) {
+        "signal ${n}"
+    } else { bc.api.clean(t.reason ?? "gone") }
+    if t.reported { return "<bc>${who} exited (${how}). ${end}" }
+    let last: Vec<str> = []
+    for line in std.text.split(output, "\n") {
+        if !std.text.trim_end(line).is_empty() {
+            last.push(bc.api.clean(bc.api.clip(line, NOTE_WIDTH)))
+        }
+    }
+    if last.is_empty() { return "<bc>${who} exited (${how}). ${end}" }
+    let from = last.len() - std.num.min(last.len(), NOTE_LINES)
+    "<bc>${who} exited (${how}). Last lines:\n${std.text.join(last[from..last.len()].to_vec(), "\n")}\n${end}"
+}

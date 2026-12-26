@@ -1,0 +1,45 @@
+namespace bc.core
+
+test "the group in the foreground is found after any program name" {
+    assert foreground_group("71 (sh) S 1 71 71 34816 90 4194304 1") == .Some(90)
+    assert foreground_group("71 (a) b (c 9 9) S 1 71 71 34816 90 4194304 1") == .Some(90)
+    assert foreground_group("71 (sh) S 1 71 71 0 -1 4194304 1") == .None
+    assert foreground_group("71 (sh") == .None
+    assert foreground_group("") == .None
+}
+
+test "a folder counts only when it is on this machine" {
+    assert local_folder("file:///home/a%20b", "here") == .Some("/home/a b")
+    assert local_folder("file://here/srv", "here") == .Some("/srv")
+    assert local_folder("file://localhost/srv", "here") == .Some("/srv")
+    assert local_folder("file://there/srv", "here") == .None
+    assert local_folder("nonsense", "here") == .None
+}
+
+test "only a shell at its prompt has no program" {
+    for (line, prompt) in [
+        ("bash", true),
+        ("-zsh", true),
+        ("sh -i", true),
+        ("fish --login --no-config", true),
+        ("sh -c ls", false),
+        ("bash -ic ls", false),
+        ("nu --commands=ls", false),
+        ("bash work.sh", false),
+    ] {
+        let argv = std.text.split(line, " ")
+        let name = std.text.trim_matches(argv[0], "-")
+        assert at_prompt(
+            bc.api.Foreground { pid: 1, name: name.clone(), argv: argv.clone(), cwd: .None },
+        )
+            == prompt
+    }
+    assert !at_prompt(bc.api.Foreground { pid: 1, name: "vim", argv: ["vim"], cwd: .None })
+}
+
+test "the name of a program may hold anything" {
+    assert program_name("71 (sh) S 1 71 71 34816 90 4194304 1") == "sh"
+    assert program_name("71 (a) b (c 9 9) S 1 71") == "a) b (c 9 9"
+    assert program_name("71 (sh") == ""
+    assert program_name("") == ""
+}

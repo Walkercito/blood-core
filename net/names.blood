@@ -1,0 +1,30 @@
+/// The names of relays and proxies. A lookup can block for many seconds, so another process does it.
+namespace bc.net
+
+/// The word that starts `print_places`.
+pub const HELPER: str = "resolve"
+
+/// Prints the addresses of `HOST:PORT`, one on each line, and nothing for a name that has none.
+pub fn print_places(at: str) needs { std.sys.Stdio, bc.native.Quic } fails { std.sys.IoError } {
+    let Some((host, .Some(port))) = split_host(at) else { return }
+    for a in bc.quic.look_up(host, port, bc.space.MAX_PLACES) {
+        std.sys.Stdio.write_out(std.bytes.of_str("${bc.quic.from_native(a).text()}\n").view_of())?
+    }
+}
+
+/// `None` when this is not `HOST:PORT`.
+pub fn port_of(at: str) -> Option<u16> {
+    if !bc.space.is_host(at) { return .None }
+    let (_, port) = split_host(at)?
+    port
+}
+
+/// What `print_places` printed. Other lines count for nothing.
+pub fn read_places(text: str) -> Vec<bc.native.Addr> {
+    let out: Vec<bc.native.Addr> = []
+    for line in std.text.split(text, "\n") {
+        if literal(line) is .Some(a) && !out.contains(a) { out.push(a) }
+    }
+    out.truncate(bc.space.MAX_PLACES)
+    out
+}

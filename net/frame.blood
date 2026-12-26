@@ -1,0 +1,173 @@
+/// What the cores of a space say to each other before and beside the calls: who they are, their logs, their addresses.
+/// It runs on the first stream of a connection, which the dialing side opens.
+namespace bc.net
+
+pub const VERSION: u8 = 1
+
+/// Heads that one frame names. With more, the other side sends entries that are already here, which does no harm.
+const MAX_HEADS: u64 = 256
+const HEAD: u64 = 3
+const MAX_BODY: u64 = 73 + MAX_HEADS * 32
+
+enum Frame {
+    /// `space` is the space that the dialing core speaks for. When it is `joining`, a `Join` follows.
+    Hello { version: u8, space: [u8; 32], joining: bool },
+    Join { secret: [u8; 16], name: str },
+    /// `seen` is the address that the dialing core has from outside.
+    Welcome { seen: Option<bc.native.Addr> },
+    Heads { space: [u8; 32], mark: bc.space.Mark },
+    Entry { space: [u8; 32], raw: std.bytes.Bytes },
+    /// Every entry that the other side lacked is sent.
+    Done { space: [u8; 32] },
+    Place { raw: std.bytes.Bytes },
+    Leave,
+    /// To a relay: a way to this core.
+    Open { key: bc.key.Key },
+    Opened { key: bc.key.Key, channel: u64 },
+    /// The relay has no way to this core.
+    Shut { key: bc.key.Key },
+    /// To a relay: the hash of the secret of an invite. The one who made the invite says it first; the one who joins
+    /// shows it and gets a way to that core. The relay never sees the secret.
+    Door { hash: [u8; 32], key: bc.key.Key },
+    /// Where the sender could be reached without the relay.
+    Direct { places: Vec<bc.native.Addr> },
+    /// From a newer version: skipped.
+    Other,
+}
+
+@derive(Copy, Eq)
+struct Broken {}
+
+fn push_frame(mut out: std.bytes.Bytes, f: Frame) {
+    let at = out.len()
+    out.push_u16_be(0)
+    match f {
+        .Hello { version, space, joining } => {
+            out.push_byte(1)
+            out.push_byte(version)
+            out.push_bytes(space)
+            out.push_byte(if joining { 1 } else { 0 })
+        },
+        .Join { secret, name } => {
+            out.push_byte(2)
+            out.push_bytes(secret)
+            bc.space.push_text(mut out, name)
+        },
+        .Welcome { seen } => {
+            out.push_byte(3)
+            let places: Vec<bc.native.Addr> = if seen is .Some(a) { [a] } else { [] }
+            bc.space.push_places(mut out, places)
+        },
+        .Heads { space, mark } => {
+            out.push_byte(4)
+            out.push_bytes(space)
+            mark.rank.push(mut out)
+            for h in mark.heads[0..std.num.min(mark.heads.len(), MAX_HEADS)] { out.push_bytes(h) }
+        },
+        .Entry { space, raw } => {
+            push_entry_head(mut out, space)
+            out.push_bytes(raw.view_of())
+        },
+        .Done { space } => {
+            out.push_byte(6)
+            out.push_bytes(space)
+        },
+        .Place { raw } => {
+            out.push_byte(7)
+            out.push_bytes(raw.view_of())
+        },
+        .Leave => out.push_byte(8),
+        .Open { key } => {
+            out.push_byte(9)
+            out.push_bytes(key.raw)
+        },
+        .Opened { key, channel } => {
+            out.push_byte(10)
+            out.push_bytes(key.raw)
+            out.push_u64_be(channel)
+        },
+        .Shut { key } => {
+            out.push_byte(11)
+            out.push_bytes(key.raw)
+        },
+        .Door { hash, key } => {
+            out.push_byte(12)
+            out.push_bytes(hash)
+            out.push_bytes(key.raw)
+        },
+        .Direct { places } => {
+            out.push_byte(13)
+            bc.space.push_places(mut out, places)
+        },
+        .Other => out.push_byte(0),
+    }
+    end_frame(mut out, at)
+}
+
+/// Without a copy of the entry in between.
+fn push_entry(mut out: std.bytes.Bytes, space: [u8; 32], raw: [u8]) {
+    let at = out.len()
+    out.push_u16_be(0)
+    push_entry_head(mut out, space)
+    out.push_bytes(raw)
+    end_frame(mut out, at)
+}
+
+priv fn push_entry_head(mut out: std.bytes.Bytes, space: [u8; 32]) {
+    out.push_byte(5)
+    out.push_bytes(space)
+}
+
+priv fn end_frame(mut out: std.bytes.Bytes, at: u64) {
+    let body = out.len() - at - HEAD
+    out.set(at, (body >> 8).to_u8())
+    out.set(at + 1, (body & 255).to_u8())
+}
+
+/// Takes one whole frame from the front of `inbox`; `None` when it is not all here yet.
+fn pull_frame(mut inbox: std.bytes.Bytes) -> Option<Frame> fails { Broken } {
+    if inbox.len() < HEAD { return .None }
+    let body = inbox.byte(0).to_u64() * 256 + inbox.byte(1).to_u64()
+    if body > MAX_BODY { fail Broken {} }
+    if inbox.len() < HEAD + body { return .None }
+    let read = read_frame(inbox.byte(2), inbox.view_range(HEAD, HEAD + body))
+    inbox.consume(HEAD + body)
+    if read is .None { fail Broken {} }
+    read
+}
+
+priv fn read_frame(kind: u8, body: [u8]) -> Option<Frame> {
+    let r = std.bytes.Reader.new(body)
+    let frame: Frame = match kind {
+        1 => .Hello { version: r.u8()?, space: bc.space.array(mut r)?, joining: r.u8()? != 0 },
+        2 => .Join { secret: bc.space.read_secret(mut r)?, name: bc.space.read_text(mut r)? },
+        3 => {
+            let places = bc.space.read_places(mut r)?
+            .Welcome { seen: if places.is_empty() { .None } else { .Some(places[0]) } }
+        },
+        4 => {
+            let space = bc.space.array(mut r)?
+            let rank = bc.space.read_rank(mut r)?
+            let heads: Vec<[u8; 32]> = []
+            while !r.is_empty() { heads.push(bc.space.array(mut r)?) }
+            .Heads { space, mark: bc.space.Mark { rank, heads } }
+        },
+        5 => .Entry { space: bc.space.array(mut r)?, raw: rest(mut r) },
+        6 => .Done { space: bc.space.array(mut r)? },
+        7 => .Place { raw: rest(mut r) },
+        8 => .Leave,
+        9 => .Open { key: bc.space.read_key(mut r)? },
+        10 => .Opened { key: bc.space.read_key(mut r)?, channel: r.u64_be()? },
+        11 => .Shut { key: bc.space.read_key(mut r)? },
+        12 => .Door { hash: bc.space.array(mut r)?, key: bc.space.read_key(mut r)? },
+        13 => .Direct { places: bc.space.read_places(mut r)? },
+        _ => return .Some(.Other),
+    }
+    if r.is_empty() { .Some(frame) } else { .None }
+}
+
+priv fn rest(mut r: std.bytes.Reader) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    if r.take(r.remaining()) is .Some(b) { out.push_bytes(b) }
+    out
+}

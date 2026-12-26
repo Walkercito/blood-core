@@ -1,0 +1,40 @@
+namespace bc.core
+
+test "a name of a program is the same on every system" {
+    assert family("/usr/bin/python3.12") == "python"
+    assert family("-bash") == "bash"
+    assert family("ksh93") == "ksh"
+    assert family("") == ""
+}
+
+test "an interpreter is no prompt only when it was given a script" {
+    let given: Vec<Vec<str>> = [
+        ["python3", "agent.py", "-i"],
+        ["python3", "-c", "x"],
+        ["python3", "-m", "agent"],
+        ["node", "--require", "a.js", "b.js"],
+        ["python3", "-u", "agent.py"],
+    ]
+    for argv in given { assert has_script(argv) }
+    let not_given: Vec<Vec<str>> = [
+        ["python3"],
+        ["python3", "-i", "agent.py"],
+        ["python3", "-ui", "agent.py"],
+        ["python3", "-"],
+        ["node", "--require", "a.js"],
+        ["python3", "-c"],
+        ["deno", "repl"],
+        ["node", "--interactive", "x"],
+        [],
+    ]
+    for argv in not_given { assert !has_script(argv) }
+}
+
+test "a program is told by its file, and one that named itself is no bare interpreter" {
+    assert !is_reader("claude", ["claude"], "/usr/bin/node")
+    assert !is_reader("codex", ["codex", "resume"], "/opt/codex")
+    assert is_reader("node", ["node"], "/usr/bin/node")
+    assert is_reader("agent", ["agent"], "/bin/bash")
+    assert is_reader("ipython", ["/usr/bin/python3", "/usr/bin/ipython"], "/usr/bin/python3")
+    assert is_reader("x", [], "/usr/bin/x")
+}

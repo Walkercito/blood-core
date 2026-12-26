@@ -1,0 +1,189 @@
+namespace bc.core
+
+/// The variable by which a program learns the token of its terminal.
+pub const TOKEN: str = "OSC7577_TOKEN"
+
+/// How a program that asked for it starts again. `file` is the launch file, in the state folder.
+struct Restart { argv: Vec<str>, cwd: str, file: str }
+
+/// Whether what programs asked for can be kept safe in the state folder `dir`. Says why not.
+priv fn resumable(dir: str) -> bool needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    let why = if bc.resume.user() is .None {
+        "it needs a user without special rights"
+    } else if !bc.resume.is_private(dir) { "others may use ${dir}" } else if bc.session.was_open(
+        dir,
+    ) {
+        "others could use ${dir}"
+    } else { return true }
+    std.os.eprint("bc: programs are not started again after a loss (OSC 7577): ${why}\n") ?? ()
+    false
+}
+
+/// Asked before each use, because the folder may be opened while the core runs. Once open, it stays off: what was
+/// saved may be known or changed.
+priv fn resumes(mut c: Core) -> bool needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    if !c.shelf.resumes { return false }
+    if resumable(c.shelf.dir) { return true }
+    c.shelf.resumes = false
+    for i in 0..c.terms.len() { forget_resume(mut c, i) }
+    keep_soon(mut c)
+    false
+}
+
+/// Tells the user that no program of terminal `id` is started again. It never says which program, nor where.
+priv fn stays_ended(id: u32, why: str) needs { std.os.Libc } {
+    std.os.eprint(
+        "bc: the program of ${bc.term.address(id)} is not started again (OSC 7577): ${why}\n",
+    ) ?? ()
+}
+
+/// For a new first program: a token that no other had, so that old output says nothing about it.
+priv fn new_resume(mut c: Core) -> Option<
+    bc.resume.Resume,
+> needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Random } {
+    if !resumes(mut c) { return .None }
+    try { Option<bc.resume.Resume>.Some(bc.resume.Resume.new()?) } catch {
+        e => {
+            std.os.eprint(
+                "bc: a new program cannot ask to be started again (OSC 7577): ${e.message()}\n",
+            ) ?? ()
+            Option<bc.resume.Resume>.None
+        },
+    }
+}
+
+/// The launch file goes after the next save, when no record names it any more.
+priv fn forget_resume(mut c: Core, i: u64) {
+    if c.terms[i].resume is .Some(r) && r.launch is .Some(file) {
+        c.shelf.unused.push(file.clone())
+    }
+    c.terms[i].resume = .None
+    c.rewatch = true
+}
+
+/// Notes what programs of terminal `i` ask for. Nothing starts here.
+priv fn hear_reports(
+    mut c: Core,
+    i: u64,
+    reports: Vec<(u64, std.bytes.Bytes)>,
+) needs { std.sys.Clock, std.sys.Fs, std.os.Libc, std.sys.Process } {
+    let now_s = wall_ms() / 1000
+    for (at, body) in reports {
+        if c.terms[i].killed || !c.terms[i].up() { return }
+        let read = if c.terms[i].resume is .Some(r) {
+            bc.report.read(body.view_of(), r.token, now_s)
+        } else { return }
+        let .Some(report) = read else { continue }
+        if !resumes(mut c) { return }
+        let .Some(next) = c.terms[i].resume.clone() else { return }
+        if !next.takes(report, at, now_s) { continue }
+        let owner = if report.wish is .Again(argv, cwd) { next.owner(report.pid, argv, cwd) } else {
+            Option<bc.resume.Wanted>.None
+        }
+        if owner is .Some(wanted) {
+            let more = std.json.encode(wanted).len()
+            if !has_room(c.shelf.size, more) {
+                stays_ended(c.terms[i].id, "the records of all terminals are too large")
+                continue
+            }
+            c.shelf.size += more
+        } else if report.wish is .Again(_, _) && next.has_wish(report.pid) {
+            stays_ended(c.terms[i].id, "it asked for something else that is refused")
+        }
+        next.note(report, at, move owner)
+        c.terms[i].resume = .Some(next)
+        c.rewatch = true
+        keep_soon(mut c)
+    }
+}
+
+/// Whether what a program asks for, `more` bytes, may still be added to a state of `size` bytes.
+priv fn has_room(size: u64, more: u64) -> bool { size + more <= MAX_WISHED }
+
+/// Drops what programs asked for that have ended by themselves.
+priv fn watch_owners(mut c: Core, i: u64) needs { std.sys.Clock, std.sys.Fs } {
+    if c.stopping || c.terms[i].killed { return }
+    let .Some(next) = c.terms[i].resume.clone() else { return }
+    let (changed, waits) = next.watch(wall_ms())
+    c.rewatch = true
+    if waits { look_soon(mut c, i) }
+    if !changed { return }
+    c.terms[i].resume = .Some(next)
+    keep_soon(mut c)
+}
+
+/// How the program that asked for it starts again in terminal `i`, whose `shell` would start in `cwd` otherwise.
+/// `.None` when none asked, or when it still runs without its terminal.
+priv fn restart_of(mut c: Core, i: u64, shell: Vec<str>, cwd: str) -> Option<
+    Restart,
+> needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Random, std.sys.Env } {
+    if !resumes(mut c) { return .None }
+    let .Some(r) = c.terms[i].resume.clone() else { return .None }
+    let id = c.terms[i].id
+    if r.halfway() {
+        stays_ended(id, "the core ended while it did that")
+        return .None
+    }
+    let .Some(wanted) = r.choice() else { return .None }
+    if !bc.resume.gone(wanted.owner) {
+        stays_ended(id, "it still runs without its terminal")
+        return .None
+    }
+    let place = cwd.clone()
+    if wanted.cwd is .Some(asked) {
+        if !is_folder(asked) {
+            stays_ended(id, "the folder that it asked for is gone")
+            return .None
+        }
+        place = asked.clone()
+    } else if wanted.owner_cwd is .Some(was) && is_folder(was) { place = was.clone() }
+    try {
+        let file = bc.launch.new_name(id)?
+        let command = bc.launch.command(
+            shell,
+            bc.server.program()?,
+            "${c.shelf.dir}/${file}",
+            wanted.ancestors.is_empty(),
+        )
+        let .Some(argv) = command else {
+            stays_ended(
+                id,
+                "the shell of the settings has arguments that it cannot be started behind",
+            )
+            return .None
+        }
+        bc.launch.write(
+            c.shelf.dir,
+            file,
+            bc.launch.Launch {
+                argv: wanted.argv.clone(),
+                cwd: place.clone(),
+                shell: shell.clone(),
+            },
+        )?
+        Option<Restart>.Some(Restart { argv, cwd: place, file })
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            stays_ended(id, "its launch file cannot be written: ${kind}")
+            Option<Restart>.None
+        },
+        std.os.Errno { code } => {
+            stays_ended(id, "its launch file cannot be written: ${std.os.Errno { code }.message()}")
+            Option<Restart>.None
+        },
+    }
+}
+
+/// Has it put on disk that terminal `i` starts its program again by the launch file of `way`, and that nothing else is
+/// to be started for it. Only then may the program start: a core that dies later finds no reason to start it once
+/// more. When the disk refuses, the program does not start at all.
+priv fn commit(mut c: Core, i: u64, move way: Restart) needs { std.sys.Clock } {
+    if c.terms[i].resume is .Some(r) {
+        c.terms[i].resume = .Some(
+            bc.resume.Resume { rearmed: true, launch: .Some(way.file.clone()), ..r.clone() },
+        )
+    }
+    c.terms[i].revive_at = .Some(AFTER_SAVE)
+    c.shelf.dirty = true
+    owe(mut c, Owed { term: c.terms[i].id, then: .Again(way) })
+}

@@ -1,0 +1,418 @@
+namespace bc.core
+
+/// Steps both processes in one thread until the core answers `line`.
+priv fn ask(
+    mut h: bc.holder.Holder,
+    mut c: Core,
+    mut disk: Writer,
+    mut me: bc.conn.Conn,
+    line: str,
+) -> str needs { std.sys.Poll, std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, pty.PtySys, bc.group.Sys, std.os.Libc, std.sys.ProcSys, bc.pidfd.Sys, bc.child.Linux, std.sys.Random, bc.native.Quic } fails { std.sys.IoError, BadHolder } {
+    me.tx.push_bytes(std.bytes.of_str("${line}\n").view_of())
+    let deadline = std.sys.Clock.now() + 5000000000
+    while std.sys.Clock.now() < deadline {
+        me.flush()
+        c.step(.Some(5000000))?
+        h.step(.Some(5000000))?
+        disk.step()
+        me.fill()
+        let n = me.rx.len()
+        if n > 0 && me.rx.byte(n - 1) == '\n' {
+            let answer = std.text.from_utf8_lossy(me.rx.view_of())
+            me.rx.clear()
+            return answer
+        }
+    }
+    "no answer"
+}
+
+priv fn first_word(version: u32) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let said = std.json.encode(bc.holder.Welcome { version, pid: .None, terminals: [] })
+    bc.frame.push(mut out, 0, bc.holder.WELCOME, std.bytes.of_str(said).view_of())
+    out
+}
+
+/// Whether this core could not use the holder that said `rx`.
+priv fn is_refused(rx: std.bytes.Bytes) -> bool {
+    let _ = has_greeted(rx) catch { BadHolder {} => { return true } }
+    false
+}
+
+test "a holder of another bc is known by its first word, once all of it is here" {
+    let ours = first_word(bc.holder.VERSION)
+    assert has_greeted(ours)?
+    let part = std.bytes.Bytes.new()
+    part.push_bytes(ours.view_range(0, ours.len() - 1))
+    assert !has_greeted(part)?
+    assert is_refused(first_word(bc.holder.VERSION + 1))
+}
+
+test "a new core finds the programs of the one before it" {
+    provide {
+        std.sys.Host,
+        bc.native.Quic,
+        std.os.Libc,
+        pty.PtySys,
+        bc.group.Sys,
+        std.sys.ProcSys,
+        bc.pidfd.Sys,
+        bc.child.Linux,
+    } {
+        let dir = std.test.TempDir.with_prefix("bc")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let hold = "${dir.path()}/holder.sock"
+        let front = "${dir.path()}/core.sock"
+        let state = "${dir.path()}"
+        let h = bc.holder.Holder.open(bc.local.listen(hold)?)?
+        defer bc.holder.Holder.close(move h)
+        {
+            let c = Core.open(
+                bc.local.listen(front)?,
+                bc.conn.Conn.new(std.sys.Unix.connect(hold)?),
+                [],
+                Past.read(state, state)?,
+                "${dir.path()}/config",
+                front,
+                .None,
+            )?
+            defer Core.close(move c)
+            let (near, far) = std.sys.Unix.pair()?
+            c.help(move near, 0)
+            let disk = Writer.new(move far)
+            defer Writer.close(move disk)
+            let me = bc.conn.Conn.new(std.sys.Unix.connect(front)?)
+            defer bc.conn.Conn.close(move me)
+            let ran = ask(
+                mut h,
+                mut c,
+                mut disk,
+                mut me,
+                "{\"id\":1,\"method\":\"terminal.run\",\"params\":{\"name\":\"a\",\"line\":\"echo up; read x; exit 4\"}}",
+            )?
+            assert ran.contains("\"address\":\"t1\"")
+            assert ask(
+                mut h,
+                mut c,
+                mut disk,
+                mut me,
+                "{\"id\":2,\"method\":\"terminal.run\",\"params\":{\"argv\":[\"/nope\"]}}",
+            )?.contains("spawn_failed")
+            assert ask(
+                mut h,
+                mut c,
+                mut disk,
+                mut me,
+                "{\"id\":3,\"method\":\"terminal.rm\",\"params\":{\"terminal\":\"a\"}}",
+            )?.contains("live")
+            for (at, id) in [
+                (std.sys.Clock.now() - PIECE_NS, "0000000000000001"),
+                (std.sys.Clock.now(), "0000000000000002"),
+            ] {
+                put_begin(
+                    mut c,
+                    1,
+                    bc.ask.PutBegin { transfer: id.clone(), terminal: "a", name: "x", bytes: 1 },
+                    at,
+                )?
+            }
+            c.step(.Some(0))?
+            assert transfer(c, 1, "0000000000000001") is .None
+                && transfer(c, 1, "0000000000000002") is .Some(_)
+            assert ask(mut h, mut c, mut disk, mut me, "not json")?.contains("-32700")
+        }
+        let c = Core.open(
+            bc.local.listen(front)?,
+            bc.conn.Conn.new(std.sys.Unix.connect(hold)?),
+            [],
+            Past.read(state, state)?,
+            "${dir.path()}/config",
+            front,
+            .None,
+        )?
+        defer Core.close(move c)
+        let (near, far) = std.sys.Unix.pair()?
+        c.help(move near, 0)
+        let disk = Writer.new(move far)
+        defer Writer.close(move disk)
+        let me = bc.conn.Conn.new(std.sys.Unix.connect(front)?)
+        defer bc.conn.Conn.close(move me)
+        assert ask(
+            mut h,
+            mut c,
+            mut disk,
+            mut me,
+            "{\"id\":4,\"method\":\"terminal.send\",\"params\":{\"terminal\":\"a\",\"text\":\"go\",\"wait\":true}}",
+        )?.contains("\"exit_code\":4")
+        assert ask(
+            mut h,
+            mut c,
+            mut disk,
+            mut me,
+            "{\"id\":5,\"method\":\"terminal.read\",\"params\":{\"terminal\":\"a\"}}",
+        )?.contains("up")
+    }
+}
+
+test "a terminal that was removed stays removed, and one without a record is taken in" {
+    provide {
+        std.sys.Host,
+        bc.native.Quic,
+        std.os.Libc,
+        pty.PtySys,
+        bc.group.Sys,
+        std.sys.ProcSys,
+        bc.pidfd.Sys,
+        bc.child.Linux,
+    } {
+        let dir = std.test.TempDir.with_prefix("bc")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let hold = "${dir.path()}/holder.sock"
+        let front = "${dir.path()}/core.sock"
+        let h = bc.holder.Holder.open(bc.local.listen(hold)?)?
+        defer bc.holder.Holder.close(move h)
+        {
+            let before = bc.conn.Conn.new(std.sys.Unix.connect(hold)?)
+            defer bc.conn.Conn.close(move before)
+            let programs: Vec<(u32, str)> = [(1, "exit 0"), (2, "exec sleep 60")]
+            for (id, script) in programs {
+                let spawn = bc.holder.Spawn {
+                    program: "/bin/sh",
+                    args: ["-c", script.clone()],
+                    cwd: "/",
+                    env: [],
+                    rows: 24,
+                    cols: 80,
+                }
+                bc.frame.push(
+                    mut before.tx,
+                    id,
+                    bc.holder.SPAWN,
+                    std.bytes.of_str(std.json.encode(spawn)).view_of(),
+                )
+            }
+            let deadline = std.sys.Clock.now() + 5000000000
+            while !std.text.from_utf8_lossy(before.rx.view_of()).contains("\"code\":0") {
+                assert std.sys.Clock.now() < deadline
+                before.flush()
+                h.step(.Some(5000000))?
+                before.fill()
+            }
+        }
+        std.sys.Fs.write_atomic(
+            state_path(dir.path()),
+            std.bytes.of_str("{\"next\":2,\"terminals\":[]}").view_of(),
+        )?
+        let c = Core.open(
+            bc.local.listen(front)?,
+            bc.conn.Conn.new(std.sys.Unix.connect(hold)?),
+            [],
+            Past.read(dir.path(), dir.path())?,
+            "${dir.path()}/config",
+            front,
+            .None,
+        )?
+        defer Core.close(move c)
+        let (near, far) = std.sys.Unix.pair()?
+        c.help(move near, 0)
+        let disk = Writer.new(move far)
+        defer Writer.close(move disk)
+        let me = bc.conn.Conn.new(std.sys.Unix.connect(front)?)
+        defer bc.conn.Conn.close(move me)
+        let list = ask(
+            mut h,
+            mut c,
+            mut disk,
+            mut me,
+            "{\"id\":1,\"method\":\"terminal.list\",\"params\":{\"all\":true}}",
+        )?
+        assert !list.contains("\"t1\"")
+        assert list.contains("\"t2\"")
+        assert c.next == 3
+    }
+}
+
+test "a kept terminal that was lost too often in a row ends" {
+    provide {
+        std.sys.Host,
+        bc.native.Quic,
+        std.os.Libc,
+        pty.PtySys,
+        bc.group.Sys,
+        std.sys.ProcSys,
+        bc.pidfd.Sys,
+        bc.child.Linux,
+    } {
+        let dir = std.test.TempDir.with_prefix("bc")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let hold = "${dir.path()}/holder.sock"
+        let front = "${dir.path()}/core.sock"
+        let h = bc.holder.Holder.open(bc.local.listen(hold)?)?
+        defer bc.holder.Holder.close(move h)
+        let c = Core.open(
+            bc.local.listen(front)?,
+            bc.conn.Conn.new(std.sys.Unix.connect(hold)?),
+            [],
+            Past.read(dir.path(), dir.path())?,
+            "${dir.path()}/config",
+            front,
+            .None,
+        )?
+        defer Core.close(move c)
+        let (near, far) = std.sys.Unix.pair()?
+        c.help(move near, 0)
+        let disk = Writer.new(move far)
+        defer Writer.close(move disk)
+        let me = bc.conn.Conn.new(std.sys.Unix.connect(front)?)
+        defer bc.conn.Conn.close(move me)
+        let ran = ask(
+            mut h,
+            mut c,
+            mut disk,
+            mut me,
+            "{\"id\":1,\"method\":\"terminal.run\",\"params\":{\"name\":\"a\",\"keep\":true,\"line\":\"read x; kill -9 $$$$\"}}",
+        )?
+        assert ran.contains("\"address\":\"t1\"")
+        c.terms[0].losses = PAUSES_MS.len()
+        assert ask(
+            mut h,
+            mut c,
+            mut disk,
+            mut me,
+            "{\"id\":2,\"method\":\"terminal.send\",\"params\":{\"terminal\":\"a\",\"text\":\"go\",\"wait\":true}}",
+        )?.contains("\"signal\":9")
+        assert ask(
+            mut h,
+            mut c,
+            mut disk,
+            mut me,
+            "{\"id\":3,\"method\":\"terminal.get\",\"params\":{\"terminal\":\"a\"}}",
+        )?.contains("\"state\":\"finished\"")
+    }
+}
+
+/// Stands between a core and its holder, which it stops for good before it tells the start of program number `n`.
+linear struct Between { near: bc.conn.Conn, far: bc.conn.Conn, starts: u64, cut: u64 }
+
+/// Carries what both said. Returns the id of the process whose start it kept for itself.
+priv fn Between.step(mut b: Between) -> Option<
+    u32,
+> needs { std.sys.Net } fails { std.json.Bad, bc.frame.TooLong } {
+    b.near.fill()
+    b.far.tx.push_bytes(b.near.rx.view_of())
+    b.near.rx.clear()
+    b.far.flush()
+    b.far.fill()
+    while bc.frame.next(b.far.rx, 0)? is .Some(head) {
+        if head.kind == bc.holder.SPAWNED {
+            b.starts += 1
+            if b.starts == b.cut {
+                return .Some(
+                    std.json.decode_bytes<bc.holder.Spawned>(
+                        b.far.rx.view_range(head.from, head.to),
+                    )?.pid,
+                )
+            }
+        }
+        b.near.tx.push_bytes(b.far.rx.view_range(0, head.to))
+        b.far.rx.consume(head.to)
+    }
+    b.near.flush()
+    .None
+}
+
+priv fn Between.close(move b: Between) needs { std.sys.Net } {
+    let Between { near, far, .. } = move b
+    near.close()
+    far.close()
+}
+
+test "a program that started counts, also when the connection broke before the holder could say so" {
+    provide {
+        bc.native.Quic,
+        std.sys.Host,
+        std.os.Libc,
+        pty.PtySys,
+        bc.group.Sys,
+        std.sys.ProcSys,
+        bc.pidfd.Sys,
+        bc.child.Linux,
+    } {
+        let ways: Vec<(u64, bool, str)> = [(1, false, "cat"), (2, true, "kill -TERM $$$$")]
+        for (cut, keep, line) in ways {
+            let dir = std.test.TempDir.with_prefix("bc")?
+            defer std.test.TempDir.close_quiet(move dir)
+            let state = "${dir.path()}"
+            let front = "${state}/core.sock"
+            let h = bc.holder.Holder.open(bc.local.listen("${state}/real.sock")?)?
+            defer bc.holder.Holder.close(move h)
+            let door = std.sys.Unix.listen("${state}/holder.sock", 8)?
+            defer std.sys.Net.close_quiet(move door)
+            let c = Core.open(
+                bc.local.listen(front)?,
+                bc.conn.Conn.new(std.sys.Unix.connect("${state}/holder.sock")?),
+                [],
+                Past.read(state, state)?,
+                "${state}/config",
+                front,
+                .None,
+            )?
+            defer Core.close(move c)
+            let (io, disk_io) = std.sys.Unix.pair()?
+            c.help(move io, 0)
+            let disk = Writer.new(move disk_io)
+            defer Writer.close(move disk)
+            let me = bc.conn.Conn.new(std.sys.Unix.connect(front)?)
+            defer bc.conn.Conn.close(move me)
+
+            me.tx.push_bytes(
+                std.bytes.of_str(
+                    "{\"id\":1,\"method\":\"events.subscribe\"}\n{\"id\":2,\"method\":\"terminal.run\",\"params\":{\"name\":\"a\",\"keep\":${keep},\"line\":\"${line}\"}}\n",
+                ).view_of(),
+            )
+            let last = "\"type\":\"${if keep { "restarted" } else { "created" }}\""
+            let pid = Option<u32>.None
+            c.holders[0].path = "${state}/holder.sock"
+            c.holders[0].since = std.sys.Clock.now() - RELINK_NS
+            let linked: u64 = 0
+            for _ in 0..2 {
+                let patience = std.sys.Clock.now() + 5000000000
+                while c.holders[0].since == linked && std.sys.Clock.now() < patience {
+                    c.step(.Some(2000000))?
+                }
+                assert c.holders[0].since != linked
+                linked = c.holders[0].since
+                let b = Between {
+                    near: bc.conn.Conn.new(std.sys.Unix.accept(door)?),
+                    far: bc.conn.Conn.new(std.sys.Unix.connect("${state}/real.sock")?),
+                    starts: 0,
+                    cut,
+                }
+                defer Between.close(move b)
+                let until = std.sys.Clock.now() + 5000000000
+                let kept = false
+                while !kept && std.sys.Clock.now() < until {
+                    me.flush()
+                    c.step(.Some(2000000))?
+                    if b.step()? is .Some(p) {
+                        pid = .Some(p)
+                        kept = true
+                    }
+                    h.step(.Some(2000000))?
+                    disk.step()
+                    me.fill()
+                    let said = std.text.from_utf8_lossy(me.rx.view_of())
+                    if said.contains("\"id\":2,\"result\"") && said.contains(last) { break }
+                }
+            }
+            assert pid is .Some(_)
+            let .Some(i) = find(c, 1) else { return assert false }
+            assert c.terms[i].info.pid == pid && c.terms[i].info.reason is .None
+            assert c.terms[i].info.signal is .None
+            let said = std.text.from_utf8_lossy(me.rx.view_of())
+            assert said.contains("\"id\":2,\"result\"")
+            assert std.text.split(said, "\"type\":\"created\"").len() == 2
+            assert std.text.split(said, "\"type\":\"restarted\"").len() == if keep { 2 } else { 1 }
+        }
+    }
+}

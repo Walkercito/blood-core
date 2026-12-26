@@ -1,0 +1,73 @@
+namespace bc.core
+
+priv fn wrong(text: str) -> str {
+    try {
+        let _ = settings_of(text)?
+        ""
+    } catch { why => why.message }
+}
+
+test "settings are read as TOML" {
+    let s = settings_of(
+        "# mine\nnotes = false # quiet\r\nshell = [\n  \"n\\\"u\", '--\\x', # both kinds\n]\n\n draft_wait=1.5",
+    )?
+    assert !s.notes
+    assert s.shell == ["n\"u", "--\\x"]
+    assert s.draft_ns == .Some(1500 * MS)
+    let all = settings_of(
+        "headless = \"200x120\"\nhistory_mb = 0.5\nrestore_screen = true\nnotes_quiet = 0\nwait_timeout = 2\ndetach_key = 'Ctrl+Q'",
+    )?
+    assert all.size.cols == 200 && all.size.rows == 120 && all.history == 524288 && all.restore
+    assert all.quiet_ns == .Some(0) && all.wait_s == 2.0 && all.detach == 0x11
+    assert settings_of("detach_key = 'ctrl+\\'")?.detach == 0x1c
+    assert settings_of("socket = '/a/b.sock'")?.socket == "/a/b.sock"
+    let none = settings_of("")?
+    assert none.size.cols == 200 && none.history == 5242880 && !none.restore && none.wait_s == 180.0
+        && none.detach == 0x1c
+    assert none.notes && none.shell.is_empty() && none.draft_ns is .None
+    assert settings_of("draft_wait = 0")?.draft_ns == .Some(0)
+}
+
+test "a bad settings file says where and why" {
+    let cases = [
+        ("notes = maybe", "line 1: notes is true or false"),
+        ("\nnotes", "line 2: expected a setting like draft_wait = 60"),
+        ("[notes]\n", "line 1: expected a setting like draft_wait = 60"),
+        ("shell = \"nu\"", "line 1: shell is a list, like [\"nu\"]"),
+        ("shell = []", "line 1: shell needs a program, like [\"nu\"]"),
+        ("shell = [\"\"]", "line 1: shell needs a program, like [\"nu\"]"),
+        ("shell = [\"nu", "line 1: a string has no end"),
+        ("shell = [\"nu\\", "line 1: a string has no end"),
+        ("shell = [\"a\" \"b\"]", "line 1: expected , or ] in the list"),
+        ("shell = [", "line 1: expected a string in quotes"),
+        ("shell = [\"\\q\"]", "line 1: a string has an escape that is not known"),
+        ("draft_wait = soon", "line 1: draft_wait is a number of seconds"),
+        ("draft_wait = ", "line 1: draft_wait is a number of seconds"),
+        ("draft_wait = -1", "line 1: draft_wait is a number of seconds from 0"),
+        ("notes_quiet = -0.1", "line 1: notes_quiet is a number of seconds from 0"),
+        ("wait_timeout = -1", "line 1: wait_timeout is a number of seconds from 0"),
+        ("history_mb = -5", "line 1: history_mb is a number of MB from 0"),
+        ("draft_wait = 1e99", "line 1: draft_wait is a number of seconds up to a billion"),
+        ("notes = true notes = true", "line 1: one setting for each line"),
+        ("notes = true\nnotes = true", "line 2: notes is set twice"),
+        (
+            "headless = \"0x5\"",
+            "line 1: headless is a size in columns and rows up to ${MAX_SIDE}, like \"200x120\"",
+        ),
+        (
+            "headless = \"80\"",
+            "line 1: headless is a size in columns and rows up to ${MAX_SIDE}, like \"200x120\"",
+        ),
+        (
+            "detach_key = \"ctrl+[\"",
+            "line 1: detach_key is ctrl+ and a letter or one of @ \\ ] ^ _, like 'ctrl+q'",
+        ),
+        (
+            "detach_key = \"q\"",
+            "line 1: detach_key is ctrl+ and a letter or one of @ \\ ] ^ _, like 'ctrl+q'",
+        ),
+        ("socket = 'core.sock'", "line 1: socket needs a whole path, from /"),
+        ("wait = 1", "line 1: no setting wait; there are ${SETTINGS}"),
+    ]
+    for (text, why) in cases { assert wrong(text) == why }
+}

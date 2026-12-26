@@ -1,0 +1,51 @@
+namespace bc.api
+
+test "each end of a range of invisible characters is dropped, and its neighbours stay" {
+    for (from, to) in STEERING {
+        for ch in [from, to] {
+            let text = ""
+            std.text.push_scalar(mut text, ch)
+            assert clean("a${text}b") == "ab"
+        }
+        for ch in [from - 1, to + 1] {
+            assert steers(ch) == STEERING.any(|r| ch >= r.0 && ch <= r.1)
+        }
+    }
+    for ch in ["é", "ñ", "中", "👍", "→"] { assert clean(ch) == ch }
+}
+
+test "the known ways to hide words are in the ranges" {
+    for ch in [
+        0x9Bu32,
+        0xAD,
+        0x200B,
+        0x200D,
+        0x202E,
+        0x2066,
+        0xFE0F,
+        0xFEFF,
+        0xE0041,
+        0xE007F,
+        0xE0100,
+    ] {
+        assert steers(ch)
+    }
+}
+
+test "an invisible character above the first plane becomes a pair that JSON reads back" {
+    let hidden = ""
+    std.text.push_scalar(mut hidden, 0xE0041)
+    let shown = inert(std.json.encode(hidden))
+    assert shown == "\"\\udb40\\udc41\""
+    assert std.json.decode<str>(shown)? == hidden
+}
+
+test "only the invisible characters of a text are dropped or escaped, at its ends too" {
+    let text = "\u{200B}é中\u{7F}a\u{202E}\u{AD}👍ñ\u{FEFF}"
+    assert calm(text) == "é中a👍ñ"
+    assert inert(text) == "\\u200bé中\\u007fa\\u202e\\u00ad👍ñ\\ufeff"
+    for plain in ["", "a", "é→👍"] {
+        assert calm(plain) == plain
+        assert inert(plain) == plain
+    }
+}

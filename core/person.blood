@@ -1,0 +1,169 @@
+namespace bc.term
+
+/// How long a person has to leave the keys alone before others type.
+pub const QUIET_NS: u64 = 3000000000
+
+/// The longest unfinished sequence to keep for the next piece of input.
+const MAX_CUT: u64 = 4096
+const ESC: u8 = 0x1b
+const CTRL_C: u8 = 3
+const CTRL_U: u8 = 21
+const BACKSPACE: u8 = 127
+
+/// Bits of the modifier number of a key report, less one.
+const SHIFT: u64 = 1
+const ALT: u64 = 2
+const KEY_C: u64 = 99
+const KEY_U: u64 = 117
+const CTRL: u64 = 4
+const SUPER: u64 = 8
+
+/// Guesses from what viewers type whether a person is in the middle of something. Programs do not tell what
+/// is in their prompt, so the draft is a count of characters, right for typing and wrong after an edit in place.
+@derive(std.Json)
+pub struct Person {
+    priv key_at: Option<u64>,
+    priv draft: u64,
+    /// The last key sent the draft or cleared it.
+    priv done: bool,
+    priv pasting: bool,
+    priv cut: Vec<u8>,
+}
+
+pub fn Person.new() -> Person {
+    Person { key_at: .None, draft: 0, done: false, pasting: false, cut: [] }
+}
+
+/// When others may type: soon after a draft was sent, else after a pause, which is longer for a message
+/// (`whole`) while a draft would be sent along with it.
+pub fn Person.quiet_at(p: Person, whole: bool, draft_ns: u64, quiet_ns: u64) -> u64 {
+    let .Some(at) = p.key_at else { return 0 }
+    if p.done { return at + bc.core.PASTE_GAP_MS * bc.core.MS }
+    at + if whole && p.draft > 0 { std.num.max(draft_ns, quiet_ns) } else { quiet_ns }
+}
+
+pub fn Person.saw(mut p: Person, bytes: [u8], now: u64) {
+    let all = std.mem.replace(mut p.cut, [])
+    for b in bytes { all.push(b) }
+    let at: u64 = 0
+    while at < all.len() {
+        let .Some(end) = sequence_end(all, at) else {
+            if all.len() - at <= MAX_CUT { p.cut = all[at..all.len()].to_vec() }
+            return
+        }
+        p.take(all[at..end], now)
+        at = end
+    }
+}
+
+/// What others typed after the draft: with a key that sends or clears a line, nothing of it is left.
+pub fn Person.others(mut p: Person, bytes: [u8]) {
+    let same = Person.new()
+    same.saw(bytes, 0)
+    if same.done { p.draft = 0 }
+}
+
+/// Whether someone typed since the program started.
+pub fn Person.typed(p: Person) -> bool { p.key_at is .Some(_) }
+
+/// `.None` when the sequence at `at` goes on in the next piece. An Escape at the very end is the key.
+priv fn sequence_end(b: [u8], at: u64) -> Option<u64> {
+    if b[at] != ESC || at + 1 == b.len() || b[at + 1] == ESC { return .Some(at + 1) }
+    let kind = b[at + 1]
+    let left = b.len() - at
+    if kind == 'O' { return if left >= 3 { .Some(at + 3) } else { .None } }
+    if kind == '[' {
+        if left >= 3 && b[at + 2] == 'M' { return if left >= 6 { .Some(at + 6) } else { .None } }
+        for i in at + 2..b.len() { if b[i] >= 0x40 && b[i] <= 0x7e { return .Some(i + 1) } }
+        return .None
+    }
+    if kind == ']' || kind == 'P' || kind == '_' {
+        for i in at + 2..b.len() {
+            if b[i] == 7 { return .Some(i + 1) }
+            if b[i] == '\\' && b[i - 1] == ESC { return .Some(i + 1) }
+        }
+        return .None
+    }
+    .Some(at + 2)
+}
+
+priv fn Person.take(mut p: Person, one: [u8], now: u64) {
+    let text = std.text.from_utf8_lossy(one)
+    if text == "\x1b[200~" {
+        p.pasting = true
+        return
+    }
+    if text == "\x1b[201~" {
+        p.pasting = false
+        return
+    }
+    if p.pasting {
+        p.add(now)
+        return
+    }
+    let first = one[0]
+    if one.len() == 1 {
+        if first == '\r' || first == CTRL_C || first == CTRL_U { p.clear(now) } else if first
+            == BACKSPACE
+            || first == 8 { p.erase(now) } else if first == '\n' || first >= 32 && first < 0x80
+            || first >= 0xc0 { p.add(now) } else { p.touch(now) }
+        return
+    }
+    if one[1] == '[' {
+        p.report(one, now)
+        return
+    }
+    if one[1] == ']' || one[1] == 'P' || one[1] == '_' { return }
+    if one[1] == '\r' { p.add(now) } else { p.touch(now) }
+}
+
+/// Answers of the viewer's terminal, the mouse and the focus come the same way as keys, but no person typed them.
+priv fn Person.report(mut p: Person, one: [u8], now: u64) {
+    let last = one[one.len() - 1]
+    let body = std.text.from_utf8_lossy(one[2..one.len() - 1])
+    let mark: u8 = if body.is_empty() { 0 } else { body.byte(0) }
+    if mark == '<' || mark == '?' || mark == '>' || mark == '=' || mark == 'M' { return }
+    if mark == 0 && (last == 'I' || last == 'O') { return }
+    if last == 'c' || last == 'n' || last == 'y' || last == 't' || last == 'R' { return }
+    let parts = std.text.split(body, ";")
+    let how = std.text.split(if parts.len() > 1 { parts[1].clone() } else { "1" }, ":")
+    if how.len() > 1 && how[1] == "3" { return }
+    let held = std.num.max(std.text.parse_u64(how[0]) ?? 1, 1) - 1
+    if last == 'u' {
+        p.press(std.text.parse_u64(std.text.split(parts[0], ":")[0]) ?? 0, held, now)
+    } else if last == '~' && parts.len() == 3 && parts[0] == "27" {
+        p.press(std.text.parse_u64(parts[2]) ?? 0, held, now)
+    } else { p.touch(now) }
+}
+
+priv fn Person.press(mut p: Person, code: u64, held: u64, now: u64) {
+    let ctrl = held & CTRL != 0
+    let plain = held & (ALT | CTRL | SUPER) == 0
+    let private_use = code >= 0xe000 && code <= 0xf8ff
+    if code == 13 {
+        if plain && held & SHIFT == 0 { p.clear(now) } else { p.add(now) }
+    } else if code == 127 { p.erase(now) } else if ctrl && (code == KEY_C || code == KEY_U) {
+        p.clear(now)
+    } else if plain && code >= 32 && !private_use { p.add(now) } else { p.touch(now) }
+}
+
+priv fn Person.touch(mut p: Person, now: u64) {
+    p.key_at = .Some(now)
+    p.done = false
+}
+
+priv fn Person.add(mut p: Person, now: u64) {
+    p.touch(now)
+    p.draft += 1
+}
+
+priv fn Person.erase(mut p: Person, now: u64) {
+    p.touch(now)
+    p.draft -= std.num.min(p.draft, 1)
+}
+
+priv fn Person.clear(mut p: Person, now: u64) {
+    p.touch(now)
+    p.draft = 0
+    p.done = true
+}

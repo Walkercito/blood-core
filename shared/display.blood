@@ -1,0 +1,103 @@
+namespace bc.display
+
+const MAX_CELL: u16 = 1024
+const FG: str = "#ffffff"
+const BG: str = "#282c34"
+const CELL_WIDTH: u16 = 10
+const CELL_HEIGHT: u16 = 20
+
+/// How the terminal of a person looks. Programs ask their terminal for it, to choose colors and to size images.
+/// What is left out stays as this viewer said before, and is `FG`, `BG` and `CELL` until it says so.
+@derive(std.Json, Eq, bc.schema.Described)
+@std.Json(deny_unknown_fields)
+pub struct Display {
+    /// `#rrggbb`, like the other two.
+    fg: Option<str> = .None,
+    bg: Option<str> = .None,
+    cursor: Option<str> = .None,
+    /// Width and height of one character in pixels.
+    cell: Option<Vec<u16>> = .None,
+}
+
+pub fn Display.good(d: Display) -> bool {
+    for color in [d.fg.clone(), d.bg.clone(), d.cursor.clone()] {
+        if color is .Some(text) && rgb(text) is .None { return false }
+    }
+    let .Some(cell) = d.cell else { return true }
+    cell.len() == 2 && cell[0] > 0 && cell[1] > 0 && cell[0] <= MAX_CELL && cell[1] <= MAX_CELL
+}
+
+pub fn Display.over(d: Display, old: Display) -> Display {
+    Display {
+        fg: if d.fg is .None { old.fg.clone() } else { d.fg.clone() },
+        bg: if d.bg is .None { old.bg.clone() } else { d.bg.clone() },
+        cursor: if d.cursor is .None { old.cursor.clone() } else { d.cursor.clone() },
+        cell: if d.cell is .None { old.cell.clone() } else { d.cell.clone() },
+    }
+}
+
+/// Every value, with the defaults for what nobody said. The cursor has the color of the text.
+pub fn Display.full(d: Display) -> Display {
+    let fg = d.fg.clone() ?? FG
+    Display {
+        fg: .Some(fg.clone()),
+        bg: .Some(d.bg.clone() ?? BG),
+        cursor: .Some(d.cursor.clone() ?? fg),
+        cell: .Some(d.cell.clone() ?? [CELL_WIDTH, CELL_HEIGHT]),
+    }
+}
+
+/// What a viewer says about itself while it watches.
+pub struct Facts {
+    display: Display,
+    /// The size it wants when it leads. Only for one that agreed on size control.
+    size: Option<bc.holder.Size>,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct Said {
+    fg: Option<str> = .None,
+    bg: Option<str> = .None,
+    cursor: Option<str> = .None,
+    cell: Option<Vec<u16>> = .None,
+    size: Option<bc.holder.Size> = .None,
+}
+
+/// `.None` when these are no facts or one of the values is wrong.
+pub fn read(text: [u8]) -> Option<Facts> {
+    let s = std.json.decode_bytes<Said>(text) catch { std.json.Bad { .. } => return .None }
+    let display = Display {
+        fg: s.fg.clone(),
+        bg: s.bg.clone(),
+        cursor: s.cursor.clone(),
+        cell: s.cell.clone(),
+    }
+    if display.good() { .Some(Facts { display, size: s.size }) } else { .None }
+}
+
+/// What `read` takes.
+pub fn text(f: Facts) -> str {
+    std.json.encode(
+        Said {
+            fg: f.display.fg.clone(),
+            bg: f.display.bg.clone(),
+            cursor: f.display.cursor.clone(),
+            cell: f.display.cell.clone(),
+            size: f.size,
+        },
+    )
+}
+
+pub fn rgb(text: str) -> Option<Vec<u8>> {
+    if text.len() != 7 || text.byte(0) != '#' { return .None }
+    let parts: Vec<u8> = [0u8, 0, 0]
+    for at in 0u64..6 {
+        let ch = text.byte(at + 1)
+        let digit = if ch >= '0' && ch <= '9' { ch - '0' } else if ch >= 'a' && ch <= 'f' {
+            ch - 'a' + 10
+        } else if ch >= 'A' && ch <= 'F' { ch - 'A' + 10 } else { return .None }
+        parts[at / 2] = parts[at / 2] * 16 + digit
+    }
+    .Some(parts)
+}

@@ -1,0 +1,110 @@
+namespace bc.core
+
+struct Shape { name: str, schema: str }
+
+/// Every record that `TABLE` or another record refers to.
+const SHAPES: Vec<Shape> = [
+    Shape { name: "Attached", schema: bc.schema.Described.schema<bc.api.Attached>() },
+    Shape { name: "Brief", schema: bc.schema.Described.schema<bc.api.Brief>() },
+    Shape { name: "BriefList", schema: bc.schema.Described.schema<bc.api.BriefList>() },
+    Shape { name: "BriefMachine", schema: bc.schema.Described.schema<bc.api.BriefMachine>() },
+    Shape { name: "CoreName", schema: bc.schema.Described.schema<bc.api.CoreName>() },
+    Shape { name: "Display", schema: bc.schema.Described.schema<bc.display.Display>() },
+    Shape { name: "Doc", schema: bc.schema.Described.schema<bc.api.Doc>() },
+    Shape { name: "Done", schema: bc.schema.Described.schema<bc.api.Done>() },
+    Shape { name: "Exec", schema: bc.schema.Described.schema<bc.api.Exec>() },
+    Shape { name: "StreamReady", schema: bc.schema.Described.schema<bc.api.StreamReady>() },
+    Shape { name: "FileDone", schema: bc.schema.Described.schema<bc.api.FileDone>() },
+    Shape { name: "FileText", schema: bc.schema.Described.schema<bc.api.FileText>() },
+    Shape { name: "Finished", schema: bc.schema.Described.schema<bc.api.Finished>() },
+    Shape { name: "FirstMessage", schema: bc.schema.Described.schema<bc.api.FirstMessage>() },
+    Shape { name: "Foreground", schema: bc.schema.Described.schema<bc.api.Foreground>() },
+    Shape { name: "Hello", schema: bc.schema.Described.schema<bc.api.Hello>() },
+    Shape { name: "Holder", schema: bc.schema.Described.schema<bc.api.Holder>() },
+    Shape { name: "Interrupted", schema: bc.schema.Described.schema<bc.api.Interrupted>() },
+    Shape { name: "Machine", schema: bc.schema.Described.schema<bc.api.Machine>() },
+    Shape { name: "Machines", schema: bc.schema.Described.schema<bc.api.Machines>() },
+    Shape { name: "Pressed", schema: bc.schema.Described.schema<bc.api.Pressed>() },
+    Shape { name: "ReadResult", schema: bc.schema.Described.schema<bc.api.ReadResult>() },
+    Shape { name: "Received", schema: bc.schema.Described.schema<bc.api.Received>() },
+    Shape { name: "Refusal", schema: bc.schema.Described.schema<bc.api.Refusal>() },
+    Shape { name: "Space", schema: bc.schema.Described.schema<bc.api.Space>() },
+    Shape { name: "NetworkMember", schema: bc.schema.Described.schema<bc.api.NetworkMember>() },
+    Shape { name: "NetworkBlocked", schema: bc.schema.Described.schema<bc.api.NetworkBlocked>() },
+    Shape { name: "NetworkLink", schema: bc.schema.Described.schema<bc.api.NetworkLink>() },
+    Shape { name: "NetworkStatus", schema: bc.schema.Described.schema<bc.api.NetworkStatus>() },
+    Shape { name: "NetworkNew", schema: bc.schema.Described.schema<bc.api.NetworkNew>() },
+    Shape { name: "NetworkJoin", schema: bc.schema.Described.schema<bc.api.NetworkJoin>() },
+    Shape { name: "NetworkLeave", schema: bc.schema.Described.schema<bc.api.NetworkLeave>() },
+    Shape { name: "Invite", schema: bc.schema.Described.schema<bc.api.Invite>() },
+    Shape { name: "InviteRow", schema: bc.schema.Described.schema<bc.api.InviteRow>() },
+    Shape { name: "Invites", schema: bc.schema.Described.schema<bc.api.Invites>() },
+    Shape { name: "Cancelled", schema: bc.schema.Described.schema<bc.api.Cancelled>() },
+    Shape { name: "RelayUrl", schema: bc.schema.Described.schema<bc.api.RelayUrl>() },
+    Shape { name: "NetworkRelays", schema: bc.schema.Described.schema<bc.api.NetworkRelays>() },
+    Shape { name: "Access", schema: bc.schema.Described.schema<bc.api.Access>() },
+    Shape { name: "Revoked", schema: bc.schema.Described.schema<bc.api.Revoked>() },
+    Shape { name: "Blocked", schema: bc.schema.Described.schema<bc.api.Blocked>() },
+    Shape { name: "SpaceCard", schema: bc.schema.Described.schema<bc.api.SpaceCard>() },
+    Shape { name: "LogLine", schema: bc.schema.Described.schema<bc.api.LogLine>() },
+    Shape { name: "NetworkHistory", schema: bc.schema.Described.schema<bc.api.NetworkHistory>() },
+    Shape { name: "Moved", schema: bc.schema.Described.schema<bc.api.Moved>() },
+    Shape { name: "NetworkChange", schema: bc.schema.Described.schema<bc.api.NetworkChange>() },
+    Shape { name: "NetworkPlan", schema: bc.schema.Described.schema<bc.api.NetworkPlan>() },
+    Shape { name: "Recovered", schema: bc.schema.Described.schema<bc.api.Recovered>() },
+    Shape { name: "NetworkNews", schema: bc.schema.Described.schema<bc.api.NetworkNews>() },
+    Shape { name: "Removed", schema: bc.schema.Described.schema<bc.api.Removed>() },
+    Shape { name: "Report", schema: bc.schema.Described.schema<bc.api.Report>() },
+    Shape { name: "SendResult", schema: bc.schema.Described.schema<bc.api.SendResult>() },
+    Shape { name: "Status", schema: bc.schema.Described.schema<bc.api.Status>() },
+    Shape { name: "Stopped", schema: bc.schema.Described.schema<bc.api.Stopped>() },
+    Shape { name: "Subscribed", schema: bc.schema.Described.schema<bc.api.Subscribed>() },
+    Shape { name: "TemplateInfo", schema: bc.schema.Described.schema<bc.api.TemplateInfo>() },
+    Shape { name: "Templates", schema: bc.schema.Described.schema<bc.api.Templates>() },
+    Shape { name: "Terminal", schema: bc.schema.Described.schema<bc.api.Terminal>() },
+    Shape { name: "Terminals", schema: bc.schema.Described.schema<bc.api.Terminals>() },
+    Shape { name: "Transfer", schema: bc.schema.Described.schema<bc.api.Transfer>() },
+    Shape { name: "Version", schema: bc.schema.Described.schema<bc.api.Version>() },
+    Shape { name: "WaitResult", schema: bc.schema.Described.schema<bc.api.WaitResult>() },
+    Shape { name: "Edit", schema: bc.schema.Described.schema<bc.ask.Edit>() },
+    Shape { name: "Size", schema: bc.schema.Described.schema<bc.holder.Size>() },
+]
+
+const REFERENCE: str = "#/components/schemas/"
+
+const ABOUT: str = "bc keeps programs alive in terminals. Connect to the core socket and write one JSON-RPC 2.0 request in each line; params go by name, and an unknown one is refused. Calls on one connection are answered as they finish, so match them by id. An address is t7, or box/t7 on the machine box; a live terminal can also go by its name. A method with the param `on` can run on a machine. After hello with framed true, each message is a frame instead of a line: channel u32, kind u8 and length u32, little endian, then the payload. Channel 0 with kind 0 carries JSON-RPC. On the channel of a stream kind 0 is data, 1 is credit (u32: how many more bytes the other side may send), 2 closes with a JSON reason and 3 is a new size. A member of a space needs the right in x-right: see, talk or full; null means that no other machine may ask for it. With talk, terminal.send reaches only a program that reports its status, and without force. x-printed is the shorter record that `bc run` and `bc ls` print instead of the result, also with --json; `bc get` and `bc call` print the result itself. An error has a stable data.kind, and data.hint says what to do next."
+
+/// The API as an OpenRPC document, or of one method alone with the records that it needs.
+pub fn discover(only: Option<str>) -> str fails { bc.api.Refusal } {
+    let methods: Vec<str> = []
+    if only is .Some(name) { methods.push(described(method_named(name)?)) } else {
+        for one in TABLE { methods.push(described(one)) }
+    }
+    let text = std.text.join(methods, ",")
+    let shapes: Vec<str> = []
+    let used: Vec<str> = []
+    let more = true
+    while more {
+        more = false
+        for one in SHAPES {
+            if used.contains(one.name) || !std.text.contains(text, "${REFERENCE}${one.name}\"") {
+                continue
+            }
+            used.push(one.name.clone())
+            shapes.push("${std.json.encode(one.name)}:${one.schema}")
+            text = "${text}${one.schema}"
+            more = true
+        }
+    }
+    let errors: Vec<str> = []
+    for one in bc.api.STEPS {
+        errors.push("${std.json.encode(one.kind)}:${std.json.encode(one.next)}")
+    }
+    "{\"openrpc\":\"1.3.2\",\"info\":{\"title\":\"bc\",\"version\":${std.json.encode(bc.api.VERSION)},\"description\":${std.json.encode(ABOUT)}},\"methods\":[${std.text.join(methods, ",")}],\"components\":{\"schemas\":{${std.text.join(shapes, ",")}}},\"x-errors\":{${std.text.join(errors, ",")}}}"
+}
+
+priv fn described(one: Method) -> str {
+    let printed = if one.printed.is_empty() { "" } else { ",\"x-printed\":${one.printed}" }
+    let right = one.right.map { move r => r.word() }
+    "{\"name\":${std.json.encode(one.name)},\"description\":${std.json.encode(one.about)},\"paramStructure\":\"by-name\",\"params\":${one.params},\"result\":{\"name\":\"result\",\"schema\":${one.result}},\"x-safe-to-repeat\":${one.safe},\"x-right\":${std.json.encode(right)}$printed}"
+}

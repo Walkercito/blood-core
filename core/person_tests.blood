@@ -1,0 +1,33 @@
+namespace bc.term
+
+const SECOND: u64 = 1000000000
+
+/// How long after `keys` a delivery has to wait, in ms, for quiet alone and for the whole draft.
+priv fn waits(keys: [str]) -> (u64, u64) {
+    let p = Person.new()
+    for k in keys { p.saw(std.bytes.of_str(k).view_of(), SECOND) }
+    (
+        after(p.quiet_at(false, bc.core.DRAFT_NS, QUIET_NS)),
+        after(p.quiet_at(true, bc.core.DRAFT_NS, QUIET_NS)),
+    )
+}
+
+priv fn after(at: u64) -> u64 { if at == 0 { 0 } else { (at - SECOND) / 1000000 } }
+
+test "a draft holds a message until it is sent or thrown away" {
+    assert waits(["hel", "lo"]) == (3000, 60000)
+    assert waits(["hello\r"]) == (150, 150)
+    assert waits(["hello", "\x15"]) == (150, 150)
+    assert waits(["hello\rmore"]) == (3000, 60000)
+}
+
+test "what a terminal says by itself is no draft" {
+    assert waits([]) == (0, 0)
+    assert waits(["\x1b[I", "\x1b[<0;3;4M", "\x1b[12;5R"]) == (0, 0)
+    assert waits(["\x1b[", "I"]) == (0, 0)
+}
+
+test "Enter inside a paste does not send the draft" {
+    assert waits(["\x1b[200~one\rtwo\r\x1b[201~"]) == (3000, 60000)
+    assert waits(["\x1b[200~one\r\x1b[201~", "\r"]) == (150, 150)
+}

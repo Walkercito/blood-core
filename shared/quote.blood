@@ -1,0 +1,138 @@
+namespace bc.quote
+
+/// JSON strings for long texts, with the same result as `std.json`, which takes two to three times as long when there
+/// are many escapes. Both go through `room` in blocks of `WIDE` bytes and stop at each byte that needs more than a copy.
+const ROOM: u64 = 8192
+const WIDE: u64 = 32
+
+/// What one step writes at most: a block, and an escape after it.
+const STEP: u64 = 64
+
+/// Appends `text` as a JSON string.
+pub fn push(mut out: std.bytes.Bytes, text: str) {
+    let src: [u8] = text
+    let room: [u8; 8192] = [0u8; 8192]
+    let (i, n) = (0u64, 0u64)
+    out.push_byte('"')
+    while i < src.len {
+        if n + STEP > ROOM {
+            out.push_bytes(room[0..n])
+            n = 0
+        }
+        if i + WIDE <= src.len {
+            let run = copy(src, i, mut room, n)
+            i += run
+            n += run
+            if run == WIDE { continue }
+        }
+        let b = src[i]
+        i += 1
+        if b >= 32 && b != '"' && b != '\\' {
+            room[n] = b
+            n += 1
+            continue
+        }
+        room[n] = '\\'
+        room[n + 1] = match b {
+            '"' | '\\' => b,
+            '\n' => 'n',
+            '\t' => 't',
+            '\r' => 'r',
+            8 => 'b',
+            12 => 'f',
+            _ => 'u',
+        }
+        n += 2
+        if room[n - 1] == 'u' {
+            room[n] = '0'
+            room[n + 1] = '0'
+            room[n + 2] = '0' + (b >> 4)
+            room[n + 3] = "0123456789abcdef".byte((b & 15).to_u64())
+            n += 4
+        }
+    }
+    out.push_bytes(room[0..n])
+    out.push_byte('"')
+}
+
+/// The text of the JSON string whose first byte after the quote is at `from`, and where it ends. `.None` for what is
+/// wrong, cut or rare (an escape above 7F): `std.json` then says what it is.
+pub fn read(src: [u8], from: u64) -> Option<(str, u64)> {
+    let out = std.bytes.Bytes.new()
+    let room: [u8; 8192] = [0u8; 8192]
+    let (i, n) = (from, 0u64)
+    loop {
+        if n + STEP > ROOM {
+            out.push_bytes(room[0..n])
+            n = 0
+        }
+        if i + WIDE <= src.len {
+            let run = copy(src, i, mut room, n)
+            i += run
+            n += run
+            if run == WIDE { continue }
+        }
+        if i >= src.len { return .None }
+        let b = src[i]
+        i += 1
+        if b == '"' { break }
+        if b < 32 { return .None }
+        if b == '\\' {
+            if i >= src.len { return .None }
+            let kind = src[i]
+            i += 1
+            b = match kind {
+                '"' | '\\' | '/' => kind,
+                'n' => '\n',
+                't' => '\t',
+                'r' => '\r',
+                'b' => 8,
+                'f' => 12,
+                'u' => {
+                    if i + 4 > src.len || src[i] != '0' || src[i + 1] != '0' { return .None }
+                    let (high, low) = (digit(src[i + 2]), digit(src[i + 3]))
+                    if high > 7 || low > 15 { return .None }
+                    i += 4
+                    high * 16 + low
+                },
+                _ => return .None,
+            }
+        }
+        room[n] = b
+        n += 1
+    }
+    out.push_bytes(room[0..n])
+    let text = out.into_str() catch { std.Malformed { .. } => return .None }
+    .Some((text, i))
+}
+
+/// Copies one block, and gives how many of its bytes come before the first one that is special in a JSON string.
+@inline
+priv fn copy(src: [u8], at: u64, mut room: [u8], to: u64) -> u64 {
+    let x = std.simd.u8x32.load(src, at)
+    std.simd.u8x32.store(x, mut room, to)
+    let special = (x < std.simd.u8x32.splat(32u8)) | (x == std.simd.u8x32.splat('"'))
+        | (x == std.simd.u8x32.splat('\\'))
+    std.num.min(special.bitmask().to_u64().trailing_zeros(), WIDE)
+}
+
+/// 255 for what is no hexadecimal digit.
+@inline
+priv fn digit(b: u8) -> u8 {
+    if b >= '0' && b <= '9' { return b - '0' }
+    if b >= 'a' && b <= 'f' { return b - 'a' + 10 }
+    if b >= 'A' && b <= 'F' { return b - 'A' + 10 }
+    255
+}
+
+/// The JSON of a part of a file.
+pub fn file(part: bc.api.FileText) -> str {
+    let empty = "{\"text\":\"\""
+    let rest = std.json.encode(bc.api.FileText { text: "", ..part })
+    assert rest.starts_with(empty)
+    let out = std.bytes.Bytes.with_capacity(part.text.len() + part.text.len() / 4 + rest.len())
+    out.push_str(empty[0..empty.len() - 2])
+    push(mut out, part.text)
+    out.push_str(rest[empty.len()..rest.len()])
+    out.into_str_lossy()
+}

@@ -1,0 +1,522 @@
+namespace bc.server
+
+pub const RETRY_MS: i64 = 25
+const TRIES: u64 = 200
+
+/// A process of ours needs one to three milliseconds until it answers.
+const FIRST_LOOK_NS: u64 = 500000
+
+/// A core that just stopped may hold the lock a moment longer.
+pub const LOCK_TRIES: u64 = 20
+
+/// So long may its last records take on a slow disk.
+const WRITE_TRIES: u64 = 1200
+
+/// How long nobody may listen while one core takes over from another.
+pub const GAP_TRIES: u64 = 40
+
+/// How long a start waits for the first word of a holder of another bc, which takes less than a millisecond.
+const GREETING_TRIES: u64 = 10
+
+/// Around the process id in the name of a socket whose holder made room for one of a newer bc.
+const ASIDE: str = "older."
+const SOCKET: str = ".sock"
+const MAX_LOG: u64 = 1048576
+const LASTING: Vec<str> = ["core", "holder"]
+
+@derive(Eq, Show)
+pub struct AlreadyRunning { socket: str }
+
+/// Runs the core of `s` until it is told to stop. Its programs survive any other end. After a restart it starts the
+/// next core itself, once it holds nothing that one needs: only so does the environment go on, whoever asked. The next
+/// one gets its place as an argument, because the settings can name another by now.
+pub fn run(
+    s: bc.session.Session,
+) needs { std.sys.Poll, std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, std.sys.ProcSys, bc.pidfd.Sys, bc.child.Linux, std.sys.Random, std.sys.Signals, bc.native.Quic } fails { std.sys.IoError, std.os.Errno, AlreadyRunning, bc.core.BadHolder, bc.api.Refusal } {
+    if serve(s)? is .Some(next) {
+        let words: Vec<str> = ["core", s.core.clone()]
+        let env = next.env ?? inherited()
+        if served(s, words, env, .Some(next.runs.clone())) is .Some(_) { return }
+        let stdin: std.sys.StdinMode = try {
+            bc.child.leave_text(next.runs)?
+            .Inherit
+        } catch {
+            std.sys.IoError { kind, .. } => forget_runs("${kind}"),
+            std.os.Errno { code } => forget_runs("error ${code}"),
+        }
+        let _ = leave(launch(words, s.log, env, stdin)?)
+    }
+}
+
+priv fn forget_runs(why: str) -> std.sys.StdinMode needs { std.os.Libc } {
+    std.os.eprint("bc: the next core does not get the environments of the runs: ${why}\n") ?? ()
+    .Null
+}
+
+/// The socket goes before the last save, which may take a while: a client that comes then shall find the next core.
+priv fn serve(s: bc.session.Session) -> Option<
+    bc.core.Successor,
+> needs { std.sys.Poll, std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, std.sys.ProcSys, bc.pidfd.Sys, bc.child.Linux, std.sys.Random, std.sys.Signals, bc.native.Quic } fails { std.sys.IoError, std.os.Errno, AlreadyRunning, bc.core.BadHolder, bc.api.Refusal } {
+    bc.child.raise_files()
+    bc.child.spare_nothing()
+    let owner = bc.session.private_file(s.owner)?
+    defer std.sys.Net.close_quiet(move owner)
+    bc.owner.claim(owner, s, WRITE_TRIES)?
+    let lock = bc.session.private_file(s.lock)?
+    defer std.sys.Net.close_quiet(move lock)
+    take(lock, s)?
+    bc.owner.settle(mut owner, mut lock, s)?
+    let past = bc.core.Past.read(s.state, s.run)?
+    let older = set_aside(s) catch {
+        e => {
+            bc.core.Past.close(move past)
+            fail e
+        },
+    }
+    let (door, holder) = try {
+        let holder = bc.conn.Conn.new(
+            reach_holder(s)?,
+        )
+        errdefer bc.conn.Conn.close(move holder)
+        (bc.local.listen(s.core)?, move holder)
+    } catch {
+        e => {
+            let_go(move older)
+            bc.core.Past.close(move past)
+            fail e
+        },
+    }
+    let c = bc.core.Core.open(
+        move door,
+        move holder,
+        move older,
+        move past,
+        s.config,
+        s.core,
+        bc.manager.find(s.log),
+    )?
+    defer bc.core.Core.close(move c)
+    c.hold([owner.borrow().raw_fd(), lock.borrow().raw_fd()].to_vec(), s.lock, s.holder)
+    let signals = std.sys.Signals.open([.Term])?
+    defer std.sys.Signals.close(move signals) ?? ()
+    if std.sys.Signals.poll_fd(signals) is .Some(fd) { c.heed(fd)? }
+    while c.step(.None)? {}
+    std.sys.Fs.remove(s.core) ?? ()
+    c.part()
+    c.successor()
+}
+
+/// The holders of an older bc, with the paths where they still listen. The one in the place of the session makes room:
+/// what starts from now on runs under the new bc, and the old one keeps what it has. When this core cannot use one of
+/// them, it has to know before it changes anything or listens: the core that comes next finds all as it was.
+priv fn set_aside(
+    s: bc.session.Session,
+) -> Vec<
+    (str, bc.conn.Conn),
+> from {} needs { bc.native.Quic, std.sys.Clock, std.sys.Unix, std.sys.Fs, std.sys.Net, std.os.Libc } fails { bc.core.BadHolder } {
+    let older: Vec<(str, bc.conn.Conn)> = []
+    errdefer let_go(move older)
+    for path in aside(s) {
+        match knock(path) {
+            .Some(fd) => { older.push((path.clone(), greeted(move fd)?)) },
+            .None => { std.sys.Fs.remove(path) ?? () },
+        }
+    }
+    let .Some(fd) = knock(s.holder) else { return older }
+    if bc.core.who_holds(fd) is .Some(who)
+        && !(bc.core.same_program("/proc/${who.pid}/exe", bc.child.SELF) ?? true) {
+        let conn = greeted(move fd)?
+        let path = "${bc.session.beside(s.core, ASIDE)}${who.pid}${SOCKET}"
+        let moved = path.len() <= bc.session.MAX_SOCKET
+            && try {
+                std.sys.Fs.rename(s.holder, path)?
+                true
+            } catch { std.sys.IoError { .. } => false }
+        if moved {
+            older.push((path, move conn))
+        } else {
+            bc.conn.Conn.close(move conn)
+        }
+        return older
+    }
+    std.sys.Net.close_quiet(move fd)
+    older
+}
+
+priv fn let_go(move older: Vec<(str, bc.conn.Conn)>) needs { std.sys.Net } {
+    for (_, conn) in move older { bc.conn.Conn.close(move conn) }
+}
+
+/// The connection to a holder of another bc, with its `WELCOME` still to read. One that says nothing in time counts as
+/// good here, and the core hears it later.
+priv fn greeted(
+    move fd: std.os.Fd,
+) -> bc.conn.Conn needs { std.sys.Net, std.sys.Clock } fails { bc.core.BadHolder } {
+    let conn = bc.conn.Conn.new(move fd)
+    errdefer bc.conn.Conn.close(move conn)
+    let began = std.sys.Clock.now()
+    while !bc.core.has_greeted(conn.rx)? && pause(began, GREETING_TRIES) && conn.fill() {}
+    conn
+}
+
+priv fn aside(s: bc.session.Session) -> Vec<str> needs { std.sys.Fs } {
+    let paths: Vec<str> = []
+    let dir = std.path.parent(s.core) ?? "/"
+    let start = bc.session.beside(s.core, ASIDE)
+    for entry in std.sys.Fs.list(dir) ?? [] {
+        let path = std.path.join(dir, entry.name)
+        if path.starts_with(start) && path.ends_with(SOCKET) { paths.push(path) }
+    }
+    paths
+}
+
+/// A holder of `s` answers, so programs may run.
+pub fn held(
+    s: bc.session.Session,
+) -> bool needs { bc.native.Quic, std.sys.Clock, std.os.Libc, std.sys.Unix, std.sys.Fs, std.sys.Net } {
+    let paths = aside(s)
+    paths.push(s.holder.clone())
+    for path in paths {
+        if knock(path) is .Some(fd) {
+            std.sys.Net.close_quiet(move fd)
+            return true
+        }
+    }
+    false
+}
+
+/// Only the holder of the lock may touch the sockets, so two cores can never share a holder. Once another core
+/// answers there is nothing to wait for: a core that still waited would start again after a stop.
+priv fn take(
+    lock: std.os.Fd,
+    s: bc.session.Session,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Unix, std.sys.Net, std.os.Libc, bc.native.Quic } fails { AlreadyRunning, bc.api.Refusal } {
+    for n in 0..WRITE_TRIES {
+        let got = try {
+            std.sys.Fs.lock(lock, .ExclusiveNonBlocking)?
+            true
+        } catch { std.sys.IoError { .. } => false }
+        if got { return }
+        if knock(s.core) is .Some(fd) {
+            std.sys.Net.close_quiet(move fd)
+            fail AlreadyRunning { socket: s.core.clone() }
+        }
+        wait_for(s, n, "the core before still writes its records")?
+    }
+    fail bc.api.advise(
+        "unavailable",
+        "the core before still writes its records",
+        "its disk may hang: check ${s.state}",
+    )
+}
+
+/// Another core has a lock after `n` looks. When nobody can reach it, its end is not near and waiting is no use.
+pub fn wait_for(
+    s: bc.session.Session,
+    n: u64,
+    why: str,
+) needs { std.sys.Fs, std.os.Libc, std.sys.Clock } fails { bc.api.Refusal } {
+    if n == LOCK_TRIES {
+        if bc.local.spoiled(s.core) {
+            fail bc.api.refuse(
+                "unavailable",
+                "core ${s.name} runs, but nobody can reach it, because ${s.core} is spoiled: kill that core, and the next one takes its programs over",
+            )
+        }
+        std.os.eprint("bc: ${why}; waiting for it\n") ?? ()
+    }
+    std.sys.Clock.sleep(std.time.millis(RETRY_MS))
+}
+
+/// A new holder in the place of one that nobody can reach would leave its programs alone for ever.
+priv fn reach_holder(
+    s: bc.session.Session,
+) -> std.os.Fd from {} needs { std.sys.Unix, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Env, std.os.Libc, std.sys.Net, bc.native.Quic, std.sys.Random } fails { std.sys.IoError, bc.api.Refusal } {
+    if bc.local.spoiled(s.holder) {
+        fail bc.api.refuse(
+            "unavailable",
+            "${s.holder} is spoiled, and the holder behind it may still run programs: make the file private again (mode 0600, one name); if its content is lost, end that holder and remove the file",
+        )
+    }
+    reach(s, s.holder, ["holder", s.holder.clone(), s.core.clone()], inherited())?
+}
+
+/// The core of `s`, for a command or an app that needs one. One that has to start gets the environment of a login.
+pub fn open(
+    s: bc.session.Session,
+) -> std.os.Fd from {} needs { std.sys.Unix, std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Poll, std.sys.Env, bc.pidfd.Sys, std.sys.ProcSys, std.sys.Net, bc.child.Linux, std.sys.Random, bc.native.Quic } fails { std.sys.IoError, bc.api.Refusal } {
+    if knock(s.core) is .Some(fd) { return move fd }
+    bc.owner.agree(s)?
+    outside_capture()?
+    begun(s, bc.login.environment(s.log))?
+}
+
+/// The core of `s`, for who starts it on purpose: one that has to start gets the environment of the caller.
+pub fn start(
+    s: bc.session.Session,
+) -> std.os.Fd from {} needs { std.sys.Unix, std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Poll, std.sys.Env, bc.pidfd.Sys, std.sys.ProcSys, std.sys.Net, bc.child.Linux, std.sys.Random, bc.native.Quic } fails { std.sys.IoError, bc.api.Refusal } {
+    if knock(s.core) is .Some(fd) { return move fd }
+    bc.owner.agree(s)?
+    outside_capture()?
+    if bc.login.over_ssh(s.log) is .Some(env) { return begun(s, env)? }
+    let lost = bc.variables.unreadable()
+    if !lost.is_empty() { bc.login.note(s.log, bc.variables.left_out(lost)) }
+    begun(s, inherited())?
+}
+
+/// Starts the core of `s`. When a start from another place at the same moment won, that is the reason to give.
+priv fn begun(
+    s: bc.session.Session,
+    env: Vec<str>,
+) -> std.os.Fd from {} needs { std.os.Libc, std.sys.Clock, std.sys.Unix, std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Env, bc.native.Quic } fails { std.sys.IoError, bc.api.Refusal } {
+    reach(s, s.core, ["core", s.core.clone()], env) catch {
+        e => {
+            bc.owner.agree(s)?
+            fail e
+        },
+    }
+}
+
+/// Whether this process started the core at `fd`. Another start can win, and brings its own environment. False also
+/// for a service, which is a child of systemd.
+pub fn is_ours(fd: std.os.Fd) -> bool needs { std.sys.Fs, std.sys.Process, std.os.Libc } {
+    let peer = std.os.unix_peer(fd) catch { std.os.Errno { .. } => { return false } }
+    let .Some(pid) = peer.pid() else { return false }
+    let .Here(core) = bc.resume.look(pid.to_u32()) else { return false }
+    core.parent == std.sys.Process.pid()
+}
+
+/// Whether `pid` answers at `fd`. A program that lost its place to another still waits for it, and would start again
+/// after a stop, when nobody asks for it any more. One that cannot be named may be ours, so it counts as ours, and
+/// so does the child of `pid`: a program around bc may have to put things back when its bc ends.
+priv fn is_from(fd: std.os.Fd, pid: u32) -> bool needs { std.os.Libc, std.sys.Fs } {
+    let peer = std.os.unix_peer(fd) catch { std.os.Errno { .. } => { return true } }
+    let .Some(other) = peer.pid() else { return true }
+    if other.to_u32() == pid { return true }
+    let .Here(core) = bc.resume.look(other.to_u32()) else { return true }
+    core.parent == pid
+}
+
+/// A startup file that needs a core would wait for the one that waits for this file.
+priv fn outside_capture() needs { std.sys.Env, std.sys.Fs } fails { bc.api.Refusal } {
+    if !bc.login.capturing() { return }
+    fail bc.api.advise(
+        "unavailable",
+        "cannot start a core from its login environment capture",
+        "a startup file of the login shell runs bc: let it do so only when BC_LOGIN is not set",
+    )
+}
+
+/// The environment of this process, without the token of the terminal that it may be in and the mark of a capture.
+priv fn inherited() -> Vec<str> needs { std.sys.Env } {
+    let all: Vec<str> = []
+    for (k, v) in std.sys.Env.vars() {
+        if k != bc.core.TOKEN && k != bc.login.SELF && k != bc.child.SCOPE { all.push("${k}=${v}") }
+    }
+    all
+}
+
+/// Connects to `path`; when nobody answers there, starts this program with `args` and `env` and waits for it. What it
+/// says goes to `log`, and is the reason when it does not come up.
+priv fn reach(
+    s: bc.session.Session,
+    path: str,
+    args: [str],
+    env: Vec<str>,
+) -> std.os.Fd from {} needs { std.sys.Unix, std.sys.Clock, std.sys.Process, std.sys.Fs, std.os.Libc, std.sys.Random, std.sys.Env, std.sys.Net, bc.native.Quic } fails { std.sys.IoError, bc.api.Refusal } {
+    if knock(path) is .Some(fd) { return move fd }
+    let shut: Option<std.sys.IoError> = .None
+    let before = room(s.log) catch {
+        e => {
+            shut = .Some(e)
+            0
+        },
+    }
+    let found = if served(s, args, env, .None) is .Some(folder) { answer_of(path, folder) } else {
+        let child = launch(args, s.log, env, .Null)?
+        let found = awaited(path, mut child)
+        if found is .Some(fd) && !is_from(fd, std.sys.IoChild.pid(child)) {
+            std.sys.IoChild.abort(move child)
+        } else {
+            let _ = leave(move child)
+        }
+        move found
+    }
+    match move found { .Some(fd) => { return move fd }, .None => {} }
+    let why = if shut is .Some(e) { "cannot write in its folder: $e" } else {
+        said_since(s.log, before)
+    }
+    fail bc.api.advise(
+        "unavailable",
+        "the ${args[0]} did not start: ${if why.is_empty() { "it did not answer in time" } else { why }}",
+        "correct that, then repeat; its log is ${s.log}",
+    )
+}
+
+/// Starts this program as a service, when the user wants that and there is a systemd that can.
+priv fn served(
+    s: bc.session.Session,
+    args: [str],
+    env: Vec<str>,
+    input: Option<str>,
+) -> Option<str> needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Random, std.os.Libc } {
+    if !bc.core.as_service(s.config) { return .None }
+    let .Some(manager) = bc.manager.find(s.log) else {
+        bc.login.note(s.log, "there is no systemd of this user, so the ${args[0]} starts without")
+        return .None
+    }
+    let me = program() catch { std.sys.IoError { .. } => { return .None } }
+    bc.service.begin(manager, me, args, s.log, env, input)
+}
+
+/// Starts this program apart from the one that asks. A log that cannot be written does not stop it.
+priv fn launch(
+    args: [str],
+    log: str,
+    env: Vec<str>,
+    stdin: std.sys.StdinMode,
+) -> std.sys.IoChild from {} needs { std.sys.Process, std.sys.Fs, std.os.Libc, std.sys.Env } fails { std.sys.IoError } {
+    let stderr: std.sys.Stream = try {
+        std.sys.Fs.close_quiet(bc.session.private_file(log)?)
+        .File { path: log.clone(), append: true }
+    } catch { std.sys.IoError { .. } => .Null }
+    let marked: Vec<str> = [bc.child.MARK]
+    for one in env { if !one.starts_with("${bc.child.RUNTIME}=") { marked.push(one.clone()) } }
+    std.sys.spawn_io(
+        std.sys.Command {
+            program: program()?,
+            args: args.to_vec(),
+            cwd: "/",
+            stdout: .Null,
+            stderr: .Null,
+            timeout_ns: 0,
+            env: .Some(marked),
+        },
+        std.sys.SpawnOptions {
+            stdin,
+            stdout: .Null,
+            stderr,
+            own_group: true,
+            reset_sigpipe: true,
+            detached: true,
+        },
+    )?
+}
+
+/// Gives its process id, or 0.
+priv fn leave(move child: std.sys.IoChild) -> u32 needs { std.sys.Process } {
+    match std.sys.IoChild.detach(move child) {
+        .Ok(pid) => pid,
+        .Err(e) => {
+            let std.sys.IoDetachError { child: c, .. } = move e
+            std.sys.IoChild.abort(move c)
+            0
+        },
+    }
+}
+
+/// A program that ended may have made way for another that is just about to answer.
+priv fn awaited(path: str, mut child: std.sys.IoChild) -> Option<
+    std.os.Fd,
+> from {} needs { std.sys.Unix, std.sys.Clock, std.sys.Net, std.sys.Fs, bc.native.Quic, std.os.Libc } {
+    let began = std.sys.Clock.now()
+    while pause(began, TRIES) {
+        if knock(path) is .Some(fd) { return .Some(move fd) }
+        if (std.sys.IoChild.try_wait(mut child) ?? .None) is .Some(_) {
+            return knock_for(path, GAP_TRIES)
+        }
+    }
+    .None
+}
+
+/// The same for a service, whose folder goes when it ends.
+priv fn answer_of(path: str, folder: str) -> Option<
+    std.os.Fd,
+> from {} needs { std.sys.Unix, std.sys.Clock, std.sys.Fs, std.sys.Net, bc.native.Quic, std.os.Libc } {
+    let began = std.sys.Clock.now()
+    while pause(began, TRIES) {
+        if knock(path) is .Some(fd) { return .Some(move fd) }
+        if !(std.sys.Fs.exists(folder) ?? true) { return knock_for(path, GAP_TRIES) }
+    }
+    .None
+}
+
+/// The file of this program. An update can move the file of a core or a holder away while it runs, and the kernel then
+/// names the old one; both were started by the full path, so that is the name they go on with. After an update that
+/// replaces the file, the kernel calls the old one deleted, and the new one has its place.
+pub fn program() -> str needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+    let args = std.os.args()
+    if !args.is_empty() && LASTING.contains(args[0]) && std.os.argv0_bytes() is .Some(given) {
+        let name = given.into_str() ?? ""
+        if name.starts_with("/") { return name }
+    }
+    let me = std.sys.Process.self_path()?
+    std.text.strip_suffix(me, " (deleted)") ?? me
+}
+
+/// Makes the log ready for one more start and gives its length. A full one becomes the old log.
+pub fn room(log: str) -> u64 needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    std.sys.Fs.close_quiet(bc.session.private_file(log)?)
+    let len = std.sys.Fs.lstat(log)?.len
+    if len < MAX_LOG { return len }
+    std.sys.Fs.rename(log, "${log}.old")?
+    std.sys.Fs.close_quiet(bc.session.private_file(log)?)
+    0
+}
+
+/// Why a core went away that had already answered: it closes its socket before it says so.
+pub fn last_words(log: str, from: u64) -> str needs { std.sys.Fs, std.sys.Clock } {
+    for _ in 0..GAP_TRIES {
+        std.sys.Clock.sleep(std.time.millis(RETRY_MS))
+        let why = said_since(log, from)
+        if !why.is_empty() { return why }
+    }
+    ""
+}
+
+/// The last thing that a program of ours wrote there after `from`. A note is no reason for an end, and an end of a
+/// holder that was expected is none either.
+priv fn said_since(log: str, from: u64) -> str needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read_regular_bounded(log, MAX_LOG * 2) catch {
+        std.sys.IoError { .. } => { return "" },
+    }
+    let text = std.text.from_utf8_lossy(
+        bytes.view_of()[std.num.min(from, bytes.len())..bytes.len()],
+    )
+    let found = ""
+    for line in std.text.split(text, "\n") {
+        if line.starts_with("bc: ") && !line.starts_with(bc.login.NOTE)
+            && !(line.contains(bc.core.LOST) && !line.ends_with(bc.core.UNEXPECTED)) {
+            found = line[4..line.len()].clone()
+        }
+    }
+    found
+}
+
+/// Waits until the next look for what was asked for at `began`: longer each time, so that a quick answer is seen at
+/// once and a slow one costs few looks. False when `tries` times the longest wait are over.
+priv fn pause(began: u64, tries: u64) -> bool needs { std.sys.Clock } {
+    let longest = RETRY_MS.to_u64() * 1000000
+    let spent = std.sys.Clock.now() - began
+    if spent >= tries * longest { return false }
+    std.sys.Clock.sleep(std.time.nanos(std.num.clamp(spent / 8, FIRST_LOOK_NS, longest)))
+    true
+}
+
+/// Knocks until somebody answers, at most `tries` times the longest wait.
+pub fn knock_for(path: str, tries: u64) -> Option<
+    std.os.Fd,
+> from {} needs { std.sys.Unix, std.sys.Clock, std.sys.Net, std.sys.Fs, bc.native.Quic, std.os.Libc } {
+    let began = std.sys.Clock.now()
+    while pause(began, tries) {
+        if knock(path) is .Some(fd) { return .Some(move fd) }
+    }
+    .None
+}
+
+/// A holder takes any connection for its next core, so close one that it was only asked with.
+pub fn knock(path: str) -> Option<
+    std.os.Fd,
+> from {} needs { std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Clock, bc.native.Quic, std.os.Libc } {
+    try { Option.Some(bc.local.connect(path)?) } catch { std.sys.IoError { .. } => Option.None }
+}

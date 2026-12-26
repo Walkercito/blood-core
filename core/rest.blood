@@ -1,0 +1,103 @@
+namespace bc.term
+
+/// History pages that one step packs, and output that one step draws, so that a step takes less than a millisecond.
+const PAGES: u64 = 3
+const SLICE: u64 = 8192
+
+/// Less output than this waits on: a screen would take more memory, and to draw it takes no time.
+const FEW: u64 = 4096
+const WORD: u64 = 8
+
+/// The cells of one page of a screen, which has none meanwhile.
+struct Packed { alt: bool, page: u64, cells: u64, data: Vec<u8> }
+
+/// Whether nobody made its memory small since it was used.
+pub fn Term.awake(t: Term) -> bool { t.screen is .Some(_) && t.packed.is_empty() }
+
+/// Pages of its history that are not packed.
+pub fn Term.pages(t: Term) -> u64 {
+    if t.screen is .Some(s) {
+        s.view().primary.pages.ring_count - s.view().primary.pages.cold_count
+    } else { 0 }
+}
+
+/// Takes one step to little memory. All that its screen knows besides its cells stays. One that is `busy` gives only its
+/// history, so that a key gets its echo at once. Gives whether steps are left.
+pub fn Term.rest(mut t: Term, busy: bool) -> bool {
+    if !busy && t.undrawn.len() >= FEW {
+        let output = std.bytes.Bytes.new()
+        std.mem.swap(mut output, mut t.undrawn)
+        let painted = t.painted
+        t.wake()
+        let part = if output.len() < SLICE + FEW { output.len() } else { SLICE }
+        t.put(output.view_range(0, part))
+        t.painted = painted - std.num.min(painted, part)
+        if part < output.len() {
+            output.consume(part)
+            std.mem.swap(mut output, mut t.undrawn)
+        }
+        return true
+    }
+    if !t.awake() { return false }
+    let .Some(held) = t.screen.take() else { return false }
+    let screen = held.take()
+    let more = screen.compress_cold_scrollback(PAGES).has_more
+    if !more && !busy {
+        let scratch = std.compress.zstd.CompressScratch.new()
+        pack(mut screen.primary, false, mut scratch, mut t.packed)
+        pack(mut screen.alt, true, mut scratch, mut t.packed)
+    }
+    held.set(screen)
+    t.screen = .Some(held)
+    more
+}
+
+priv fn pack(
+    mut side: vt.Screen,
+    alt: bool,
+    mut scratch: std.compress.zstd.CompressScratch,
+    mut out: Vec<Packed>,
+) {
+    let plain = std.buf.new<u8>()
+    for page in 0..side.pages.pages.len() {
+        let cells = side.pages.pages[page].cells.len()
+        if cells == 0 { continue }
+        let used = cells
+        while used > 0 && side.pages.pages[page].cells.get(used - 1) == 0 { used -= 1 }
+        plain.clear()
+        plain.reserve(used * WORD)
+        for i in 0..used { plain.push_le(side.pages.pages[page].cells.get(i), WORD) }
+        let data: Vec<u8> = []
+        let _ = std.compress.zstd.compress_with_scratch_into(plain.view_of(), mut scratch, mut data)
+        out.push(Packed { alt, page, cells, data: data.view_of().to_vec() })
+        side.pages.pages[page].cells = std.buf.new<u64>()
+    }
+}
+
+/// Gives its screen the cells back. Whatever reads or changes them comes here first.
+fn Term.unpack(mut t: Term) {
+    if t.packed.is_empty() { return }
+    let .Some(held) = t.screen.take() else { return }
+    let screen = held.take()
+    let scratch = std.compress.zstd.DecompressScratch.new()
+    let plain: Vec<u8> = []
+    for one in t.packed {
+        plain.clear()
+        let _ = std.compress.zstd.decompress_with_scratch_into(
+            one.data.view_of(),
+            one.cells * WORD,
+            mut scratch,
+            mut plain,
+        ) ?? 0
+        let cells = std.buf.filled<u64>(one.cells, 0)
+        for i in 0..plain.len() / WORD {
+            cells.set(i, std.bytes.load_u64_le(plain.view_of(), i * WORD))
+        }
+        if one.alt { screen.alt.pages.pages[one.page].cells = move cells } else {
+            screen.primary.pages.pages[one.page].cells = move cells
+        }
+    }
+    t.packed = []
+    held.set(screen)
+    t.screen = .Some(held)
+}

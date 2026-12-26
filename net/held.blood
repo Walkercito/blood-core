@@ -1,0 +1,104 @@
+namespace bc.net
+
+/// A log that this core keeps: its own space first, then the spaces that are linked with it.
+struct Held {
+    id: [u8; 32],
+    /// Empty until a member of that space brought it, then one. An `Option` cannot be changed in place.
+    log: Vec<bc.space.Log>,
+    limits: bc.space.Limits,
+    state: Option<bc.space.State>,
+    /// When this core last had the same log as another member, on the clock of the node. 0: never.
+    synced: u64,
+    /// The log has entries that `state` does not show yet.
+    stale: bool,
+    unsaved: bool,
+    /// The log is older than the link to this space asks for, so it says nothing yet about who is a member there.
+    behind: bool,
+    /// The best `Recover` that cannot be held here. Until the log has at least this rank it can still name members whom
+    /// that recovery left out, so it grants nothing.
+    passed: bc.space.Rank,
+    waiting: Vec<Pending>,
+}
+
+fn Held.empty(id: [u8; 32], limits: bc.space.Limits) -> Held {
+    Held {
+        id,
+        log: [],
+        limits,
+        state: .None,
+        synced: 0,
+        stale: false,
+        unsaved: false,
+        behind: false,
+        passed: bc.space.UNBROKEN,
+        waiting: [],
+    }
+}
+
+fn Held.full(move log: bc.space.Log) -> Held {
+    let id = log.id
+    let state = log.state()
+    let limits = log.limits
+    Held {
+        id,
+        log: [move log],
+        limits,
+        state: .Some(state),
+        synced: 0,
+        stale: false,
+        unsaved: false,
+        behind: false,
+        passed: bc.space.UNBROKEN,
+        waiting: [],
+    }
+}
+
+/// Takes an entry; the first one must be the one that the id of the space comes from.
+fn Held.take(
+    mut h: Held,
+    raw: [u8],
+) -> bc.space.Taken needs { bc.native.Quic } fails { bc.space.BadEntry } {
+    let taken: bc.space.Taken = .New
+    if h.log.is_empty() { h.log.push(h.begin(raw)?) } else { taken = h.log[0].take(raw)? }
+    if taken != .Old {
+        h.stale = true
+        h.unsaved = true
+    }
+    taken
+}
+
+fn Held.begin(
+    h: Held,
+    raw: [u8],
+) -> bc.space.Log needs { bc.native.Quic } fails { bc.space.BadEntry } {
+    let log = bc.space.Log.start(raw, h.limits)?
+    if log.id != h.id { fail bc.space.BadEntry { why: .OtherSpace } }
+    log
+}
+
+fn Held.mark(h: Held) -> bc.space.Mark {
+    bc.space.Mark { rank: h.rank(), heads: if h.log.is_empty() { [] } else { h.log[0].head_ids() } }
+}
+
+fn Held.rank(h: Held) -> bc.space.Rank {
+    if h.log.is_empty() { bc.space.UNBROKEN } else { h.log[0].rank() }
+}
+
+/// A recovery that does not fit here has overtaken this log.
+fn Held.is_outgrown(h: Held) -> bool { h.rank() < h.passed }
+
+fn Held.knows(h: Held, ids: [[u8; 32]]) -> bool {
+    for id in ids { if h.log.is_empty() || !h.log[0].knows(id) { return false } }
+    true
+}
+
+fn Held.member(h: Held, key: bc.key.Key) -> Option<bc.space.Member> { (h.state?).member(key) }
+
+fn Held.revokes(h: Held, key: bc.key.Key) -> bool { h.state is .Some(s) && s.revoked.contains(key) }
+
+fn Held.file(h: Held, own: bool) -> str {
+    if own { return "log" }
+    let hex = ""
+    std.enc.push_hex(mut hex, h.id, 32)
+    "linked-$hex"
+}

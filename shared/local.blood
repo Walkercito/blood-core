@@ -1,0 +1,405 @@
+/// How the programs of this user reach a core or a holder on this computer: over a Unix socket or, where a sandbox
+/// refuses those, over TCP on the loopback. Every user of the computer can open such a port, so the file at the path of
+/// the socket then holds the port and a secret, and both ends prove that they know it before anything else is said.
+namespace bc.local
+
+/// `tcp`: use no Unix socket, as if a sandbox refused it.
+pub const TRANSPORT: str = "BC_TRANSPORT"
+const BY_TCP: str = "tcp"
+
+const SOCKET_BACKLOG: i32 = 64
+const SOCKET_MODE: u32 = 384
+
+/// The file is `hc-tcp1 <port> <secret in hex>`, and what is said is the same as in herdr-core.
+const RECORD: str = "hc-tcp1 "
+const MAX_RECORD: u64 = 128
+const OPEN_TO_OTHERS: u16 = 63
+
+const NONCE: u64 = 16
+const PROOF: u64 = 32
+const SHA256_BLOCK: u64 = 64
+const MAGIC: str = "HCT1"
+const HELLO: u64 = 20
+const SERVER_SAYS: str = "herdr-local-tcp/1 server\0"
+const CLIENT_SAYS: str = "herdr-local-tcp/1 client\0"
+const WELCOME: str = "O"
+
+const HANDSHAKE_NS: u64 = 2000000000
+const HANDSHAKE_S: i64 = 2
+const SOCKOPT_LEN: u32 = 4
+
+/// The oldest leaves for a new one, so silent strangers cannot keep a program of this user out.
+const MAX_STRANGERS: u64 = 32
+
+/// How long a listener rests when the process has no descriptor left for the next peer.
+const REST_NS: u64 = 1000000000
+
+/// A listening socket that rests while no descriptor is left: a peer that cannot be accepted stays
+/// ready, and would wake the loop without end.
+pub linear struct Door {
+    priv path: str,
+    /// The device and the number of the file at `path`: another process may have put its own there since.
+    priv made: Option<(u64, u64)>,
+    priv fd: std.os.Fd,
+    priv watch: bc.conn.Watch,
+    priv rest_until: Option<u64>,
+    /// Only for TCP: over a Unix socket the mode of its file keeps others out.
+    priv secret: Option<[u8; 32]>,
+    priv strangers: Vec<Stranger>,
+}
+
+/// A peer that has not proved yet that it knows the secret. The oldest is the first one.
+linear struct Stranger {
+    fd: std.os.Fd,
+    watch: bc.conn.Watch,
+    rx: std.bytes.Bytes,
+    /// The proof it owes, once it has asked for ours.
+    owes: Option<[u8; 32]>,
+    until: u64,
+}
+
+@derive(Copy, Eq)
+enum Said { Little, Proof, Nonsense }
+
+/// Listens on `path`, replacing the file a dead process left there.
+pub fn listen(
+    path: str,
+) -> Door from {} needs { std.sys.Net, std.sys.Env, std.sys.Fs, std.sys.Unix, bc.native.Quic } fails { std.sys.IoError } {
+    if std.sys.Env.var(TRANSPORT) == .Some(BY_TCP) { return by_tcp(path)? }
+    if std.sys.Fs.exists(path)? { std.sys.Fs.remove(path)? }
+    let fd = std.sys.Unix.listen_with_mode(path, SOCKET_BACKLOG, SOCKET_MODE) catch {
+        e => if forbidden(e.kind) { return by_tcp(path)? } else { fail e },
+    }
+    Door.new(path, move fd, .None)
+}
+
+priv fn forbidden(kind: std.sys.IoKind) -> bool {
+    match kind {
+        .Denied => true,
+        .Other { code } => code == std.os.EAFNOSUPPORT || code == std.os.EPROTONOSUPPORT,
+        _ => false,
+    }
+}
+
+priv fn by_tcp(
+    path: str,
+) -> Door from {} needs { std.sys.Net, bc.native.Quic, std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Net.listen(
+        std.sys.SocketAddr.localhost(0),
+        std.sys.ListenOptions { backlog: SOCKET_BACKLOG },
+    )?
+    let secret = bc.key.random32()
+    try {
+        let record = "$RECORD${std.sys.Net.local_port(fd)?} ${std.enc.hex_32(secret)}\n"
+        bc.session.replace_private(path, std.bytes.of_str(record).view_of(), .None)?
+    } catch {
+        e => {
+            std.sys.Net.close_quiet(move fd)
+            fail e
+        },
+    }
+    Door.new(path, move fd, .Some(secret))
+}
+
+priv fn Door.new(
+    path: str,
+    move fd: std.os.Fd,
+    secret: Option<[u8; 32]>,
+) -> Door needs { std.sys.Net, std.sys.Fs } {
+    std.sys.Net.set_nonblocking(fd, true) ?? ()
+    Door {
+        path: path.clone(),
+        made: identity(path),
+        fd,
+        watch: bc.conn.IDLE,
+        rest_until: .None,
+        secret,
+        strangers: Vec.new_linear<Stranger>(),
+    }
+}
+
+priv fn identity(path: str) -> Option<(u64, u64)> needs { std.sys.Fs } {
+    try {
+        let there = std.sys.Fs.lstat(path)?
+        Option.Some((there.dev, there.inode))
+    } catch { std.sys.IoError { .. } => Option.None }
+}
+
+/// The next peer that may speak. `p` is the poller that `settle` uses.
+pub fn Door.accept(mut d: Door, mut p: std.sys.Poller) -> Option<
+    bc.conn.Conn,
+> needs { std.sys.Net, std.sys.Clock, bc.native.Quic, std.sys.Poll, std.os.Libc } {
+    let came: Option<std.os.Fd> = try { .Some(std.sys.Net.accept_nonblocking(d.fd)?) } catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => .None,
+        std.sys.IoError { .. } => {
+            d.rest_until = .Some(std.sys.Clock.now() + REST_NS)
+            .None
+        },
+    }
+    let .Some(secret) = d.secret else {
+        return match move came { .Some(fd) => .Some(bc.conn.Conn.new(move fd)), .None => .None }
+    }
+    if move came is .Some(fd) {
+        hurry(fd)
+        if d.strangers.len() == MAX_STRANGERS { d.dismiss(0, mut p) }
+        d.strangers.push_linear(
+            Stranger {
+                fd,
+                watch: bc.conn.IDLE,
+                rx: std.bytes.Bytes.new(),
+                owes: .None,
+                until: std.sys.Clock.now() + HANDSHAKE_NS,
+            },
+        )
+    }
+    let i: u64 = 0
+    while i < d.strangers.len() {
+        match d.strangers[i].hear(secret) {
+            .Little => i += 1,
+            .Nonsense => d.dismiss(i, mut p),
+            .Proof => if d.release(i, mut p) is .Some(fd) {
+                return .Some(bc.conn.Conn.new(move fd))
+            },
+        }
+    }
+    .None
+}
+
+/// Takes no byte that comes after the proof: that one is for whoever serves the peer.
+priv fn Stranger.hear(
+    mut s: Stranger,
+    secret: [u8; 32],
+) -> Said needs { std.sys.Net, bc.native.Quic } {
+    let want = if s.owes is .Some(_) { PROOF } else { HELLO }
+    let n = std.sys.Net.recv_upto(s.fd, mut s.rx, want - s.rx.len()) catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => { return .Little },
+        std.sys.IoError { .. } => { return .Nonsense },
+    }
+    if n == 0 { return .Nonsense }
+    if s.rx.len() < want { return .Little }
+    let answer = std.bytes.Bytes.new()
+    if s.owes is .Some(proof) {
+        if !bc.key.same(proof, array32(s.rx.view_of())) { return .Nonsense }
+        answer.push_str(WELCOME)
+    } else {
+        if s.rx.view_range(0, MAGIC.len()) != std.bytes.of_str(MAGIC).view_of() { return .Nonsense }
+        let nonces = std.bytes.Bytes.new()
+        nonces.push_bytes(s.rx.view_range(MAGIC.len(), HELLO))
+        answer.push_bytes(bc.key.random32()[0..NONCE])
+        nonces.push_bytes(answer.view_of())
+        answer.push_bytes(prove(secret, SERVER_SAYS, nonces.view_of()))
+        s.owes = .Some(prove(secret, CLIENT_SAYS, nonces.view_of()))
+        s.rx.clear()
+    }
+    try {
+        std.sys.Net.send(s.fd, answer.view_of())?
+        if want == PROOF { Said.Proof } else { Said.Little }
+    } catch { std.sys.IoError { .. } => Said.Nonsense }
+}
+
+/// HMAC-SHA256 over who speaks and both nonces, the one of the client first.
+priv fn prove(secret: [u8; 32], who: str, nonces: [u8]) -> [u8; 32] needs { bc.native.Quic } {
+    let inner = std.bytes.Bytes.new()
+    let outer = std.bytes.Bytes.new()
+    for i in 0..SHA256_BLOCK {
+        let k = if i < 32 { secret[i] } else { 0 }
+        inner.push_byte(k ^ 54)
+        outer.push_byte(k ^ 92)
+    }
+    inner.push_str(who)
+    inner.push_bytes(nonces)
+    outer.push_bytes(bc.key.hash(inner.view_of()))
+    bc.key.hash(outer.view_of())
+}
+
+priv fn array32(bytes: [u8]) -> [u8; 32] {
+    let out = [0u8; 32]
+    for i in 0..32 { out[i] = bytes[i] }
+    out
+}
+
+priv fn Door.release(mut d: Door, i: u64, mut p: std.sys.Poller) -> Option<
+    std.os.Fd,
+> from {} needs { std.sys.Poll } {
+    let .Some(one) = d.strangers.try_remove(i) else { return .None }
+    let Stranger { fd, watch, .. } = move one
+    if watch != bc.conn.IDLE { std.sys.Poll.deregister(mut p, fd.borrow().raw_fd()) ?? () }
+    .Some(move fd)
+}
+
+priv fn Door.dismiss(
+    mut d: Door,
+    i: u64,
+    mut p: std.sys.Poller,
+) needs { std.sys.Net, std.sys.Poll } {
+    if d.release(i, mut p) is .Some(fd) { std.sys.Net.close_quiet(move fd) }
+}
+
+/// A descriptor came back, so the next peer may fit.
+pub fn Door.ease(mut d: Door) { d.rest_until = .None }
+
+pub fn Door.wakes(d: Door) -> Option<u64> {
+    if d.strangers.is_empty() { d.rest_until } else {
+        bc.conn.sooner(d.rest_until, d.strangers[0].until)
+    }
+}
+
+/// Strangers wake the loop with the token of the door.
+pub fn Door.settle(
+    mut d: Door,
+    mut p: std.sys.Poller,
+    token: std.sys.Token,
+    now: u64,
+) needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    if d.rest_until is .Some(at) && at <= now { d.rest_until = .None }
+    while !d.strangers.is_empty() && d.strangers[0].until <= now { d.dismiss(0, mut p) }
+    let listens = bc.conn.Watch { read: true, ..bc.conn.IDLE }
+    for i in 0..d.strangers.len() {
+        bc.conn.watch(
+            mut p,
+            d.strangers[i].fd.borrow().raw_fd(),
+            token,
+            mut d.strangers[i].watch,
+            listens,
+        )?
+    }
+    bc.conn.watch(
+        mut p,
+        d.fd.borrow().raw_fd(),
+        token,
+        mut d.watch,
+        if d.rest_until is .None { listens } else { bc.conn.IDLE },
+    )?
+}
+
+/// The file goes before the socket: who finds nobody here may start the next one at once, and its file must stay.
+pub fn Door.close(move d: Door) needs { std.sys.Net, std.sys.Fs } {
+    let Door { path, made, fd, strangers, .. } = move d
+    if made is .Some(_) && identity(path) == made { std.sys.Fs.remove(path) ?? () }
+    std.sys.Net.close_quiet(move fd)
+    for one in move strangers {
+        let Stranger { fd: theirs, .. } = move one
+        std.sys.Net.close_quiet(move theirs)
+    }
+}
+
+/// Reaches who listens on `path`. Over TCP it waits for the handshake, which a frozen process does not answer.
+pub fn connect(
+    path: str,
+) -> std.os.Fd from {} needs { std.sys.Net, std.sys.Fs, std.sys.Unix, std.sys.Clock, bc.native.Quic, std.os.Libc } fails { std.sys.IoError } {
+    let there = std.sys.Fs.lstat(path)?
+    if there.kind == .File { greeted(path, there)? } else { std.sys.Unix.connect(path)? }
+}
+
+/// `connect` for a loop that serves others: a full queue is a failure, and it waits for no more than the handshake.
+pub fn reconnect(
+    path: str,
+) -> std.os.Fd from {} needs { std.sys.Net, std.sys.Fs, std.sys.Clock, bc.native.Quic, std.os.Libc } fails { std.sys.IoError } {
+    let there = std.sys.Fs.lstat(path)?
+    if there.kind == .File { return greeted(path, there)? }
+    std.os.unix_connect_nonblocking(path) catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, path),
+    }
+}
+
+priv fn greeted(
+    path: str,
+    there: std.sys.Stat,
+) -> std.os.Fd from {} needs { std.sys.Net, std.sys.Fs, std.sys.Clock, bc.native.Quic, std.os.Libc } fails { std.sys.IoError } {
+    let (port, secret) = read(path, there)?
+    let fd = std.sys.Net.connect(
+        std.sys.SocketAddr.localhost(port),
+        .Some(std.os.Timespec { sec: HANDSHAKE_S, nsec: 0 }),
+    )?
+    hurry(fd)
+    greet(fd, secret, path) catch {
+        e => {
+            std.sys.Net.close_quiet(move fd)
+            fail e
+        },
+    }
+    move fd
+}
+
+/// A key that is typed must not wait for the answer to the one before it.
+priv fn hurry(fd: std.os.Fd) needs { std.os.Libc } {
+    let _ = std.os.Libc.setsockopt(
+        fd.borrow().raw_fd(),
+        std.os.IPPROTO_TCP,
+        std.os.TCP_NODELAY,
+        std.os.SockOpt { value: 1 },
+        SOCKOPT_LEN,
+    ) ?? 0
+}
+
+/// Whether the file at `path` leads to nobody, also when its owner runs.
+pub fn spoiled(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let there = std.sys.Fs.lstat(path)?
+        if there.kind != .File { return false }
+        let _ = read(path, there)?
+        false
+    } catch { std.sys.IoError { kind, .. } => kind != std.sys.IoKind.NotFound }
+}
+
+/// A record that others can read or that has a second name is not ours to trust.
+priv fn read(path: str, there: std.sys.Stat) -> (
+    u16,
+    [u8; 32],
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if there.mode & OPEN_TO_OTHERS != 0 || there.nlink > 1 {
+        fail std.sys.IoError { kind: .Denied, path: path.clone() }
+    }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, MAX_RECORD)?
+    try {
+        let rest = std.text.strip_prefix(std.text.trim_end(bytes.to_str()?), RECORD)?
+        let std.text.Pair { before, after } = std.text.split_once(rest, " ")?
+        let secret = std.enc.hex_decode_vec(after)?
+        if secret.len() != 32 { fail std.NotFound {} }
+        (std.num.parse_u16(before)?, array32(secret))
+    } catch { _ => fail std.sys.IoError { kind: .Invalid, path: path.clone() } }
+}
+
+priv fn greet(
+    fd: std.os.Fd,
+    secret: [u8; 32],
+    path: str,
+) needs { std.sys.Net, std.sys.Clock, bc.native.Quic, std.os.Libc } fails { std.sys.IoError } {
+    let until = std.sys.Clock.now() + HANDSHAKE_NS
+    let nonces = std.bytes.Bytes.new()
+    nonces.push_bytes(bc.key.random32()[0..NONCE])
+    let hello = std.bytes.of_str(MAGIC)
+    hello.push_bytes(nonces.view_of())
+    std.sys.Net.send(fd, hello.view_of())?
+    let answer = exactly(fd, NONCE + PROOF, until, path)?
+    nonces.push_bytes(answer.view_range(0, NONCE))
+    let theirs = array32(answer.view_range(NONCE, NONCE + PROOF))
+    if !bc.key.same(theirs, prove(secret, SERVER_SAYS, nonces.view_of())) {
+        fail std.sys.IoError { kind: .Denied, path: path.clone() }
+    }
+    std.sys.Net.send(fd, prove(secret, CLIENT_SAYS, nonces.view_of()))?
+    let _ = exactly(fd, WELCOME.len(), until, path)?
+}
+
+priv fn exactly(
+    fd: std.os.Fd,
+    n: u64,
+    until: u64,
+    path: str,
+) -> std.bytes.Bytes needs { std.sys.Net, std.sys.Clock, std.os.Libc } fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.new()
+    while out.len() < n {
+        let left = bc.conn.left(.Some(until), std.sys.Clock.now()) ?? 0
+        let one = std.os.poll_batch(fd.borrow().raw_fd(), std.os.POLLIN)
+        let ready = std.os.Libc.poll(
+            mut one,
+            std.ffi.CNfds.from_u64(1),
+            (left / 1000000).to_i32(),
+        ) catch { std.os.Errno { code } => fail std.sys.io_of(code, path) }
+        if ready == 0 { fail std.sys.IoError { kind: .TimedOut, path: path.clone() } }
+        if std.sys.Net.recv_upto(fd, mut out, n - out.len())? == 0 {
+            fail std.sys.IoError { kind: .UnexpectedEof, path: path.clone() }
+        }
+    }
+    out
+}

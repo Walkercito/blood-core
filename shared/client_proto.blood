@@ -1,0 +1,76 @@
+namespace bc.wire
+
+/// Frames between a client and the core once `hello` has switched the connection. A frame is
+/// `[channel u32][kind u8][len u32][payload]`, little-endian. A client that sends another kind is dropped.
+/// On channel 0 one JSON-RPC message, else bytes of the stream.
+pub const DATA: u8 = 0
+
+/// `[bytes u32]` that a client has consumed.
+pub const CREDIT: u8 = 1
+
+/// From the core with a JSON reason, or empty when it answers a client's own.
+pub const CLOSE: u8 = 2
+
+/// `[cols u16][rows u16]`
+pub const RESIZE: u8 = 3
+
+/// From a viewer: `[1]` when its terminal has the focus now, `[0]` when it lost it.
+pub const FOCUS: u8 = 4
+
+/// From a viewer: a `bc.display.Display` in JSON when its terminal looks different now.
+pub const FACTS: u8 = 5
+
+/// From a viewer: what its terminal answered to a question, so nobody typed it.
+pub const AUTOMATIC_INPUT: u8 = 6
+
+/// To a viewer that asked for `size_control`: `[cols u16][rows u16][1 when its size counts, else 0]`, in order
+/// with the output, before everything that is drawn for that size.
+pub const SIZE_CONTROL: u8 = 7
+
+/// Between two cores, in a stream of a program or a port: what the program wrote to stderr.
+pub const ERRORS: u8 = 8
+
+/// Between two cores: empty; no more `DATA` comes this way. The other way goes on until `CLOSE`.
+pub const END: u8 = 9
+
+/// The channels of a connection that has become a stream: its end as a `bc.api.StreamEnd` in `CLOSE`,
+/// its bytes both ways, and what the program wrote to stderr. An empty `CLOSE` on `STREAM` ends one way.
+pub const CONTROL: u32 = 0
+pub const STREAM: u32 = 1
+pub const STDERR: u32 = 2
+
+/// The most bytes in one `DATA` or `ERRORS` of a stream.
+pub const MAX_PIECE: u64 = 32768
+
+/// Bytes the core may send on a new channel before the first `CREDIT`.
+pub const FIRST_CREDIT: u64 = 262144
+
+/// Credit goes back in lumps, not with every frame: each one is a turn of the other side.
+pub const CREDIT_LUMP: u64 = 65536
+
+pub fn push_u32(mut out: std.bytes.Bytes, channel: u32, kind: u8, value: u32) {
+    let payload = std.bytes.Bytes.new()
+    payload.push_u32_le(value)
+    bc.frame.push(mut out, channel, kind, payload.view_of())
+}
+
+pub fn push_size(mut out: std.bytes.Bytes, channel: u32, size: bc.holder.Size) {
+    bc.frame.push(mut out, channel, RESIZE, size_bytes(size).view_of())
+}
+
+pub fn size_bytes(size: bc.holder.Size) -> std.bytes.Bytes {
+    let payload = std.bytes.Bytes.new()
+    payload.push_u16_le(size.cols)
+    payload.push_u16_le(size.rows)
+    payload
+}
+
+pub fn size_of(payload: [u8]) -> Option<bc.holder.Size> {
+    if payload.len() != 4 { return .None }
+    .Some(
+        bc.holder.Size {
+            cols: std.bytes.load_u16_le(payload, 0),
+            rows: std.bytes.load_u16_le(payload, 2),
+        },
+    )
+}

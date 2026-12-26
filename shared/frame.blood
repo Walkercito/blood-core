@@ -1,0 +1,53 @@
+namespace bc.frame
+
+/// Bytes before a payload: `[channel u32 LE][kind u8][len u32 LE]`.
+pub const HEADER: u64 = 9
+
+/// The largest payload either side may send. A longer length means a broken or hostile peer.
+pub const MAX_PAYLOAD: u64 = 16777216
+
+@derive(Copy, Eq, Show)
+pub struct Head {
+    channel: u32,
+    kind: u8,
+    from: u64,
+    to: u64,
+}
+
+@derive(Copy, Eq, Show)
+pub struct TooLong { len: u64 }
+
+pub fn push(mut out: std.bytes.Bytes, channel: u32, kind: u8, payload: [u8]) {
+    assert payload.len() <= MAX_PAYLOAD
+    out.push_u32_le(channel)
+    out.push_byte(kind)
+    out.push_u32_le(payload.len().to_u32())
+    out.push_bytes(payload)
+}
+
+/// Sends a stream of bytes, which may be cut anywhere, in as many frames as it needs.
+pub fn push_stream(mut out: std.bytes.Bytes, channel: u32, kind: u8, bytes: [u8]) {
+    let from: u64 = 0
+    while from < bytes.len() {
+        let to = std.num.min(bytes.len(), from + MAX_PAYLOAD)
+        push(mut out, channel, kind, bytes[from..to])
+        from = to
+    }
+}
+
+/// The frame that starts at `at`, or `.None` until all of it has arrived.
+pub fn next(rx: std.bytes.Bytes, at: u64) -> Option<Head> fails { TooLong } {
+    if rx.len() - at < HEADER { return .None }
+    let len = std.bytes.load_u32_le(rx.view_of(), at + 5).to_u64()
+    if len > MAX_PAYLOAD { fail TooLong { len } }
+    let from = at + HEADER
+    if rx.len() - from < len { return .None }
+    .Some(
+        Head {
+            channel: std.bytes.load_u32_le(rx.view_of(), at),
+            kind: rx.byte(at + 4),
+            from,
+            to: from + len,
+        },
+    )
+}

@@ -1,0 +1,348 @@
+/// The way back when a stolen or careless key has destroyed a space. A removal always counts, so nobody inside the space
+/// can undo it. The recovery key can: it names an older point, and the space goes on from there.
+namespace bc.space
+
+/// A log with a full base would have no room for what has to come next.
+const ROOM_ORDINARY: u64 = 64
+const ROOM_REMOVALS: u64 = 32
+
+/// Checked when writing, so that the next round always has a number.
+const MAX_ROUND: u64 = 0xFFFF_FFFF
+
+/// Heads in a card or a link. They only prove that a log is not too old, so the ones with the most history do.
+const MAX_MARK: u64 = 4
+
+/// The higher one wins. The id decides between two of the same round, the same on each core.
+@derive(Copy, Eq, Ord)
+pub struct Rank { pub round: u64, pub id: [u8; 32] }
+
+pub const UNBROKEN: Rank = Rank { round: 0, id: [0; 32] }
+
+fn Entry.rank(e: Entry) -> Rank {
+    if e.act is .Recover { round, .. } { Rank { round, id: e.id } } else { UNBROKEN }
+}
+
+/// The `Recover` that this log goes on from.
+pub fn Log.rank(l: Log) -> Rank { if l.floor is .Some(i) { l.entries[i].rank() } else { UNBROKEN } }
+
+/// How new a log must be at least. A `Recover` drops entries, so the heads alone could ask for one that is gone.
+@derive(Eq)
+pub struct Mark { pub rank: Rank, pub heads: Vec<[u8; 32]> }
+
+pub fn Log.mark(l: Log) -> Mark {
+    let best = l.parents_for(.None, l.heads)
+    best.truncate(MAX_MARK)
+    Mark { rank: l.rank(), heads: l.ids(best) }
+}
+
+pub fn Log.meets(l: Log, m: Mark) -> bool {
+    let own = l.rank()
+    own > m.rank || own == m.rank && !m.heads.any(|h| !l.knows(h))
+}
+
+/// What somebody with this mark lacks. To a log of a lower rank the `Recover` goes first, because it vouches for its
+/// past, which follows backwards.
+pub fn Log.lacking(l: Log, m: Mark) -> Vec<u64> {
+    let ours = l.rank()
+    if m.rank > ours { return [] }
+    let out = l.missing(m.heads)
+    let .Some(floor) = l.floor else { return out }
+    if m.rank == ours || m.heads.is_empty() { return out }
+    let first = out.filter(|i| i <= floor)
+    first.reverse()
+    for i in out { if i > floor { first.push(i) } }
+    first
+}
+
+/// Whoever gives the log of a linked space can give an old one, where a removed member is still in. So a link names what
+/// that log must have at least.
+pub fn State.meets_marks(home: State, theirs: Log) -> bool {
+    let .Some(link) = home.links.find(|x| x.space == theirs.id) else { return true }
+    link.marks.all(|m| theirs.meets(m))
+}
+
+fn Mark.push(m: Mark, mut out: std.bytes.Bytes) {
+    m.rank.push(mut out)
+    out.push_byte(m.heads.len().to_u8())
+    for h in m.heads { out.push_bytes(h) }
+}
+
+fn read_mark(mut r: std.bytes.Reader) -> Option<Mark> {
+    .Some(Mark { rank: read_rank(mut r)?, heads: read_sorted(mut r, MAX_MARK)? })
+}
+
+pub fn Rank.push(k: Rank, mut out: std.bytes.Bytes) {
+    out.push_u64_be(k.round)
+    out.push_bytes(k.id)
+}
+
+pub fn read_rank(mut r: std.bytes.Reader) -> Option<Rank> {
+    .Some(Rank { round: r.u64_be()?, id: array(mut r)? })
+}
+
+/// The error never repeats the text.
+pub fn read_recovery(text: str) -> bc.key.Seed needs { bc.native.Quic } fails { Refusal } {
+    let .Some(seed) = bc.key.read_seed(text) else {
+        fail refuse(
+            "damaged_key",
+            "this is not a recovery key, or it is damaged; paste the whole string that bc printed when the space was made",
+        )
+    }
+    seed
+}
+
+/// One line of the history, for whoever has to find the entry where things went wrong.
+@derive(Eq)
+pub struct Line { pub id: [u8; 32], pub by: str, pub what: str }
+
+/// Oldest first. Names are the ones that the members have now or had when they were added.
+pub fn Log.history(l: Log) -> Vec<Line> {
+    let out: Vec<Line> = []
+    for i in 0..l.len() {
+        out.push(
+            Line {
+                id: l.entries[i].id,
+                by: l.called(l.entries[i].author),
+                what: l.told(l.entries[i].act),
+            },
+        )
+    }
+    out
+}
+
+priv fn Log.called(l: Log, key: bc.key.Key) -> str {
+    if key == l.recovery { return "the recovery key" }
+    let name = "an unknown key"
+    if l.who(key) is .Some(p) {
+        for i in l.people[p].adds {
+            name = match l.entries[i].act {
+                .Add { name: n, .. } => n.clone(),
+                .Genesis { name: n, .. } => n.clone(),
+                _ => name,
+            }
+        }
+    }
+    name
+}
+
+priv fn Log.told(l: Log, act: Act) -> str {
+    match act {
+        .Genesis { space, .. } => "made the space $space",
+        .Add { name, .. } => "added $name",
+        .Admin { key } => "made ${l.called(key)} an admin",
+        .Rights {
+            key,
+            rights,
+        } => "set the rights of ${l.called(key)} to ${rights.gets.word()}/${rights.gives.word()}",
+        .Expiry { key, .. } => "set the end of ${l.called(key)}",
+        .Relay { at, .. } => "added the relay $at",
+        .Link { gets, .. } => "linked a space with the right ${gets.word()}",
+        .Rename { key, name } => "renamed ${l.called(key)} to $name",
+        .Recover { round, .. } => "went back to an older point (round $round)",
+        .Revoke { key } => "removed ${l.called(key)}",
+        .Demote { key } => "took the admin role from ${l.called(key)}",
+        .Unrelay { .. } => "removed a relay",
+        .Unlink { .. } => "removed a link",
+        .Unknown { .. } => "wrote something that this version does not know",
+    }
+}
+
+/// What changes for the members when a log is replaced. Read it before you sign: whoever was removed after the base is
+/// back, and whoever joined after it is gone.
+@derive(Eq)
+pub struct Change {
+    pub back: Vec<Member>,
+    pub gone: Vec<Member>,
+    pub changed: Vec<(Member, Member)>,
+    pub links: Vec<(Link, Link)>,
+    pub relays: Vec<(Relay, Relay)>,
+}
+
+/// In `links` and `relays` both sides are there: one with the right `Nothing` or without an address is not there.
+pub fn State.change(before: State, after: State) -> Change {
+    let out = Change { back: [], gone: [], changed: [], links: [], relays: [] }
+    for m in after.members {
+        if before.member(m.key) is .Some(was) {
+            if was != m { out.changed.push((was, m.clone())) }
+        } else { out.back.push(m.clone()) }
+    }
+    for m in before.members { if after.member(m.key) is .None { out.gone.push(m.clone()) } }
+    for x in after.links {
+        let was = before.links.find(|b| b.space == x.space) ?? Link {
+            space: x.space,
+            gets: .Nothing,
+            marks: [],
+        }
+        if was != x { out.links.push((was, x.clone())) }
+    }
+    for x in before.links {
+        if !after.links.any(|a| a.space == x.space) {
+            out.links.push((x.clone(), Link { space: x.space, gets: .Nothing, marks: [] }))
+        }
+    }
+    for x in after.relays {
+        let was = before.relays.find(|b| b.key == x.key) ?? Relay { key: x.key, at: "" }
+        if was != x { out.relays.push((was, x.clone())) }
+    }
+    for x in before.relays {
+        if !after.relays.any(|a| a.key == x.key) {
+            out.relays.push((x.clone(), Relay { key: x.key, at: "" }))
+        }
+    }
+    out
+}
+
+/// The newest point that has none of these entries before it.
+pub fn Log.before(l: Log, bad: [[u8; 32]]) -> Vec<[u8; 32]> fails { Refusal } {
+    let spoiled = std.BitSet.new()
+    for id in bad {
+        let .Some(i) = l.find(id) else {
+            fail refuse("no_entry", "the log of this space has no such entry; see bc space log")
+        }
+        spoiled.set(i)
+    }
+    if spoiled.get(0) { fail refuse("no_base", "nothing comes before the first entry of a space") }
+    let tips = std.BitSet.new()
+    for i in 0..l.len() {
+        if spoiled.get(i) || !l.views[i].seen.is_disjoint(spoiled) {
+            spoiled.set(i)
+            continue
+        }
+        tips.difference_with(l.views[i].seen)
+        tips.set(i)
+    }
+    l.ids(l.parents_for(.None, tips.to_vec()))
+}
+
+/// What a recovery would do. Show it to whoever decides, then sign this plan and no other.
+@derive(Eq)
+pub struct Plan {
+    pub space: [u8; 32],
+    pub round: u64,
+    /// The entries to go on from, and the members to leave out: sorted, as they are signed.
+    pub base: Vec<[u8; 32]>,
+    pub out: Vec<bc.key.Key>,
+    pub change: Change,
+    /// Cores of linked spaces cannot hold what is left, so there the members of this space lose all access.
+    pub too_long: bool,
+}
+
+/// For the client, so the core never sees the secret. The client makes the bytes from the plan that it showed and does
+/// not take them from the core: thus a core cannot get a signature for something else.
+pub fn Plan.sign(
+    p: Plan,
+    secret: bc.key.Seed,
+) -> bc.key.Signature needs { bc.native.Quic } fails { Refusal } {
+    fits(p.base, p.out)?
+    secret.sign(signed_part(p.unsigned(secret.key())))
+}
+
+/// The counts are one byte in the entry, and a plan can come from outside.
+priv fn fits(base: [[u8; 32]], out: [bc.key.Key]) fails { Refusal } {
+    if base.is_empty() || base.len() > MAX_PARENTS {
+        fail refuse("no_base", "give 1 to $MAX_PARENTS entries to go on from")
+    }
+    if out.len() > MAX_OUT {
+        fail refuse(
+            "too_many_out",
+            "one recovery can leave out $MAX_OUT members; an admin can remove the others afterwards",
+        )
+    }
+}
+
+priv fn Plan.unsigned(p: Plan, recovery: bc.key.Key) -> std.bytes.Bytes {
+    unsigned(recovery, p.space, p.base, .Recover { round: p.round, out: p.out.clone() })
+}
+
+/// The space as it was at `base`, without the members `out`. Writes nothing.
+pub fn Log.plan(
+    l: Log,
+    base: [[u8; 32]],
+    out: [bc.key.Key],
+) -> Plan needs { bc.native.Quic } fails { Refusal } {
+    let was = l.back_at(base)?
+    let now = l.state()
+    let plan = Plan {
+        space: l.id,
+        round: l.rank().round + 1,
+        base: was.head_ids(),
+        out: was.state().sorted(out)?,
+        change: now.change(now),
+        too_long: false,
+    }
+    let next = was.gone_on(l.recovery, plan, bc.key.Signature { raw: [0u8; 64] })?
+    plan.change = now.change(next.state())
+    plan.too_long = next.is_over(LINKED_LIMITS)
+    plan
+}
+
+/// The log after this plan. Refused when the plan is not what the same request gives now.
+pub fn Log.recovered(
+    l: Log,
+    plan: Plan,
+    signature: bc.key.Signature,
+) -> Log needs { bc.native.Quic } fails { Refusal } {
+    let changed = refuse("space_changed", "the space changed since the preview; look at a new one")
+    if plan.base.any(|id| !l.knows(id)) { fail changed }
+    if l.plan(plan.base, plan.out)? != plan { fail changed }
+    if !l.recovery.verify(signed_part(plan.unsigned(l.recovery)), signature) {
+        fail refuse("wrong_key", "this recovery key belongs to another space")
+    }
+    l.back_at(plan.base)?.gone_on(l.recovery, plan, signature)?
+}
+
+priv fn Log.back_at(l: Log, base: [[u8; 32]]) -> Log fails { Refusal } {
+    fits(base, [])?
+    let tips: Vec<u64> = []
+    for id in base {
+        let .Some(i) = l.find(id) else {
+            fail refuse("no_entry", "the log of this space has no such entry; see bc space log")
+        }
+        if !tips.contains(i) { tips.push(i) }
+    }
+    if l.rank().round >= MAX_ROUND {
+        fail refuse(
+            "too_many_rounds",
+            "this space was recovered too often; make a new space (bc space new)",
+        )
+    }
+    let was = l.only(l.view(tips).seen)
+    if was.is_sealed() || !was.has_room(ROOM_ORDINARY, ROOM_REMOVALS) {
+        fail refuse("base_full", "the space was already full at this point; choose an older one")
+    }
+    was
+}
+
+priv fn State.sorted(was: State, out: [bc.key.Key]) -> Vec<bc.key.Key> fails { Refusal } {
+    let keys: Vec<bc.key.Key> = []
+    for key in out {
+        if was.member(key) is .None {
+            fail refuse("no_member", "one of the keys to leave out is no member at this point")
+        }
+        if !keys.contains(key) { keys.push(key) }
+    }
+    fits([was.id], keys)?
+    keys.sort_by(|a, b| a.raw.cmp(b.raw))
+    if !was.members.any(|m| m.admin && !keys.contains(m.key)) {
+        fail refuse(
+            "last_admin",
+            "no admin would be left; choose another point or leave out fewer members",
+        )
+    }
+    keys
+}
+
+/// Does not look at the signature: a caller that keeps the log checks it first.
+priv fn Log.gone_on(
+    move l: Log,
+    recovery: bc.key.Key,
+    plan: Plan,
+    signature: bc.key.Signature,
+) -> Log needs { bc.native.Quic } fails { Refusal } {
+    let bad = refuse("bad_base", "the space cannot go on from this point")
+    let .Some(entry) = parse_entry(signed(plan.unsigned(recovery), signature).view_of()) else {
+        fail bad
+    }
+    let _ = l.join(move entry) catch { BadEntry { .. } => fail bad }
+    l
+}

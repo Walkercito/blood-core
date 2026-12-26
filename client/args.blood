@@ -1,0 +1,275 @@
+namespace bc.args
+
+@derive(Eq, Show)
+pub struct Misuse { why: str }
+
+/// What a command line says: `fields` are the parts of the JSON params; `lists` and `switches` are for the client.
+pub struct Ask { words: Vec<str>, fields: Vec<str>, lists: Vec<(str, str)>, switches: Vec<str> }
+
+/// Sent as `true` under their own name.
+const FLAGS: Vec<str> = [
+    "--all",
+    "--wait",
+    "--force",
+    "--observe",
+    "--keep",
+    "--no-parent",
+    "--no-notify",
+    "--outlive-parent",
+    "--rm",
+    "--no-expiry",
+]
+const TEXTS: Vec<str> = [
+    "--name",
+    "--cwd",
+    "--output",
+    "--terminal",
+    "--children-of",
+    "--parent",
+    "--if",
+    "--children",
+    "--on",
+    "--via",
+    "--session",
+    "--space",
+    "--at",
+    "--dir",
+    "--ttl",
+    "--inbound",
+    "--outbound",
+    "--extend",
+]
+const NUMBERS: Vec<str> = [
+    "--timeout",
+    "--lines",
+    "--history",
+    "--offset",
+    "--limit",
+    "--port",
+    "--rate",
+]
+
+/// What may stand behind the task of a template too.
+const OF_RUN: Vec<str> = [
+    "--name",
+    "--cwd",
+    "--on",
+    "--label",
+    "--parent",
+    "--timeout",
+    "--output",
+    "--no-parent",
+    "--no-notify",
+    "--outlive-parent",
+    "--rm",
+    "--keep",
+    "--bg",
+    "--json",
+]
+
+const MAX_DIGITS: u64 = 18
+
+/// May be given more than once.
+const LISTS: Vec<str> = [
+    "--label",
+    "--env",
+    "--old",
+    "--new",
+    "--doc",
+    "--from",
+    "--version",
+    "--as",
+    "--admin",
+    "--gets",
+    "--gives",
+    "--recovery-out",
+    "--key-file",
+    "--undo",
+    "--out",
+    "--yes",
+]
+const SWITCHES: Vec<str> = [
+    "--bg",
+    "--off",
+    "--json",
+    "--stdin",
+    "--install",
+    "--temp",
+    "--fresh",
+    "--table",
+    "--all-sessions",
+    "--list",
+    "--cancel",
+    "--help",
+]
+
+pub fn misuse(why: str) -> Misuse { Misuse { why: why.clone() } }
+
+/// Options end at `--`, and for a command that starts a program at the first word: what follows belongs to that.
+/// `-i` and `-h` are options only where they cannot be a text for a terminal.
+pub fn parse(args: [str], cmd: str) -> Ask fails { Misuse } {
+    let command = cmd == "run" || cmd == "exec" || cmd == "stream"
+    let ask = Ask { words: [], fields: [], lists: [], switches: [] }
+    let i: u64 = 0
+    while i < args.len() {
+        let a = if args[i] == "-i" && cmd == "exec" { "--stdin" } else if args[i] == "-h" && i == 0 {
+            "--help"
+        } else { args[i].clone() }
+        i += 1
+        let given: Option<str> = .None
+        if a.starts_with("--") && (try std.text.split_once(a, "=")) is .Ok(pair) {
+            a = pair.before.clone()
+            given = .Some(pair.after.clone())
+            if SWITCHES.contains(a) || FLAGS.contains(a) { fail misuse("$a takes no value") }
+        }
+        if a == "--" || (command && !a.starts_with("--")) {
+            if a != "--" { ask.words.push(a) }
+            while i < args.len() {
+                ask.words.push(args[i].clone())
+                i += 1
+            }
+        } else if SWITCHES.contains(a) { ask.switches.push(a) } else if FLAGS.contains(a) {
+            ask.set(key(a), "true")
+        } else if LISTS.contains(a) || TEXTS.contains(a) || NUMBERS.contains(a) {
+            let v = if given is .Some(text) { text } else {
+                if i == args.len() { fail misuse("$a needs a value") }
+                i += 1
+                args[i - 1].clone()
+            }
+            if LISTS.contains(a) { ask.lists.push((a, v)) } else if TEXTS.contains(a) {
+                ask.set(key(a), std.json.encode(v))
+            } else { ask.set(key(a), number(a, v)?) }
+        } else if a.starts_with("--") { fail misuse("no option $a") } else { ask.words.push(a) }
+    }
+    ask
+}
+
+/// The task of a template is plain text, so the options of `run` behind it are for bc: they go before the
+/// template, after those that stand there, and win over them. What a program is given stays its own.
+pub fn task_apart(args: [str], config: str) -> Vec<str> needs { std.sys.Fs } fails { Misuse } {
+    if args.is_empty() || args[0] != "run" { return args.to_vec() }
+    let words = parse(args[1..args.len()], "run")?.words
+    if words.len() < 2 { return args.to_vec() }
+    let .Some(path) = bc.session.template(config, words[0]) else { return args.to_vec() }
+    if !(std.sys.Fs.exists(path) ?? false) { return args.to_vec() }
+    let out = args[0..args.len() - words.len()].to_vec()
+    if out[out.len() - 1] == "--" { out.truncate(out.len() - 1) }
+    let task = ["--", words[0].clone()].to_vec()
+    let i: u64 = 1
+    while i < words.len() {
+        let word = words[i].clone()
+        i += 1
+        let name = if (try std.text.split_once(word, "=")) is .Ok(pair) {
+            pair.before.clone()
+        } else {
+            word.clone()
+        }
+        if !OF_RUN.contains(name) {
+            task.push(word)
+            continue
+        }
+        let alone = name == word && !SWITCHES.contains(name) && !FLAGS.contains(name)
+        out.push(word)
+        if alone {
+            if i == words.len() { fail misuse("$name needs a value") }
+            out.push(words[i].clone())
+            i += 1
+        }
+    }
+    out.append_move(task)
+    out
+}
+
+/// The words of a command line reach the core as JSON, so other bytes would arrive changed.
+pub fn readable(words: [std.bytes.Bytes]) fails { Misuse } {
+    for n in 0..words.len() {
+        let _ = words[n].clone().into_str() catch {
+            std.Malformed { .. } => fail misuse("argument ${n} is not valid UTF-8"),
+        }
+    }
+}
+
+/// Whether an error goes out as JSON too. A line that cannot be read asks for it with the bare word.
+/// `--json` may stand before the command too. The rest of bc finds it behind the words that name the command.
+pub fn settled(args: [str]) -> Vec<str> {
+    let rest = args.to_vec()
+    while rest.len() > 1 && rest[0] == "--json" { rest.try_remove(0) ?? "" }
+    if rest.len() == args.len() || rest[0].starts_with("-") { return rest }
+    rest.insert(if rest[0] == "file" && rest.len() > 1 { 2 } else { 1 }, "--json") ?? ()
+    rest
+}
+
+pub fn wants_json(args: [str]) -> bool {
+    if args.is_empty() { return false }
+    if args[0] == "--json" { return true }
+    let ask = parse(args[1..args.len()], args[0]) catch {
+        Misuse { .. } => { return args.to_vec().contains("--json") },
+    }
+    ask.on("--json")
+}
+
+pub fn Ask.text(mut ask: Ask, name: str, value: str) {
+    ask.fields.push("\"${name}\":${std.json.encode(value)}")
+}
+
+/// The last one counts.
+priv fn Ask.set(mut ask: Ask, name: str, value: str) {
+    ask.fields.retain { one => !one.starts_with("\"${name}\":") }
+    ask.fields.push("\"${name}\":${value}")
+}
+
+pub fn Ask.params(ask: Ask) -> str { "{${std.text.join(ask.fields, ",")}}" }
+
+pub fn Ask.has(ask: Ask, name: str) -> bool {
+    for f in ask.fields { if f.starts_with("\"${name}\":") { return true } }
+    false
+}
+
+pub fn Ask.on(ask: Ask, switch: str) -> bool { ask.switches.contains(switch) }
+
+pub fn Ask.list(ask: Ask, option: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for (name, value) in ask.lists { if name == option { out.push(value.clone()) } }
+    out
+}
+
+/// Refuses options that only another command has: to ignore them would hide a mistake.
+pub fn Ask.only(ask: Ask, local: Vec<str>) fails { Misuse } {
+    for s in ask.switches {
+        if s != "--json" && !local.contains(s) { fail misuse("no option $s here") }
+    }
+    for (name, _) in ask.lists { if !local.contains(name) { fail misuse("no option $name here") } }
+}
+
+/// `k=v` pairs as a JSON object under `name`.
+pub fn Ask.pairs(mut ask: Ask, name: str, pairs: [str]) fails { Misuse } {
+    if pairs.is_empty() { return }
+    let out = std.Map<str, str>.new()
+    for p in pairs {
+        let pair = std.text.split_once(p, "=") catch {
+            std.NotFound { .. } => fail misuse("$p is not k=v"),
+        }
+        if pair.before.len() == 0 { fail misuse("$p is not k=v") }
+        out.insert(pair.before.clone(), pair.after.clone())
+    }
+    ask.fields.push("\"${name}\":${std.json.encode(out)}")
+}
+
+priv fn key(option: str) -> str {
+    std.text.replace(std.text.strip_prefix(option, "--") ?? option, "-", "_")
+}
+
+priv fn number(option: str, v: str) -> str fails { Misuse } {
+    if v.len() == 0 || v.len() > MAX_DIGITS { fail misuse("$option needs a number") }
+    let points: u64 = 0
+    for i in 0..v.len() {
+        let inside = i > 0 && i + 1 < v.len()
+        if v.byte(i) == '.' && inside && option == "--timeout" { points += 1 } else if v.byte(i)
+            < '0'
+            || v.byte(i) > '9' { fail misuse("$option needs a ${kind(option)} number") }
+    }
+    if points > 1 { fail misuse("$option needs a ${kind(option)} number") }
+    v.clone()
+}
+
+priv fn kind(option: str) -> str { if option == "--timeout" { "positive" } else { "whole" } }

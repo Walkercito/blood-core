@@ -1,0 +1,218 @@
+/// Cores in one poll loop, as the machine layer will run them.
+namespace bc.lab
+
+const TYPED: std.sys.Token = std.sys.Token { raw: 1000 }
+const STDIN: i32 = 0
+const MAX_READ: u64 = 65536
+
+/// One core that takes its orders from the standard input and echoes every line that a member opens.
+fn live(
+    how: str,
+    dir: str,
+    at: str,
+    text: str,
+    name: str,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, bc.native.Quic } fails { bc.space.Refusal, std.sys.IoError } {
+    let (now, wall) = clocks()
+    let place = address(at)?
+    let all: Vec<bc.net.Node> = Vec.new_linear()
+    defer shut(move all)
+    all.push_linear(
+        match how {
+            "found" => {
+                let secret = bc.key.Seed.new()
+                say("recovery ${secret.text()}")
+                bc.net.Node.found(dir, text, name, secret.key(), place, now, wall)?
+            },
+            "open" => bc.net.Node.open(dir, place, now, wall)?,
+            "join" => bc.net.Node.join(dir, text, name, place, now, wall)?,
+            "serve" => bc.net.Node.serve(dir, bc.space.read_card(text)?.space, place, now, wall)?,
+            _ => fail bc.space.refuse("usage", "no such way to start: ${how}"),
+        },
+    )
+    all[0].set_proxy(bc.net.Proxy.read(std.sys.Env.snapshot())?)
+    say("up ${all[0].link.port()} ${std.enc.hex_32(all[0].me.raw)}")
+    turn(mut all, true)?
+}
+
+/// `count` pairs of connected cores that have nothing to do, so half of the cost is that of one core.
+fn idle(
+    count: u64,
+    dir: str,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, bc.native.Quic } fails { bc.space.Refusal, std.sys.IoError } {
+    let all: Vec<bc.net.Node> = Vec.new_linear()
+    defer shut(move all)
+    for i in 0..count {
+        let (now, wall) = clocks()
+        let node = bc.net.Node.found(
+            "${dir}/a${i}",
+            "space${i}",
+            "one",
+            bc.key.Seed.new().key(),
+            std.sys.SocketAddr.localhost(0),
+            now,
+            wall,
+        )?
+        all.push_linear(move node)
+        let text = all[all.len() - 1].invite(bc.space.FULL, bc.space.NEVER)?
+        let other = bc.net.Node.join(
+            "${dir}/b${i}",
+            text,
+            "two",
+            std.sys.SocketAddr.localhost(0),
+            now,
+            wall,
+        )?
+        all.push_linear(move other)
+    }
+    turn(mut all, false)?
+}
+
+fn shut(
+    move all: Vec<bc.net.Node>,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, bc.native.Quic } {
+    all.drain_with(|move n| { n.shut(std.sys.Clock.now()) })
+}
+
+fn clocks() -> (u64, u64) needs { std.sys.Clock } {
+    (std.sys.Clock.now(), std.time.wall_ns().to_u64())
+}
+
+fn turn(
+    mut all: Vec<bc.net.Node>,
+    orders: bool,
+) needs { std.sys.Fs, std.sys.Poll, std.sys.Clock, std.sys.Stdio, bc.native.Quic } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    defer std.sys.Poll.close(mut poller) ?? ()
+    for i in 0..all.len() {
+        std.sys.Poll.register(
+            mut poller,
+            all[i].link.fd(),
+            std.sys.Token { raw: i },
+            std.sys.Interest.of(.Readable),
+        )?
+    }
+    if orders { std.sys.Poll.register(mut poller, STDIN, TYPED, std.sys.Interest.of(.Readable))? }
+    let events: Vec<std.sys.PollEvent> = []
+    let typed = std.bytes.Bytes.new()
+    loop {
+        let (now, wall) = clocks()
+        let next = now + 3600000000000
+        for i in 0..all.len() {
+            for e in all[i].step(now, wall) { hear(mut all[i], e) }
+            next = std.num.min(next, all[i].deadline(now))
+        }
+        std.sys.Poll.wait(mut poller, mut events, .Some(next.saturating_sub(std.sys.Clock.now())))?
+        for k in 0..events.len() {
+            let token = events[k].token
+            if token == TYPED {
+                if std.sys.Stdio.read_in_max(mut typed, MAX_READ)? == 0 { return }
+                if !obey(mut all[0], mut typed) { return }
+            } else { all[token.raw].link.readable(std.sys.Clock.now()) }
+        }
+    }
+}
+
+priv fn hear(
+    mut n: bc.net.Node,
+    e: bc.net.News,
+) needs { std.sys.Stdio, bc.native.Quic } {
+    match e {
+        .Up { caller, .. } => say("news up ${caller.name}"),
+        .Down { why, .. } => say("news down ${why}"),
+        .Joined { name, .. } => say("news joined ${name}"),
+        .Ready => say("news ready"),
+        .Out { why } => say("news out ${why}"),
+        .Unreachable { why, .. } => say("news unreachable ${why}"),
+        .Line { id, stream, .. } => {
+            let got = std.bytes.Bytes.new()
+            if n.link.recv(id, stream, mut got, MAX_READ) is .End { n.link.finish(id, stream) }
+            if got.len() > 0 {
+                let _ = n.link.send(id, stream, got.view_of())
+            }
+        },
+        .Recovered { .. } => say("news recovered"),
+        .Outgrown { why, .. } => say("news outgrown ${why.code}"),
+        .Level { .. } => (),
+    }
+}
+
+/// `false`: stop.
+priv fn obey(
+    mut n: bc.net.Node,
+    mut typed: std.bytes.Bytes,
+) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, bc.native.Quic } {
+    let text = std.mem.replace(mut typed, std.bytes.Bytes.new()).into_str_lossy()
+    for line in std.text.split(text, "\n") {
+        let words = std.text.split(line, " ")
+        if words[0] == "quit" { return false }
+        if words[0] != "" {
+            try { order(mut n, words)? } catch {
+                bc.space.Refusal { code, .. } => say("refused ${code}"),
+            }
+        }
+    }
+    true
+}
+
+priv fn order(
+    mut n: bc.net.Node,
+    words: Vec<str>,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, bc.native.Quic } fails { bc.space.Refusal } {
+    let now = std.sys.Clock.now()
+    if words[0] == "invite" { say("invite ${n.invite(bc.space.FULL, bc.space.NEVER)?}") }
+    if words[0] == "card" { say("card ${n.card()?.text()}") }
+    if words[0] == "relay" && words.len() == 3 {
+        let raw = [0u8; 32]
+        let bytes = std.enc.hex_decode_vec(words[1]) catch {
+            std.Malformed { .. } => fail bc.space.refuse("usage", "not a key"),
+        }
+        if bytes.len() != 32 { fail bc.space.refuse("usage", "not a key") }
+        for i in 0..32 { raw[i] = bytes[i] }
+        n.act(.Relay { key: bc.key.Key { raw }, at: words[2].clone() }, now)?
+        say("done relay")
+    }
+    if words[0] == "rights" && words.len() == 4 {
+        let .Some(home) = n.home() else { fail bc.space.refuse("not_ready", "no log yet") }
+        let .Some(who) = home.members.find(|m| m.name == words[1]) else {
+            fail bc.space.refuse("no_member", "nobody has this name")
+        }
+        let rights = bc.space.Rights { gets: level(words[2])?, gives: level(words[3])? }
+        n.act(.Rights { key: who.key, rights }, now)?
+        say("done rights")
+    }
+    if words[0] == "resolve" && words.len() == 3 {
+        n.resolve(words[1], [bc.quic.to_native(address(words[2])?)])
+        say("done resolve")
+    }
+    if words[0] == "where" && words.len() == 2 {
+        let .Some(home) = n.home() else { fail bc.space.refuse("not_ready", "no log yet") }
+        let .Some(who) = home.members.find(|m| m.name == words[1]) else {
+            fail bc.space.refuse("no_member", "nobody has this name")
+        }
+        let .Some(id) = n.reach(who.key, now)? else {
+            say("where ${who.name} calling")
+            return
+        }
+        let .Some((_, at)) = n.link.peer(id) else {
+            say("where ${who.name} gone")
+            return
+        }
+        let how = if bc.quic.is_relayed(at) { "relayed" } else if bc.quic.is_carried(at) {
+            "carried"
+        } else { "direct ${bc.quic.from_native(at)}" }
+        say("where ${who.name} ${how} rtt_us=${(n.link.rtt(id) ?? 0) / 1000}")
+    }
+}
+
+priv fn level(word: str) -> bc.space.Level fails { bc.space.Refusal } {
+    for one in [
+        bc.space.Level.Nothing,
+        bc.space.Level.See,
+        bc.space.Level.Talk,
+        bc.space.Level.Full,
+    ] {
+        if one.word() == word { return one }
+    }
+    fail bc.space.refuse("usage", "no such level: ${word}")
+}

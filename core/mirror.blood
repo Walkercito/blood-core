@@ -1,0 +1,137 @@
+namespace bc.core
+
+/// Terminals that are kept of one machine, and one event of it. A core that says more does not get heard.
+const MAX_FAR: u64 = 4096
+const MAX_FAR_LINE: u64 = 16777216
+
+/// The other core answers the subscription: from now on `Machine.terms` follows what it has.
+priv fn followed(
+    mut c: Core,
+    m: u64,
+    result: std.json.Cursor,
+) needs { std.sys.Clock, std.os.Libc } fails { std.json.Bad } {
+    c.links.machines[m].news = News { channel: .Some(result.decode<bc.api.Follow>()?.channel) }
+    reflect(mut c, m, result)?
+    prune_kin(mut c, m)
+    c.links.machines[m].tries = 0
+    mark(mut c, m, "connected", .None)
+    transmit_waiting(mut c, m)
+    documents_missed(mut c, c.links.machines[m].known.name.clone())
+}
+
+/// All terminals of machine `m` as they are now, and how much news of them there is. Subscribers hear only what is different.
+priv fn reflect(
+    mut c: Core,
+    m: u64,
+    said: std.json.Cursor,
+) needs { std.sys.Clock } fails { std.json.Bad } {
+    let names = c.links.machines[m].names("")
+    let list: Vec<bc.api.Terminal> = []
+    for t in said.field("terminals")?.decode<Vec<bc.api.Terminal>>()? {
+        list.push(names.terminal(t.clone())?)
+    }
+    if list.len() > MAX_FAR { fail not_valid() }
+    if said.get_field("news")? is .Some(news) {
+        c.links.machines[m].heard = news.decode<std.Map<str, u64>>()?
+    }
+    let old = std.mem.replace(mut c.links.machines[m].terms, list.clone())
+    c.bereaved = true
+    let had = std.Map<str, str>.new()
+    for t in old { had.insert(t.address.clone(), std.json.encode(t)) }
+    let has = std.Map<str, bool>.new()
+    for t in list {
+        has.insert(t.address.clone(), true)
+        let record = std.json.encode(t)
+        if had.get_cloned(t.address) != .Some(record.clone()) {
+            publish(mut c, "created", record, t, t, true)
+        }
+    }
+    for t in old { if !has.contains(t.address) { publish(mut c, "removed", "{}", t, t, true) } }
+}
+
+/// The next bytes of the events of machine `m`.
+priv fn hear_far(
+    mut c: Core,
+    m: u64,
+    bytes: [u8],
+) needs { std.sys.Clock, std.os.Libc } fails { std.json.Bad } {
+    c.links.machines[m].news.line.push_bytes(bytes)
+    if c.links.machines[m].news.line.len() > MAX_FAR_LINE { fail not_valid() }
+    while std.bytes.find_byte_opt(c.links.machines[m].news.line.view_of(), '\n') is .Some(end) {
+        let line = c.links.machines[m].news.line.view_range(0, end).to_vec()
+        c.links.machines[m].news.line.consume(end + 1)
+        far_event(mut c, m, line)?
+    }
+}
+
+priv fn far_event(
+    mut c: Core,
+    m: u64,
+    line: [u8],
+) needs { std.sys.Clock, std.os.Libc } fails { std.json.Bad } {
+    check(line)?
+    let doc = std.json.Cursor.new(line)
+    let method = doc.str_or("method", "")?
+    let p = doc.field("params")?
+    if method == "missed" {
+        reflect(mut c, m, p)?
+        prune_kin(mut c, m)
+        documents_missed(mut c, c.links.machines[m].known.name.clone())
+        return
+    }
+    if method == "heartbeat" {
+        let beat = p.decode<Beat>()?
+        c.links.machines[m].outlives = far_outlives(
+            beat.keeps_running_after_logout,
+            beat.logout_linger_user,
+        )
+        return
+    }
+    if method != "event" { return }
+    let kind = p.str_or("type", "")?
+    if !good_kind(kind) { fail not_valid() }
+    if kind == "doc" {
+        let data = p.field("data")?.decode<DocNews>()?
+        if !good_name(data.name) { fail not_valid() }
+        publish_doc(
+            mut c,
+            c.links.machines[m].known.name.clone(),
+            data,
+            true,
+        )
+        return
+    }
+    let names = c.links.machines[m].names("")
+    let now = names.terminal(
+        (if kind == "created" { p.field("data")? } else {
+            p.field("data")?.field("record")?
+        }).decode<bc.api.Terminal>()?,
+    )?
+    if names.address(p.str_or("terminal", "")?)? != now.address { fail not_valid() }
+    let data = if kind == "created" { std.json.encode(now) } else if kind == "foreground" {
+        std.json.encode(now.foreground)
+    } else {
+        "{${std.text.join(parts_of(p.field("data")?, ["record"])?, ",")}}"
+    }
+    let at = c.links.machines[m].terms.len()
+    for i in 0..c.links.machines[m].terms.len() {
+        if c.links.machines[m].terms[i].address == now.address { at = i }
+    }
+    let known = at < c.links.machines[m].terms.len()
+    let was = if known { c.links.machines[m].terms[at].clone() } else { now.clone() }
+    if kind != "removed" {
+        c.links.machines[m].heard.insert(bare(now.address), p.opt_u64("news")? ?? 0)
+    }
+    if kind == "removed" {
+        if known && was.rm && far_note_waits(c, m, at) {
+            c.links.machines[m].gone.push(bare(was.address))
+        } else if known {
+            let _ = c.links.machines[m].terms.try_remove(at)
+            prune_kin(mut c, m)
+        }
+    } else if known { c.links.machines[m].terms[at] = now.clone() } else if at < MAX_FAR {
+        c.links.machines[m].terms.push(now.clone())
+    } else { fail not_valid() }
+    if !known { c.bereaved = true }
+    publish(mut c, kind, data, was, now, true)
+}

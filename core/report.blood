@@ -1,0 +1,154 @@
+namespace bc.report
+
+/// What starts a report of a program (OSC 7577) on how to start it again.
+pub const OPEN: str = "\x1b]7577;"
+
+/// Bytes of a whole report, with its start and its end.
+pub const MAX_REPORT: u64 = 8192
+const MAC: str = ":mac="
+const MAC_LEN: u64 = 64
+
+/// Seconds that the clock of a report may be off.
+const MAX_AGE_S: u64 = 60
+const MAX_WORDS: u64 = 64
+const KEYS: Vec<str> = ["pid", "time", "mac", "argv", "cwd", "clear", "need"]
+
+/// What a program said about itself. It proves that the program knew the token of its terminal, and no more.
+@derive(Eq, Show)
+pub struct Report { pid: u32, time: u64, wish: Wish }
+
+@derive(Eq, Show)
+pub enum Wish {
+    /// To be started again with these words, there.
+    Again(Vec<str>, Option<str>),
+    Forget,
+    /// The mac is right and the rest is not, which counts as `Forget`: whatever was said before is not true now.
+    Broken,
+}
+
+struct Pair { key: str, value: str }
+
+/// Reads the body of a report. `.None` when it does not come from a program with `token`, or not from `now`.
+pub fn read(body: [u8], token: str, now: u64) -> Option<Report> {
+    if body.len() < MAC.len() + MAC_LEN { return .None }
+    let end = body.len() - MAC_LEN
+    let said = body[0..end - MAC.len()]
+    if body[said.len()..end] != std.bytes.of_str(MAC).view_of() { return .None }
+    if !std.crypto.ct_eq(body[end..body.len()], std.bytes.of_str(sign(said, token)).view_of()) {
+        return .None
+    }
+    let text = std.text.from_utf8_slice(said) catch { std.Malformed { .. } => return .None }
+    let pairs = pairs_of(text)
+    let time = one_number(pairs, "time") ?? 0
+    let pid = one_number(pairs, "pid") ?? 0
+    if time == 0 || pid == 0 || pid > 0x7fffffff { return .None }
+    if time > now + MAX_AGE_S || now > time + MAX_AGE_S { return .None }
+    .Some(
+        Report {
+            pid: pid.to_u32(),
+            time,
+            wish: if clean(text, pairs) { wish_of(pairs) } else { .Broken },
+        },
+    )
+}
+
+/// Plain sha256 over the text and the token, because that is what the programs that speak this send.
+pub fn sign(said: [u8], token: str) -> str {
+    let h = std.crypto.Sha256.new()
+    h.update(said)
+    h.update(std.bytes.of_str(":${token}").view_of())
+    std.enc.hex_str(h.finish())
+}
+
+priv fn pairs_of(text: str) -> Vec<Pair> {
+    let out: Vec<Pair> = []
+    for part in std.text.split(text, ":") {
+        let at = std.text.find(part, "=") catch { std.NotFound { .. } => continue }
+        out.push(Pair { key: part[0..at].clone(), value: part[at + 1..part.len()].clone() })
+    }
+    out
+}
+
+/// The number that every pair with this key has. Two that differ make the report worth nothing.
+priv fn one_number(pairs: [Pair], key: str) -> Option<u64> {
+    let found: Option<u64> = .None
+    for pair in pairs {
+        if pair.key != key { continue }
+        if pair.value.is_empty() || pair.value.byte(0) == '0' { return .None }
+        for i in 0..pair.value.len() {
+            if !std.text.is_ascii_digit(pair.value.byte(i)) { return .None }
+        }
+        let n = std.text.parse_u64(pair.value) catch {
+            std.Malformed { .. } => { return .None },
+            std.Overflow { .. } => { return .None },
+        }
+        if found is .Some(before) && before != n { return .None }
+        found = .Some(n)
+    }
+    found
+}
+
+priv fn clean(text: str, pairs: [Pair]) -> bool {
+    if pairs.len() != std.text.split(text, ":").len() { return false }
+    for i in 0..pairs.len() {
+        let pair = pairs[i]
+        if pair.key.is_empty() || pair.key == "mac" { return false }
+        for n in 0..pair.key.len() {
+            if !std.text.is_ascii_lower(pair.key.byte(n)) { return false }
+        }
+        for n in 0..pair.value.len() { if !value_byte(pair.value.byte(n)) { return false } }
+        for n in 0..i { if pairs[n].key == pair.key { return false } }
+    }
+    true
+}
+
+priv fn value_byte(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == '_' || b == '.' || b == ',' || b == '+' || b == '/'
+        || b == '=' || b == '-'
+}
+
+priv fn wish_of(pairs: [Pair]) -> Wish {
+    if value(pairs, "need") is .Some(need) {
+        for key in std.text.split(need, ",") { if !KEYS.contains(key) { return .Broken } }
+    }
+    let argv = value(pairs, "argv")
+    if value(pairs, "clear") is .Some(clear) {
+        return if clear == "1" && argv is .None { .Forget } else { .Broken }
+    }
+    let .Some(coded) = argv else { return .Broken }
+    let words: Vec<str> = []
+    for one in std.text.split(coded, ",") {
+        if words.len() == MAX_WORDS { return .Broken }
+        let .Some(word) = decoded(one) else { return .Broken }
+        words.push(word)
+    }
+    if !is_command(words[0]) { return .Broken }
+    let .Some(coded_folder) = value(pairs, "cwd") else { return .Again(words, .None) }
+    let .Some(folder) = decoded(coded_folder) else { return .Broken }
+    if folder.starts_with("/") { .Again(words, .Some(folder)) } else { .Broken }
+}
+
+priv fn value(pairs: [Pair], key: str) -> Option<str> {
+    for pair in pairs { if pair.key == key { return .Some(pair.value.clone()) } }
+    .None
+}
+
+/// A path from the root, or a name for `PATH`. Anything else depends on the folder.
+priv fn is_command(word: str) -> bool {
+    word.starts_with("/")
+        || !(word.is_empty() || word == "." || word == ".." || word.starts_with("-")
+            || word.contains("/"))
+}
+
+priv fn decoded(coded: str) -> Option<str> {
+    let kind: std.enc.Base64 = if coded.contains("=") { .Standard } else { .StandardNoPad }
+    let bytes = std.enc.base64_decode_vec(std.bytes.of_str(coded).view_of(), kind) catch {
+        std.Malformed { .. } => return .None,
+    }
+    let text = std.text.from_utf8(bytes) catch { std.Malformed { .. } => return .None }
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b < 0x20 || b == 0x7f || b == 0xc2 && text.byte(i + 1) < 0xa0 { return .None }
+    }
+    .Some(text)
+}

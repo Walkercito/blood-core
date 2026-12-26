@@ -1,0 +1,834 @@
+namespace bc.api
+
+pub const VERSION: str = "0.1.0"
+
+/// The command that installs the newest release, or updates to it.
+pub const INSTALL: str = "curl -fsSL https://raw.githubusercontent.com/Walkercito/blood-core/main/install.sh | sh"
+
+/// It grows when a program that was written for this protocol cannot use the next one.
+pub const GENERATION: u32 = 1
+
+/// How the name of a caller begins that is no terminal but a shell or a script.
+pub const SCRIPT: str = "ppid:"
+const EXIT_FAILED: u8 = 1
+
+/// A request that cannot be done. `kind` is for programs, `message` and `hint` for people.
+@derive(Eq, Show, std.Json, bc.schema.Described)
+pub struct Refusal { kind: str, message: str, hint: Option<str> }
+
+pub fn advise(kind: str, message: str, hint: str) -> Refusal {
+    Refusal { kind: kind.clone(), message: message.clone(), hint: .Some(hint.clone()) }
+}
+
+/// With the usual next step of its kind; `advise` is for a better one.
+pub fn refuse(kind: str, message: str) -> Refusal {
+    Refusal { kind: kind.clone(), message: message.clone(), hint: next(kind) }
+}
+
+/// What usually helps after a refusal of this kind, and the exit code that it gives the command line.
+pub struct Step { kind: str, next: str, exit: u8 = EXIT_FAILED }
+
+/// Every kind of refusal. A kind keeps its meaning, because programs act on it.
+pub const STEPS: Vec<Step> = [
+    Step { kind: "already_added", next: "bc machine ls shows the name that it has" },
+    Step { kind: "bc_missing", next: "bc machine add <target> --install copies this bc there" },
+    Step { kind: "blocked", next: "read the terminal first; force types anyway", exit: 9 },
+    Step {
+        kind: "busy",
+        next: "wait until something else on this connection ends, or use another connection",
+    },
+    Step { kind: "cancelled", next: "repeat it when you want it", exit: 130 },
+    Step { kind: "config", next: "correct that line of config.toml, then repeat", exit: 8 },
+    Step { kind: "conflict", next: "look at what is there now, then decide again" },
+    Step { kind: "denied", next: "ask from the core or the terminal that has the right to it" },
+    Step {
+        kind: "edit_failed",
+        next: "read the file again; each old text must be in it exactly once",
+    },
+    Step {
+        kind: "finished",
+        next: "bc read shows its last output; bc run starts a new one",
+        exit: 11,
+    },
+    Step { kind: "install_failed", next: "correct the cause on that machine, then repeat" },
+    Step {
+        kind: "internal",
+        next: "repeat once; if it stays, look into core.log in the state folder",
+    },
+    Step { kind: "invalid_params", next: "bc schema <method> shows the params", exit: 6 },
+    Step {
+        kind: "invalid_request",
+        next: "a request is one JSON object on one line, with id and method",
+    },
+    Step { kind: "invalid_template", next: "bc templates says what is wrong with it" },
+    Step { kind: "io", next: "check the path, the rights and the free space, then repeat" },
+    Step { kind: "live", next: "bc kill <t> first, then repeat" },
+    Step {
+        kind: "lost",
+        next: "it may have happened: look first, and repeat it only if it did not",
+    },
+    Step { kind: "machine_unknown", next: "bc machine ls shows the machines", exit: 4 },
+    Step { kind: "name_taken", next: "take another name; bc ls shows those in use" },
+    Step { kind: "needs_framed", next: "say hello with framed true first" },
+    Step { kind: "needs_login", next: "a person runs bc machine login <name>" },
+    Step { kind: "needs_target", next: "name a terminal; bc ls shows them", exit: 7 },
+    Step { kind: "needs_update", next: "bc machine update <name>" },
+    Step { kind: "not_found", next: "bc ls --all shows the terminals that there are", exit: 3 },
+    Step { kind: "not_text", next: "read it as bytes: bc exec -- base64 <path>" },
+    Step { kind: "refused", next: "do what the hint says, then repeat" },
+    Step { kind: "spawn_failed", next: "check that the program is installed there and may be run" },
+    Step {
+        kind: "status_mismatch",
+        next: "read the terminal, then send with the status that it has now",
+        exit: 10,
+    },
+    Step { kind: "timeout", next: "nothing was done; repeat it later" },
+    Step { kind: "too_many", next: "remove what is not needed any more, then repeat" },
+    Step { kind: "unavailable", next: "wait a second, then repeat", exit: 5 },
+    Step {
+        kind: "parse_error",
+        next: "a request is one JSON object on one line, with id and method",
+    },
+    Step { kind: "unknown_method", next: "bc schema lists the methods" },
+    Step {
+        kind: "unreachable",
+        next: "bc machine ls says why; bc machine connect <name> tries again",
+    },
+    Step { kind: "unsupported_generation", next: "use the program that came with this core" },
+    Step { kind: "unsent", next: "the program runs; give it the message with bc send" },
+    Step { kind: "usage", next: "see: bc help", exit: 2 },
+]
+
+/// Scripts act on it, so a number keeps its meaning.
+pub fn exit_code(kind: str) -> u8 {
+    for one in STEPS { if one.kind == kind { return one.exit } }
+    EXIT_FAILED
+}
+
+priv fn next(kind: str) -> Option<str> {
+    for one in STEPS { if one.kind == kind { return .Some(one.next.clone()) } }
+    .None
+}
+
+/// At most `max` bytes of `s`, cut between characters.
+pub fn clip(s: str, max: u64) -> str {
+    if s.len() <= max { return s.clone() }
+    s[0..std.text.floor_char_boundary(s, max)].clone()
+}
+
+/// The program's own word for what it is doing, from OSC 7501. `progress` is a percentage.
+@derive(std.Json, bc.schema.Described)
+pub struct Report {
+    state: str,
+    @std.Json(omit_empty)
+    title: Option<str>,
+    @std.Json(omit_empty)
+    msg: Option<str>,
+    @std.Json(omit_empty)
+    app: Option<str>,
+    @std.Json(omit_empty)
+    kind: Option<str>,
+    @std.Json(omit_empty)
+    progress: Option<u8> = .None,
+}
+
+/// The program that has the terminal now, such as the command a shell runs. `cwd` is null when its name is not
+/// UTF-8, because a name with replaced bytes is another folder.
+@derive(Eq, std.Json, bc.schema.Described)
+pub struct Foreground { pid: u32, name: str, argv: Vec<str>, cwd: Option<str> }
+
+/// Fields with a default are newer than the first state files, which still have to load.
+@derive(std.Json, bc.schema.Described)
+pub struct Terminal {
+    address: str,
+    name: Option<str>,
+    argv: Vec<str>,
+    cwd: str,
+    labels: std.Map<str, str>,
+    parent: Option<str>,
+    die_with_parent: bool = false,
+    /// Whether the parent hears of it when this one ends or is stuck.
+    notify: bool = true,
+    /// Whether it gets a new shell when its program is lost.
+    keep: bool = false,
+    /// Whether it is removed when it has ended and nobody waits for its result.
+    rm: bool = false,
+    /// The template that it was started from.
+    template: Option<str> = .None,
+    state: str,
+    /// Why its program ended: `exited`, `killed`, `holder_lost`, `stopped_by_restart`, `signaled` or `server_stop`. On
+    /// a live terminal, why it has none until its new shell starts, or `spawn_pending` while the holder is silent.
+    reason: Option<str>,
+    pid: Option<u32>,
+    foreground: Option<Foreground> = .None,
+    exit_code: Option<u32>,
+    signal: Option<u32>,
+    rows: u16,
+    cols: u16,
+    title: str,
+    status: Option<Report>,
+    /// The statuses of the program's parts, by their `id`.
+    records: std.Map<str, Report> = std.Map<str, Report>.new(),
+    /// When `Terminal.word` last changed.
+    status_ms: Option<u64> = .None,
+    reported: bool,
+    /// Goes up each time the status leaves `working`.
+    turn: u64,
+    /// `exact`, or `inexact` when rebuilt from the end of its output after a core restart.
+    screen: str,
+    /// The terminal that the program takes this one for, from `TERM_PROGRAM` and its version, fixed at its start.
+    identity: str = "ghostty",
+    created_ms: u64,
+    finished_ms: Option<u64>,
+    /// What a template said about the keys that submit a message and stop the work, and the pause between the
+    /// text and the submit.
+    submit: Option<str> = .None,
+    stop: Option<str> = .None,
+    paste_gap_ms: Option<u64> = .None,
+    /// What became of the first message of a template: `waiting`, `typing`, `sent`, `done` once
+    /// the program finished with it, `unsent`, or `unknown` when the core died while it typed.
+    task: Option<str> = .None,
+    /// Only in the answer to a kill: the disk refused the record, so a core that starts now would not know that
+    /// this one was ended.
+    unsaved: bool = false,
+    /// In the answer to a run of a template with a first message, and later as long as that was not sent.
+    @std.Json(omit_empty)
+    first_message: Option<FirstMessage> = .None,
+}
+
+/// The status of the program as a whole: its own, or `blocked` while one of its parts is.
+pub fn Terminal.live(t: Terminal) -> bool { t.state == "live" }
+
+pub fn Terminal.word(t: Terminal) -> Option<str> {
+    if t.status is .Some(s) { return .Some(s.state.clone()) }
+    for r in t.records.values_view() { if r.state == "blocked" { return .Some("blocked") } }
+    .None
+}
+
+/// The kind of the question that it is blocked on, if it names one.
+pub fn Terminal.question(t: Terminal) -> Option<str> {
+    if t.status is .Some(s) { return s.kind.clone() }
+    for r in t.records.values_view() { if r.state == "blocked" { return r.kind.clone() } }
+    .None
+}
+
+/// `how` is `screen`, `history` or `stitched`: a full-screen program was scrolled up and back, which
+/// needs one that takes the mouse wheel and shows its end. `why` tells what is missing
+/// when it is not complete: `gap`, `unaligned`, `unmoved`, `timeout`, or the status in which nothing is scrolled.
+@derive(std.Json, bc.schema.Described)
+pub struct ReadResult { text: str, how: str, complete: bool, why: Option<str> }
+
+/// With the reason `message` nothing has ended: the agent that waits has a message in its input, which it can read only
+/// when its call is over.
+@derive(std.Json, bc.schema.Described)
+pub struct WaitResult {
+    terminal: str,
+    ended: bool,
+    reason: str,
+    turn: u64,
+    status: Option<str>,
+    exit_code: Option<u32>,
+    signal: Option<u32>,
+    children: Vec<WaitResult>,
+    /// The terminal that sent such a message; none when a person did.
+    from: Option<str> = .None,
+}
+
+/// `status` and `turn` are those from before the message. `started` is whether the program took it, `.None`
+/// for one that never reports.
+@derive(std.Json, bc.schema.Described)
+pub struct SendResult {
+    ok: bool,
+    status: Option<str>,
+    turn: u64,
+    started: Option<bool>,
+    wait: Option<WaitResult>,
+}
+
+/// A terminal whose run is over or was not waited for any longer. `output` is the end of what it printed, and
+/// `wait` says why the answer came.
+@derive(std.Json, bc.schema.Described)
+pub struct Finished {
+    @std.Json(flatten: true)
+    @bc.schema.Described(flatten: true)
+    terminal: Terminal,
+    output: str,
+    @std.Json(omit_empty)
+    wait: Option<WaitResult> = .None,
+}
+
+/// What came of the first message of a template; `started` and `turn` are as in `SendResult`.
+@derive(std.Json, bc.schema.Described)
+pub struct FirstMessage {
+    sent: bool,
+    reason: Option<str>,
+    started: Option<bool>,
+    turn: Option<u64>,
+}
+
+@derive(std.Json, bc.schema.Described)
+pub struct Templates { templates: Vec<TemplateInfo> }
+
+/// `error` says why the file cannot be used.
+@derive(std.Json, bc.schema.Described)
+pub struct TemplateInfo { name: str, description: str, command: str, error: Option<str> }
+
+@derive(std.Json, bc.schema.Described)
+pub struct Hello {
+    generation: u32 = 1,
+    version: str,
+    framed: bool,
+    methods: Vec<str>,
+    features: Vec<str>,
+    core: Option<CoreName> = .None,
+    /// What the answering core calls the one that said `core`: the prefix of its addresses there.
+    you: Option<str> = .None,
+    /// Only for a core that calls: a secret for as long as this connection lasts. See `proof`.
+    pass: Option<str> = .None,
+    /// The `pass` that the asking core gave on a connection that this one opened. An id is no secret, so this
+    /// shows that both connections go to the same core.
+    proof: Option<str> = .None,
+    /// True: the programs outlive the last logout. False: they end with it. Null: not known, or there is no systemd.
+    keeps_running_after_logout: Option<bool> = .None,
+    /// The account for `loginctl enable-linger`, which keeps them.
+    logout_linger_user: Option<str> = .None,
+}
+
+@derive(std.Json, bc.schema.Described)
+pub struct CoreName { id: str, name: str }
+
+/// What one core says first to another. Programs leave `core` and `you` out.
+@derive(std.Json, bc.schema.Described)
+pub struct HelloAsk {
+    framed: bool = false,
+    core: Option<CoreName>,
+    you: Option<str>,
+    /// The protocol that the caller speaks; another than this core's is refused.
+    @std.Json(omit_empty)
+    generation: Option<u32> = .None,
+}
+
+@derive(std.Json, Copy)
+pub struct Follow { channel: u32, seq: u64 }
+
+/// Another core. `target` and `session` are missing for one that only calls this one.
+@derive(std.Json, bc.schema.Described)
+pub struct Machine {
+    name: str,
+    id: Option<str>,
+    host: Option<str>,
+    target: Option<str>,
+    /// `target` is a command that opens a shell there, not a name for ssh.
+    via: bool,
+    session: Option<str>,
+    temporary: bool,
+    version: Option<str>,
+    /// connecting, connected, needs_login, needs_update, bc_missing or unreachable; for a member of a space also blocked, or
+    /// inbound_only when the space gives this core no right there.
+    state: str,
+    since_ms: u64,
+    why: Option<str>,
+    hint: Option<str>,
+    /// The kind of refusal that `why` is.
+    kind: Option<str> = .None,
+    /// It is a member of a space. The fields below are only for these.
+    network: bool = false,
+    space: Option<str> = .None,
+    key: Option<str> = .None,
+    /// What others may do on it; for a member of a linked space, what this space may do there through the link.
+    inbound: Option<str> = .None,
+    /// What it may do on others; for a member of a linked space, what the link leaves of it in this space.
+    outbound: Option<str> = .None,
+    /// It may change this space. An admin of a linked space is none here.
+    admin: bool = false,
+    expires_at: Option<u64> = .None,
+    /// True: the programs outlive the last logout. False: they end with it. Null: not known, or there is no systemd.
+    keeps_running_after_logout: Option<bool> = .None,
+    /// The account for `loginctl enable-linger`, which keeps them.
+    logout_linger_user: Option<str> = .None,
+}
+
+@derive(std.Json, bc.schema.Described)
+pub struct Machines { machines: Vec<Machine> }
+
+/// What the commands print of a terminal, and what an agent acts on. `agent` is the app that reports, or else the program.
+@derive(std.Json, bc.schema.Described)
+pub struct Brief {
+    address: str,
+    @std.Json(omit_empty)
+    name: Option<str>,
+    @std.Json(omit_empty)
+    template: Option<str>,
+    @std.Json(omit_empty)
+    parent: Option<str>,
+    state: str,
+    turn: u64,
+    @std.Json(omit_empty)
+    exit_code: Option<u32>,
+    @std.Json(omit_empty)
+    signal: Option<u32>,
+    @std.Json(omit_empty)
+    reason: Option<str>,
+    cwd: str,
+    @std.Json(omit_empty)
+    status: Option<str>,
+    agent: str,
+    @std.Json(omit_empty)
+    where: Option<str>,
+    @std.Json(omit_empty)
+    first_message: Option<FirstMessage>,
+    @std.Json(omit_empty)
+    wait: Option<WaitResult> = .None,
+    @std.Json(omit_empty)
+    output: Option<str> = .None,
+}
+
+@derive(std.Json, bc.schema.Described)
+pub struct BriefMachine {
+    name: str,
+    state: str,
+    since_ms: u64,
+    @std.Json(omit_empty)
+    why: Option<str>,
+}
+
+@derive(std.Json, bc.schema.Described)
+pub struct BriefList {
+    terminals: Vec<Brief>,
+    hidden_finished: u64,
+    @std.Json(omit_empty)
+    machines: Option<Vec<BriefMachine>>,
+}
+
+/// `machines` is missing in the answer of another machine. `hidden_finished` counts what `all` would add.
+@derive(std.Json, bc.schema.Described)
+pub struct Terminals {
+    terminals: Vec<Terminal>,
+    hidden_finished: u64 = 0,
+    machines: Option<Vec<Machine>>,
+}
+
+@derive(std.Json, bc.schema.Described)
+pub struct Removed { removed: str }
+
+@derive(std.Json, bc.schema.Described)
+pub struct Doc { value: bc.schema.Any, version: u64 }
+
+@derive(std.Json, bc.schema.Described)
+pub struct Version { version: u64 }
+
+/// `channel` is null on a connection that speaks lines. `seq` is that of the newest event in `terminals`.
+@derive(std.Json, bc.schema.Described)
+pub struct Subscribed { channel: Option<u32>, seq: u64, terminals: Vec<Terminal> }
+
+@derive(std.Json, bc.schema.Described)
+pub struct Transfer { transfer: str }
+
+/// How much of the file came so far.
+@derive(std.Json, bc.schema.Described)
+pub struct Received { bytes: u64 }
+
+@derive(std.Json, bc.schema.Described)
+pub struct Attached {
+    channel: u32,
+    terminal: Terminal,
+    resize_notifications: bool,
+    automatic_input: bool,
+    size_control: bool,
+}
+
+/// Why a viewer's stream ended.
+@derive(std.Json, bc.schema.Described)
+pub struct StreamReady {
+    ready: bool,
+    /// Of the line to the machine, for stream.open.
+    session: Option<str>,
+}
+
+/// Between two cores: the channel of the stream.
+@derive(std.Json)
+pub struct StreamOpened { ready: bool, channel: u32 }
+
+/// How a stream ended. For a port that both sides have closed, all of it is empty.
+@derive(std.Json)
+pub struct StreamEnd {
+    code: Option<i32> = .None,
+    signal: Option<i32> = .None,
+    error: Option<Refusal> = .None,
+}
+
+@derive(std.Json)
+pub struct Ending {
+    reason: str,
+    exit_code: Option<u32> = .None,
+    signal: Option<u32> = .None,
+    message: Option<str> = .None,
+}
+
+@derive(std.Json)
+pub struct Outcome {
+    reason: str,
+    exit_code: Option<u32>,
+    signal: Option<u32>,
+    finished_ms: Option<u64>,
+}
+
+@derive(std.Json, bc.schema.Described)
+pub struct Pressed { status: Option<str>, turn: u64 }
+
+@derive(std.Json, bc.schema.Described)
+pub struct Interrupted { key: str, outcome: str }
+
+@derive(std.Json, bc.schema.Described)
+pub struct Status {
+    /// Absent before bc 0.1.0 said it.
+    core: Option<CoreName> = .None,
+    version: str,
+    pid: u32,
+    uptime_ms: u64,
+    /// The one that gets new terminals.
+    holder: Option<Holder> = .None,
+    /// The processes that own the programs. After an update, older ones stay until their programs end.
+    holders: Vec<Holder> = [],
+    live: u64,
+    finished: u64,
+    /// The package manager that brought this bc and updates it: homebrew, nix, mise or system package manager.
+    /// Null when `bc update` can do it.
+    installed_by: Option<str> = .None,
+    /// True: the programs outlive the last logout. False: they end with it. Null: not known, or there is no systemd.
+    keeps_running_after_logout: Option<bool> = .None,
+    /// The account for `loginctl enable-linger`, which keeps them.
+    logout_linger_user: Option<str> = .None,
+}
+
+@derive(std.Json, bc.schema.Described)
+pub struct Holder {
+    pid: u32,
+    /// Names this process for good; a pid is used again.
+    instance: str,
+    /// Whether it runs the same program as the core.
+    current: bool,
+    /// How many live programs it has.
+    terminals: u64,
+}
+
+@derive(std.Json, Copy, bc.schema.Described)
+pub struct Stopped { stopped: bool }
+
+@derive(std.Json, Copy, bc.schema.Described)
+pub struct Done { ok: bool }
+
+/// What a program wrote, in base64: the first 8 MB and the first 1 MB. `truncated` says that there was more.
+@derive(Eq, Show, std.Json, bc.schema.Described)
+pub struct Exec {
+    stdout: str,
+    stderr: str,
+    truncated: bool,
+    timed_out: bool,
+    ms: u64,
+    code: Option<i32>,
+    signal: Option<i32>,
+}
+
+/// Lines `first` to `last`, with their line ends; `last` is before `first` when there are none.
+@derive(Eq, Show, std.Json, bc.schema.Described)
+pub struct FileText { text: str, first: u64, last: u64, lines: u64 }
+
+@derive(Eq, Show, std.Json, bc.schema.Described)
+pub struct FileDone { path: str, bytes: u64 }
+
+/// One line without control characters or marks that turn the direction of the text, safe to draw on the terminal of a person and to type inside a line. Lines
+/// that are joined again afterwards still press Enter in a program that does not know pastes.
+pub fn clean(s: str) -> str {
+    let out = ""
+    for ch in s.chars() {
+        if ch >= 32 && !steers(ch) { std.text.push_scalar(mut out, ch) } else if ch == 9 {
+            std.text.push_scalar(mut out, 32)
+        }
+    }
+    out
+}
+
+/// The text of a screen has lines and tabs, and no other control characters. A core that sends some wants to
+/// reach the terminal of the reader.
+pub fn printable(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let from: u64 = 0
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        let c1 = b == 0xc2 && i + 1 < text.len() && text.byte(i + 1) < 0xa0
+        if b >= 32 && b != 127 && !c1 || b == '\n' || b == '\t' { continue }
+        out.push_str(text[from..i])
+        from = i + (if c1 { 2 } else { 1 })
+    }
+    out.push_str(text[from..text.len()])
+    out.into_str_lossy()
+}
+
+/// JSON that this program wrote, with only lines and tabs left of what acts on a terminal in its texts.
+pub fn calm(json: str) -> str {
+    let kept = std.bytes.Bytes.with_capacity(json.len())
+    let (from, i) = (0u64, 0u64)
+    while i < json.len() {
+        if json.byte(i) != '\\' {
+            i += 1
+            continue
+        }
+        let size: u64 = if json.byte(i + 1) == 'u' { 6 } else { 2 }
+        let drop = if size == 2 { "bfr".contains(json[i + 1..i + 2]) } else {
+            json[i + 2..i + 4] == "00"
+        }
+        if drop {
+            kept.push_str(json[from..i])
+            from = i + size
+        }
+        i += size
+    }
+    kept.push_str(json[from..json.len()])
+    let text = kept.into_str_lossy()
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let at: u64 = 0
+    while next_steering(text, at) is .Some((start, end)) {
+        out.push_str(text[at..start])
+        at = end
+    }
+    out.push_str(text[at..text.len()])
+    out.into_str_lossy()
+}
+
+/// The same JSON, with what `clean` removes written as escapes: JSON itself only escapes what is below a space.
+pub fn inert(json: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(json.len())
+    let at: u64 = 0
+    while next_steering(json, at) is .Some((start, end)) {
+        out.push_str(json[at..start])
+        for ch in json[start..end].chars() {
+            for unit in utf16(ch) {
+                out.push_str("\\u")
+                for shift in [12u32, 8, 4, 0] {
+                    let digit = (unit >> shift & 15).to_u64()
+                    out.push_str(HEX[digit..digit + 1])
+                }
+            }
+        }
+        at = end
+    }
+    out.push_str(json[at..json.len()])
+    out.into_str_lossy()
+}
+
+/// The first character of `text` from byte `at` on that steers: where it starts and where it ends.
+priv fn next_steering(text: str, at: u64) -> Option<(u64, u64)> {
+    let i = at
+    while i < text.len() {
+        let b = text.byte(i)
+        if b < 0x7F {
+            i += 1
+            continue
+        }
+        let end = i + (if b < 0x80 { 1 } else if b < 0xE0 { 2 } else if b < 0xF0 { 3 } else { 4 })
+        for ch in text[i..end].chars() { if steers(ch) { return .Some((i, end)) } }
+        i = end
+    }
+    .None
+}
+
+const HEX: str = "0123456789abcdef"
+
+/// JSON writes a character above FFFF as two escapes.
+priv fn utf16(ch: u32) -> Vec<u32> {
+    if ch < 0x10000 { [ch] } else { [0xD7C0 + (ch >> 10), 0xDC00 + (ch & 0x3FF)] }
+}
+
+/// Characters that show nothing of their own but change what a reader sees, or tell a program what a person cannot see:
+/// first and last of each range.
+const STEERING: Vec<(u32, u32)> = [
+    (0x7F, 0x9F),
+    (0xAD, 0xAD),
+    (0x61C, 0x61C),
+    (0x180B, 0x180F),
+    (0x200B, 0x200F),
+    (0x2028, 0x202E),
+    (0x2060, 0x206F),
+    (0xFE00, 0xFE0F),
+    (0xFEFF, 0xFEFF),
+    (0xFFF9, 0xFFFB),
+    (0xE0000, 0xE0FFF),
+]
+
+priv fn steers(ch: u32) -> bool { ch >= STEERING[0].0 && STEERING.any(|r| ch >= r.0 && ch <= r.1) }
+
+@derive(std.Json, bc.schema.Described)
+pub struct Space {
+    name: str,
+    id: str,
+    members: u64,
+    /// connected, offline, joining, refused (its invite did not let this core in), leaving or removed.
+    state: str,
+    /// When the log was last the same as at another member. A newer revocation can be missing here.
+    synced_ms: Option<u64>,
+}
+
+@derive(std.Json, bc.schema.Described)
+pub struct NetworkMember {
+    key: str,
+    fingerprint: str,
+    name: str,
+    admin: bool,
+    is_self: bool,
+    blocked: bool,
+    inbound: str,
+    outbound: str,
+    expires_at: Option<u64>,
+}
+
+@derive(std.Json, bc.schema.Described)
+pub struct NetworkBlocked { key: str, name: str }
+
+@derive(std.Json, bc.schema.Described)
+pub struct NetworkLink {
+    space: str,
+    /// Missing until this core has heard from the other space.
+    name: Option<str>,
+    /// What they may do here.
+    gets: str,
+    /// What this space may do there.
+    gives: Option<str>,
+    /// The other side has not linked back, so nothing goes through yet.
+    waits_for_them: bool,
+}
+
+@derive(std.Json, bc.schema.Described)
+pub struct NetworkStatus {
+    joined: bool,
+    spaces: Vec<Space> = [],
+    network_id: Option<str> = .None,
+    name: Option<str> = .None,
+    rev: Option<u64> = .None,
+    relays: Vec<str> = [],
+    own_key: Option<str> = .None,
+    own_name: Option<str> = .None,
+    fingerprint: Option<str> = .None,
+    admin: bool = false,
+    sync_state: Option<str> = .None,
+    sync_error: Option<str> = .None,
+    /// The clock of this computer is behind the others, so a membership can end here too late.
+    clock_behind: bool = false,
+    members: Vec<NetworkMember> = [],
+    blocked: Vec<NetworkBlocked> = [],
+    links: Vec<NetworkLink> = [],
+}
+
+@derive(std.Json, bc.schema.Described)
+pub struct NetworkNew { id: str, name: str, own_name: str, own_key: str }
+
+@derive(std.Json, bc.schema.Described)
+pub struct NetworkJoin { id: str, own_name: str, own_key: str, state: str }
+
+@derive(std.Json, bc.schema.Described)
+pub struct NetworkLeave {
+    left: bool,
+    network_id: Option<str> = .None,
+    own_key: Option<str> = .None,
+    note: Option<str> = .None,
+}
+
+@derive(std.Json, bc.schema.Described)
+pub struct Invite {
+    id: str,
+    /// Whoever has it can join until `expires_at`.
+    token: str,
+    admin: bool,
+    inbound: str,
+    outbound: str,
+    expires_at: u64,
+    /// When the membership ends.
+    expires_at_policy: Option<u64>,
+    /// Both rights in words.
+    note: str,
+}
+
+@derive(std.Json, bc.schema.Described)
+pub struct InviteRow {
+    id: str,
+    admin: bool,
+    inbound: str,
+    outbound: str,
+    invite_expires_at: u64,
+    expires_at_policy: Option<u64>,
+    /// The key of the member that used it.
+    joined: Option<str>,
+}
+
+@derive(std.Json, bc.schema.Described)
+pub struct Invites { invites: Vec<InviteRow> }
+
+@derive(std.Json, bc.schema.Described)
+pub struct Cancelled { cancelled: u64 }
+
+@derive(std.Json, bc.schema.Described)
+pub struct RelayUrl { url: str }
+
+@derive(std.Json, bc.schema.Described)
+pub struct NetworkRelays { relays: Vec<RelayUrl>, rev: u64 }
+
+@derive(std.Json, bc.schema.Described)
+pub struct Access {
+    key: str,
+    name: str,
+    admin: bool,
+    inbound: str,
+    outbound: str,
+    expires_at: Option<u64>,
+    rev: u64,
+}
+
+@derive(std.Json, bc.schema.Described)
+pub struct Revoked { key: str, name: str, rev: u64 }
+
+@derive(std.Json, bc.schema.Described)
+pub struct Blocked { key: str, blocked: bool }
+
+@derive(std.Json, bc.schema.Described)
+pub struct SpaceCard { space: str, name: str, card: str }
+
+@derive(std.Json, bc.schema.Described)
+pub struct LogLine { id: str, by: str, what: str }
+
+@derive(std.Json, bc.schema.Described)
+pub struct NetworkHistory { entries: Vec<LogLine> }
+
+@derive(std.Json, bc.schema.Described)
+pub struct Moved { name: str, before: str, after: str }
+
+@derive(std.Json, bc.schema.Described)
+pub struct NetworkChange {
+    back: Vec<NetworkBlocked>,
+    gone: Vec<NetworkBlocked>,
+    changed: Vec<Moved>,
+    links: Vec<Moved>,
+    relays: Vec<Moved>,
+}
+
+@derive(std.Json, bc.schema.Described)
+pub struct NetworkPlan {
+    space: str,
+    round: u64,
+    base: Vec<str>,
+    out: Vec<str>,
+    change: NetworkChange,
+    /// Cores of linked spaces cannot hold what is left.
+    too_long: bool,
+}
+
+@derive(std.Json, bc.schema.Described)
+pub struct Recovered { round: u64, change: NetworkChange }
+
+@derive(std.Json, bc.schema.Described)
+pub struct NetworkNews {
+    space: str,
+    /// joined, recovered, out, unreachable, outgrown or clock.
+    what: str,
+    why: Option<str> = .None,
+    change: Option<NetworkChange> = .None,
+}

@@ -1,0 +1,330 @@
+/// The same two loads over a link and over a Unix socket, each between two processes with one poll loop each.
+namespace bc.lab
+
+const PEER: std.sys.Token = std.sys.Token { raw: 0 }
+const DOOR: std.sys.Token = std.sys.Token { raw: 1 }
+const KEYSTROKE: u64 = 64
+const CHUNK: u64 = 65536
+const MIB: u64 = 1048576
+const PATIENCE: u64 = 1000000000
+
+/// Between two keystrokes of `typing`, so that its length does not depend on the round trip.
+const TYPING_GAP_MS: i64 = 1
+
+/// A host lets 32 strangers a second in and 4 from one address, so a crowd comes from many addresses and slower.
+const CROWD_GAP: u64 = 40000000
+
+fn host(
+    over: str,
+    load: str,
+    seed: str,
+    at: str,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.os.Libc, bc.native.Quic } fails { bc.space.Refusal, std.sys.IoError } {
+    if over == "unix" {
+        host_unix(load == "echo", at)?
+        return
+    }
+    let own = bc.key.Seed.new()
+    own.keep(seed)?
+    let link = open(own, address(at)?)?
+    defer link.shut()
+    let poller = watch(link.fd())?
+    defer std.sys.Poll.close(mut poller) ?? ()
+    say("up ${link.port()}")
+    let got = std.bytes.Bytes.with_capacity(CHUNK)
+    while true {
+        let now = std.sys.Clock.now()
+        while link.next(now) is .Some(e) {
+            match e {
+                .Arrived { id, .. } => link.admit(id),
+                .Stream { id, stream, read, .. } => {
+                    if !read { continue }
+                    loop {
+                        got.clear()
+                        let state = link.recv(id, stream, mut got, CHUNK)
+                        if load == "echo" && got.len() > 0 {
+                            let _ = link.send(id, stream, got.view_of())
+                        }
+                        if state is .End { link.finish(id, stream) }
+                        if got.is_empty() || !(state is .More) { break }
+                    }
+                },
+                _ => (),
+            }
+        }
+        pause(mut link, mut poller)?
+    }
+}
+
+fn drive(
+    over: str,
+    load: str,
+    seed: str,
+    at: str,
+    count: u64,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.os.Libc, bc.native.Quic } fails { bc.space.Refusal, std.sys.IoError } {
+    if over == "unix" {
+        drive_unix(load == "echo", at, count)?
+        return
+    }
+    let peer = (bc.key.Seed.load(seed) catch {
+        bc.key.BadKeyFile { .. } => fail bc.space.refuse("usage", "bad seed"),
+        e => fail e,
+    }).key()
+    let to = bc.quic.to_native(address(at)?)
+    if load == "many" {
+        crowd(peer, to, count)?
+        return
+    }
+    let own = if std.text.starts_with(at, "[") { std.sys.SocketAddr.unspecified_v6(0) } else {
+        std.sys.SocketAddr.unspecified(0)
+    }
+    let link = open(bc.key.Seed.new(), own)?
+    defer link.shut()
+    let poller = watch(link.fd())?
+    defer std.sys.Poll.close(mut poller) ?? ()
+    let .Some(id) = link.dial(peer, to, std.sys.Clock.now()) else {
+        fail bc.space.refuse("full", "no room for a connection")
+    }
+    await_up(mut link, mut poller, id)?
+    let .Some(stream) = link.start(id) else { fail bc.space.refuse("full", "no stream") }
+    if load == "echo" || load == "typing" {
+        ping(mut link, mut poller, id, stream, count, load == "typing")?
+    } else { pour(mut link, mut poller, id, stream, count * MIB)? }
+    link.close(id, bc.quic.CODE_DONE, "done", std.sys.Clock.now())
+    link.flush(std.sys.Clock.now())
+}
+
+priv fn open(
+    seed: bc.key.Seed,
+    at: std.sys.SocketAddr,
+) -> bc.quic.Link needs { std.sys.Net, bc.native.Quic } fails { bc.space.Refusal, std.sys.IoError } {
+    bc.quic.Link.open(seed, at) catch {
+        bc.quic.NoTls {} => fail bc.space.refuse("no_tls", "no TLS"),
+        e => fail e,
+    }
+}
+
+priv fn watch(fd: i32) -> std.sys.Poller needs { std.sys.Poll } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    std.sys.Poll.register(mut poller, fd, PEER, std.sys.Interest.of(.Readable))?
+    poller
+}
+
+priv fn pause(
+    mut link: bc.quic.Link,
+    mut poller: std.sys.Poller,
+) needs { std.sys.Poll, std.sys.Clock, bc.native.Quic } fails { std.sys.IoError } {
+    link.flush(std.sys.Clock.now())
+    let now = std.sys.Clock.now()
+    let events: Vec<std.sys.PollEvent> = []
+    std.sys.Poll.wait(
+        mut poller,
+        mut events,
+        .Some((link.deadline(now) ?? now + PATIENCE).saturating_sub(now)),
+    )?
+    if events.len() > 0 { link.readable(std.sys.Clock.now()) }
+    link.tick(std.sys.Clock.now())
+}
+
+priv fn await_up(
+    mut link: bc.quic.Link,
+    mut poller: std.sys.Poller,
+    id: bc.quic.Id,
+) needs { std.sys.Poll, std.sys.Clock, bc.native.Quic } fails { bc.space.Refusal, std.sys.IoError } {
+    loop {
+        while link.next(std.sys.Clock.now()) is .Some(e) {
+            match e {
+                .Connected { id: up } => { if up == id { return } },
+                .Closed { end, .. } => fail bc.space.refuse("closed", "${end.reason}"),
+                _ => (),
+            }
+        }
+        pause(mut link, mut poller)?
+    }
+}
+
+/// One connection from each of `count` addresses. It says how long the handshakes took and then holds them all.
+priv fn crowd(
+    peer: bc.key.Key,
+    to: bc.native.Addr,
+    count: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, bc.native.Quic } fails { bc.space.Refusal, std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    defer std.sys.Poll.close(mut poller) ?? ()
+    let links: Vec<bc.quic.Link> = Vec.new_linear()
+    defer links.drain_with(|move l| { l.shut() })
+    let began: Vec<u64> = []
+    let times: Vec<u64> = []
+    let events: Vec<std.sys.PollEvent> = []
+    while true {
+        let now = std.sys.Clock.now()
+        let until = now + PATIENCE
+        if links.len() < count {
+            if links.is_empty() || now >= began[links.len() - 1] + CROWD_GAP {
+                let i = links.len()
+                let link = open(bc.key.Seed.new(), address("127.1.${i / 250}.${i % 250 + 1}:0")?)?
+                links.push_linear(move link)
+                std.sys.Poll.register(
+                    mut poller,
+                    links[i].fd(),
+                    std.sys.Token { raw: i },
+                    std.sys.Interest.of(.Readable),
+                )?
+                let _ = links[i].dial(peer, to, now)
+                began.push(now)
+            }
+            until = began[links.len() - 1] + CROWD_GAP
+        }
+        for i in 0..links.len() {
+            if (links[i].deadline(now) ?? until) <= now { links[i].tick(now) }
+            while links[i].next(now) is .Some(e) {
+                match e {
+                    .Connected { .. } => times.push(std.sys.Clock.now() - began[i]),
+                    .Closed { end, .. } => say("closed ${i} ${end.reason}"),
+                    _ => (),
+                }
+                if times.len() == count {
+                    summary("handshake", mut times)
+                    times.clear()
+                }
+            }
+            links[i].flush(now)
+            until = std.num.min(until, links[i].deadline(now) ?? until)
+        }
+        events.clear()
+        std.sys.Poll.wait(mut poller, mut events, .Some(until.saturating_sub(std.sys.Clock.now())))?
+        for e in events { links[e.token.raw].readable(std.sys.Clock.now()) }
+    }
+}
+
+priv fn ping(
+    mut link: bc.quic.Link,
+    mut poller: std.sys.Poller,
+    id: bc.quic.Id,
+    stream: i64,
+    count: u64,
+    slowly: bool,
+) needs { std.sys.Poll, std.sys.Clock, std.sys.Stdio, bc.native.Quic } fails { bc.space.Refusal, std.sys.IoError } {
+    let text = std.bytes.Bytes.zeroed(KEYSTROKE)
+    let got = std.bytes.Bytes.new()
+    let times: Vec<u64> = []
+    for _ in 0..count {
+        let began = std.sys.Clock.now()
+        let _ = link.send(id, stream, text.view_of())
+        got.clear()
+        while got.len() < KEYSTROKE {
+            pause(mut link, mut poller)?
+            while link.next(std.sys.Clock.now()) is .Some(e) {
+                if e is .Closed { end, .. } {
+                    fail bc.space.refuse("closed", "after ${times.len()}: ${end.reason}")
+                }
+            }
+            let _ = link.recv(id, stream, mut got, CHUNK)
+        }
+        times.push(std.sys.Clock.now() - began)
+        if slowly { std.sys.Clock.sleep(std.time.millis(TYPING_GAP_MS)) }
+    }
+    summary("round trip", mut times)
+}
+
+priv fn pour(
+    mut link: bc.quic.Link,
+    mut poller: std.sys.Poller,
+    id: bc.quic.Id,
+    stream: i64,
+    total: u64,
+) needs { std.sys.Poll, std.sys.Clock, std.sys.Stdio, bc.native.Quic } fails { std.sys.IoError } {
+    let block = std.bytes.Bytes.zeroed(CHUNK)
+    let sent: u64 = 0
+    let got = std.bytes.Bytes.new()
+    let began = std.sys.Clock.now()
+    loop {
+        while sent < total {
+            let n = link.send(
+                id,
+                stream,
+                block.view_range(0, std.num.min(CHUNK, total - sent)),
+            ) ?? 0
+            if n == 0 { break }
+            sent += n
+            if sent == total { link.finish(id, stream) }
+        }
+        if sent == total && link.recv(id, stream, mut got, CHUNK) is .End { break }
+        pause(mut link, mut poller)?
+        while link.next(std.sys.Clock.now()) is .Some(_) {}
+    }
+    rate(total, std.sys.Clock.now() - began)
+}
+
+priv fn host_unix(
+    echo: bool,
+    at: str,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, std.os.Libc } fails { std.sys.IoError } {
+    let door = std.os.unix_listen(at, 1) catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, at),
+    }
+    defer std.sys.Net.close_quiet(move door)
+    say("up 0")
+    let fd = std.os.unix_accept(door) catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, at),
+    }
+    defer std.sys.Net.close_quiet(move fd)
+    let poller = watch(fd.borrow().raw_fd())?
+    defer std.sys.Poll.close(mut poller) ?? ()
+    let got = std.bytes.Bytes.with_capacity(CHUNK)
+    let events: Vec<std.sys.PollEvent> = []
+    loop {
+        std.sys.Poll.wait(mut poller, mut events, .None)?
+        got.clear()
+        if std.sys.Net.recv_upto(fd, mut got, CHUNK)? == 0 { return }
+        if echo { std.sys.Net.send(fd, got.view_of())? }
+    }
+}
+
+priv fn drive_unix(
+    echo: bool,
+    at: str,
+    count: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.os.Libc } fails { std.sys.IoError } {
+    let fd = std.os.unix_connect(at) catch { std.os.Errno { code } => fail std.sys.io_of(code, at) }
+    defer std.sys.Net.close_quiet(move fd)
+    let poller = watch(fd.borrow().raw_fd())?
+    defer std.sys.Poll.close(mut poller) ?? ()
+    let events: Vec<std.sys.PollEvent> = []
+    let got = std.bytes.Bytes.new()
+    if !echo {
+        let block = std.bytes.Bytes.zeroed(CHUNK)
+        let began = std.sys.Clock.now()
+        for _ in 0..count * MIB / CHUNK { std.sys.Net.send(fd, block.view_of())? }
+        std.sys.Net.shutdown_write(fd)?
+        let _ = std.sys.Net.recv_upto(fd, mut got, CHUNK)?
+        rate(count * MIB, std.sys.Clock.now() - began)
+        return
+    }
+    let text = std.bytes.Bytes.zeroed(KEYSTROKE)
+    let times: Vec<u64> = []
+    for _ in 0..count {
+        let began = std.sys.Clock.now()
+        std.sys.Net.send(fd, text.view_of())?
+        got.clear()
+        while got.len() < KEYSTROKE {
+            std.sys.Poll.wait(mut poller, mut events, .None)?
+            let _ = std.sys.Net.recv_upto(fd, mut got, CHUNK)?
+        }
+        times.push(std.sys.Clock.now() - began)
+    }
+    summary("round trip", mut times)
+}
+
+priv fn summary(what: str, mut times: Vec<u64>) needs { std.sys.Stdio } {
+    times.sort()
+    let n = times.len()
+    say(
+        "${what}: n=${n} median ${times[n / 2] / 1000} us, p99 ${times[n * 99 / 100] / 1000} us, max ${times[n - 1] / 1000} us",
+    )
+}
+
+priv fn rate(bytes: u64, ns: u64) needs { std.sys.Stdio } {
+    say("${bytes / MIB} MiB in ${ns / 1000000} ms: ${bytes * 1000 / MIB * 1000000 / ns} MiB/s")
+}

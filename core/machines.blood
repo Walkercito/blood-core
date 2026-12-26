@@ -1,0 +1,661 @@
+namespace bc.core
+
+/// Machines that a person added or that call this one. Members of spaces do not count here, so a full space cannot stop
+/// `machine.add`.
+const MAX_MACHINES: u64 = 256
+const MAX_MACHINE_NAME: u64 = 32
+const MAX_LINKS: u64 = 16777216
+const MAX_SYSTEM_ID: u64 = 256
+
+/// Bytes of the number that tells this core from every other one.
+const CORE_ID_BYTES: u64 = 16
+
+/// What is kept about another core. One without `target` and `via` has only called this one.
+@derive(std.Json)
+struct Known {
+    name: str,
+    /// Empty until its core answered for the first time.
+    id: str = "",
+    host: str = "",
+    target: str = "",
+    via: str = "",
+    session: str = "",
+    temporary: bool = false,
+    version: str = "",
+    /// The name of this core over there: the prefix of the addresses here.
+    calls_me: str = "",
+    /// The terminals here that have work there, which it may reach, each with its `created_ms`: without the
+    /// state file the numbers begin again, and a right is not for the next owner of a number.
+    rights: std.Map<str, u64> = std.Map<str, u64>.new(),
+    /// `Term.news` of its children of terminals here, as far as their parents know.
+    told: std.Map<str, u64> = std.Map<str, u64>.new(),
+    /// Set for a machine that a space brought, in place of `target` and `via`.
+    member: Option<Place> = .None,
+    /// A member that this core neither calls nor hears, whatever its space allows.
+    blocked: bool = false,
+}
+
+@derive(std.Json)
+struct KeptLinks {
+    id: str,
+    machines: Vec<Known>,
+    /// `system_id` of the computer that wrote this.
+    system: str = "",
+}
+
+linear struct Machine {
+    /// Names change; this number does not and is not used again.
+    n: u64,
+    known: Known,
+    state: str,
+    why: Option<bc.api.Refusal>,
+    since_ms: u64,
+    retry_at: Option<u64>,
+    /// Dials in a row that brought no lasting line.
+    tries: u32,
+    /// The connection that this core opened, or 0.
+    line: u64,
+    /// One at most: the program that carries `line`.
+    tether: Vec<bc.reach.Tether>,
+    /// A line that said nothing until then is given up.
+    quiet_until: u64,
+    /// When something came over the line for calls to it, and since when it owes a sign of life.
+    spoke_at: u64,
+    asked_at: Option<u64>,
+    /// How many bytes were still to go out before that question.
+    ahead: u64,
+    /// The shortest time of a call that measures the line: about what it needs for a request without a load.
+    quickest: u64,
+    /// The largest file that goes there in one call. It outlives the line, because a slow line often breaks.
+    carries: u64,
+    up_at: u64,
+    /// What came before the answer to `hello`: its size, and its last line.
+    noise: u64,
+    last: str,
+    /// Why this core gives up the line itself.
+    fault: Option<bc.api.Refusal>,
+    /// The connection that the other core opened, or 0.
+    peer: u64,
+    /// What the other core got on `peer`, and what this one got on `line`: see `bc.api.Hello`.
+    pass: str,
+    proof: str,
+    /// Nobody typed its name, and it got a number because another machine had that name.
+    numbered: bool,
+    /// A person gave a way to this caller, and nobody answered there until now.
+    untried: bool,
+    /// The client that takes its machine, or its way to this caller, along when it goes before an answer. 0 for none.
+    asker: u64,
+    /// Its `hello` had the feature `marks`.
+    marks: bool,
+    /// It has `stream.open`.
+    streams: bool,
+    news: News,
+    /// As it was last heard.
+    outlives: Outlives,
+    /// Its terminals as they were when it was last heard, with their addresses here.
+    terms: Vec<bc.api.Terminal>,
+    /// The last lines of children there, for notes that are about to be typed.
+    looks: std.Map<str, str>,
+    /// Those in `terms` that the other core has removed, but whose parent here gets a note first.
+    gone: Vec<str>,
+    /// `Term.news` of those in `terms`, by their addresses there.
+    heard: std.Map<str, u64>,
+}
+
+/// Everything about other cores.
+linear struct Links {
+    id: str,
+    system: str,
+    host: str,
+    dir: str,
+    /// The folder of the shared ssh logins.
+    run: str,
+    machines: Vec<Machine>,
+    next: u64,
+    calls: Vec<Call>,
+    next_call: u64,
+    relays: Vec<Relay>,
+    /// Also counts `tunnels`.
+    next_relay: u64,
+    tunnels: Vec<Tunnel>,
+}
+
+priv fn links_path(dir: str) -> str { "${dir}/machines.json" }
+
+/// The number of this computer, which is new on a copy of its disk. Empty when there is none.
+/// It has one source only: a second one that says something else would look like a copy.
+priv fn system_id() -> str needs { std.sys.Fs } {
+    let found = std.sys.Fs.read_regular_bounded(
+        "/etc/machine-id",
+        MAX_SYSTEM_ID,
+    ) ?? std.bytes.Bytes.new()
+    let id = "${std.text.trim(std.text.from_utf8_lossy(found.view_of()))}"
+    if id == "uninitialized" { "" } else { id }
+}
+
+/// A copy of the disk of computer `was` is another computer, `here`: it gets its own id and none of the terminals of
+/// the first, but keeps its settings. The new record comes last, so what fails halfway is done again.
+priv fn leave_copied(
+    dir: str,
+    here: str,
+) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let .Some(kept) = recall<KeptLinks>(links_path(dir), MAX_LINKS)? else { return }
+    if kept.system == "" || here == "" || kept.system == here { return }
+    std.os.eprint(
+        "bc: this disk is a copy of another computer: it gets a new id, without the terminals of that one\n",
+    ) ?? ()
+    if std.sys.Fs.exists(state_path(dir))? { std.sys.Fs.remove(state_path(dir))? }
+    let machines: Vec<Known> = []
+    for k in kept.machines {
+        if !k.dials() { continue }
+        let one = k.clone()
+        one.rights = std.Map<str, u64>.new()
+        one.told = std.Map<str, u64>.new()
+        machines.push(one)
+    }
+    let new = KeptLinks { id: "", machines, system: here.clone() }
+    bc.session.replace_private(
+        links_path(dir),
+        std.bytes.of_str(std.json.encode(new)).view_of(),
+        .None,
+    )?
+}
+
+priv fn load_links(
+    dir: str,
+    run: str,
+    system: str,
+    terms: [bc.term.Term],
+    next: u32,
+    now: u64,
+) -> Links needs { std.sys.Fs, std.os.Libc, std.sys.Random, std.sys.Clock, std.sys.ProcSys, std.sys.Net } fails { std.sys.IoError, std.os.Errno } {
+    let kept = recall<KeptLinks>(links_path(dir), MAX_LINKS)? ?? KeptLinks { id: "", machines: [] }
+    let host = std.sys.Fs.read_regular_bounded(
+        "/proc/sys/kernel/hostname",
+        256,
+    ) ?? std.bytes.Bytes.new()
+    let new = kept.id == ""
+    let links = Links {
+        id: if new { std.enc.hex_str(std.sys.Random.bytes(CORE_ID_BYTES)?) } else {
+            kept.id.clone()
+        },
+        system: if system == "" { kept.system.clone() } else { system.clone() },
+        host: named_after(std.text.from_utf8_lossy(host.view_of())),
+        dir: dir.clone(),
+        run: run.clone(),
+        machines: [],
+        next: 1,
+        calls: [],
+        next_call: SIGN_ID,
+        relays: [],
+        next_relay: 1,
+        tunnels: [],
+    }
+    let stale = links.system != kept.system
+    for k in kept.machines {
+        let good = if k.member is .Some(_) { good_member_name(k.name) } else { good_name(k.name) }
+        if !good || links.named(k.name) is .Some(_) { continue }
+        let one = k.clone()
+        one.rights = k.rights.clone().filter(
+            { address, created => plausible(address, created, terms, next) },
+        )
+        if one.rights.len() != k.rights.len() { stale = true }
+        links.push(one, now)
+    }
+    if new || stale {
+        try { links.save()? } catch {
+            e => {
+                Links.close(move links)
+                fail e
+            },
+        }
+    }
+    move links
+}
+
+fn Links.save(l: Links) needs { std.sys.Fs } fails { std.sys.IoError } {
+    bc.session.replace_private(
+        links_path(l.dir),
+        std.bytes.of_str(kept_links(l)).view_of(),
+        .None,
+    )?
+}
+
+priv fn kept_links(l: Links) -> str {
+    let kept = KeptLinks { id: l.id.clone(), machines: [], system: l.system.clone() }
+    for i in 0..l.machines.len() {
+        if l.machines[i].asker == 0 {
+            kept.machines.push(l.machines[i].known.clone())
+        } else if l.machines[i].untried {
+            kept.machines.push(l.machines[i].known.without_way())
+        }
+    }
+    std.json.encode(kept)
+}
+
+fn Links.push(mut l: Links, known: Known, now: u64) needs { std.sys.Clock } {
+    let dials = known.dials()
+    l.machines.push(
+        Machine {
+            n: l.next,
+            known: known.clone(),
+            state: if dials { "connecting" } else { "unreachable" },
+            why: .None,
+            since_ms: wall_ms(),
+            retry_at: if dials { .Some(now) } else { .None },
+            tries: 0,
+            line: 0,
+            tether: [],
+            quiet_until: 0,
+            spoke_at: 0,
+            asked_at: .None,
+            ahead: 0,
+            quickest: 0,
+            carries: LAST_WHOLE,
+            up_at: 0,
+            noise: 0,
+            last: "",
+            fault: .None,
+            peer: 0,
+            pass: "",
+            proof: "",
+            numbered: false,
+            untried: false,
+            asker: 0,
+            marks: false,
+            streams: false,
+            news: News {},
+            outlives: Outlives {},
+            terms: [],
+            looks: std.Map<str, str>.new(),
+            gone: [],
+            heard: std.Map<str, u64>.new(),
+        },
+    )
+    l.next += 1
+}
+
+/// By the id of its core, which goes before a name because others choose names. `box.work` is the member `box` of the
+/// space `work`, whatever name it has here, as long as that is one machine.
+fn Links.at(l: Links, name: str) -> Option<u64> {
+    if good_core(name) {
+        for i in 0..l.machines.len() { if l.machines[i].known.id == name { return .Some(i) } }
+    }
+    if l.named(name) is .Some(i) { return .Some(i) }
+    let found: Option<u64> = .None
+    for i in 0..l.machines.len() {
+        let .Some(place) = l.machines[i].known.member else { continue }
+        if place.full() != name { continue }
+        if found is .Some(_) { return .None }
+        found = .Some(i)
+    }
+    found
+}
+
+fn Links.named(l: Links, name: str) -> Option<u64> {
+    for i in 0..l.machines.len() { if l.machines[i].known.name == name { return .Some(i) } }
+    .None
+}
+
+fn Links.by_number(l: Links, n: u64) -> Option<u64> {
+    for i in 0..l.machines.len() { if l.machines[i].n == n { return .Some(i) } }
+    .None
+}
+
+/// The machine at the other end of a connection, whoever opened it.
+fn Links.behind(l: Links, client: u64) -> Option<u64> {
+    for i in 0..l.machines.len() {
+        if l.machines[i].line == client || l.machines[i].peer == client { return .Some(i) }
+    }
+    .None
+}
+
+fn Links.close(move l: Links) needs { std.sys.Net, std.sys.ProcSys } {
+    let Links { machines, .. } = move l
+    for m in move machines { close_machine(move m) }
+}
+
+priv fn close_machine(move m: Machine) needs { std.sys.Net, std.sys.ProcSys } {
+    let Machine { tether, .. } = move m
+    for t in move tether { bc.reach.Tether.close(move t) }
+}
+
+/// This core opens the line to it.
+fn Known.dials(k: Known) -> bool {
+    if k.member is .Some(place) { return place.open && !k.blocked }
+    k.target != "" || k.via != ""
+}
+
+/// As it is when it only calls this core.
+fn Known.without_way(k: Known) -> Known {
+    Known { target: "", via: "", session: "", temporary: false, ..k.clone() }
+}
+
+/// A member that no line goes to until the space or a person here changes that, so nobody waits for its return.
+fn Known.is_shut(k: Known) -> bool { k.member is .Some(_) && !k.dials() }
+
+fn Known.route(k: Known) -> bc.reach.Route {
+    bc.reach.Route { target: k.target.clone(), via: k.via.clone(), session: k.session.clone() }
+}
+
+fn Machine.view(m: Machine, found: [Seat]) -> bc.api.Machine {
+    let k = m.known
+    let out = bc.api.Machine {
+        name: k.name.clone(),
+        id: given(k.id),
+        host: given(k.host),
+        target: given(if k.via == "" { k.target } else { k.via }),
+        via: k.via != "",
+        session: given(k.session),
+        temporary: k.temporary,
+        version: given(k.version),
+        state: m.state.clone(),
+        since_ms: m.since_ms,
+        why: if m.why is .Some(w) { .Some(w.message.clone()) } else { .None },
+        hint: if m.why is .Some(w) { w.hint.clone() } else { .None },
+        kind: if m.why is .Some(w) { .Some(w.kind.clone()) } else { .None },
+        keeps_running_after_logout: m.outlives.keeps_running_after_logout,
+        logout_linger_user: m.outlives.logout_linger_user.clone(),
+    }
+    let .Some(place) = k.member else { return out }
+    out.network = true
+    out.space = .Some(place.within.clone())
+    out.key = .Some(place.key.clone())
+    if k.blocked { out.state = "blocked" } else if place.there && !place.open {
+        out.state = "inbound_only"
+    }
+    let rights = bc.space.Rights { gets: .Nothing, gives: .Nothing }
+    for seat in found {
+        if !seat.place.is(place) { continue }
+        rights = rights.or(seat.rights)
+        out.inbound = .Some(rights.gives.word())
+        out.outbound = .Some(rights.gets.word())
+        out.admin = out.admin || seat.admin
+        out.expires_at = end_of(seat.until)
+    }
+    out
+}
+
+priv fn given(text: str) -> Option<str> { if text == "" { .None } else { .Some(text.clone()) } }
+
+priv fn good_name(name: str) -> bool {
+    if name.is_empty() || name.len() > MAX_MACHINE_NAME || like_address(name) { return false }
+    for ch in name.chars() {
+        if !name_char(ch) && ch != '-' && ch != '_' && ch != '.' { return false }
+    }
+    name_char(name.byte(0).to_u32())
+}
+
+/// Also with more digits than an address can have.
+priv fn like_address(name: str) -> bool {
+    if name.len() < 2 || !name.starts_with("t") { return false }
+    for i in 1..name.len() { if name.byte(i) < '0' || name.byte(i) > '9' { return false } }
+    true
+}
+
+priv fn name_char(ch: u32) -> bool { ch >= 'a' && ch <= 'z' || ch >= '0' && ch <= '9' }
+
+/// A name made of the first label of `host`; an IP address stays whole.
+priv fn named_after(host: str) -> str {
+    let is_ip = std.text.contains(host, ":")
+    if !is_ip {
+        is_ip = true
+        for ch in host.chars() { if (ch < '0' || ch > '9') && ch != '.' { is_ip = false } }
+    }
+    let name = ""
+    for low in std.text.ascii_lower_str(std.text.trim(host)).chars() {
+        if name.len() == MAX_MACHINE_NAME || low == '.' && !is_ip { break }
+        if name_char(low) || !name.is_empty() && (low == '-' || low == '_' || low == '.') {
+            std.text.push_scalar(mut name, low)
+        } else if !name.is_empty() { name = "${name}-" }
+    }
+    if name.is_empty() { "machine" } else { name }
+}
+
+/// `base`, or `base-2` and so on when that is taken or looks like a terminal.
+fn Links.free_name(l: Links, base: str) -> str {
+    if good_name(base) && l.at(base) is .None { return base.clone() }
+    let n: u64 = 2
+    loop {
+        let tail = "-${n}"
+        let name = "${bc.api.clip(base, MAX_MACHINE_NAME - tail.len())}${tail}"
+        if l.at(name) is .None { return name }
+        n += 1
+    }
+}
+
+priv fn checked_name(name: str) fails { bc.api.Refusal } {
+    if good_name(name) { return }
+    fail bc.api.refuse(
+        "invalid_params",
+        "bad name ${bc.api.clip(bc.api.clean(name), MAX_NAME)}: use 1-32 of a-z 0-9 - _ . starting with a letter or digit, not shaped like an id (t7)",
+    )
+}
+
+/// The machine that a request names in `machine`.
+priv fn known_machine(c: Core, name: str) -> u64 fails { bc.api.Refusal } {
+    if c.links.at(name) is .Some(m) { return m }
+    fail bc.api.advise(
+        "machine_unknown",
+        "unknown machine ${bc.api.clip(bc.api.clean(name), MAX_NAME)}",
+        "names: bc machine ls",
+    )
+}
+
+/// The next save has the machines too.
+priv fn note_links(mut c: Core) {
+    c.shelf.links = true
+    c.shelf.dirty = true
+}
+
+priv fn machine_add(
+    mut c: Core,
+    client: u64,
+    a: bc.ask.MachineAdd,
+) -> str needs { std.sys.Clock, std.sys.ProcSys } fails { bc.api.Refusal } {
+    let route = bc.reach.Route {
+        target: a.target.clone(),
+        via: a.via.clone(),
+        session: a.session.clone(),
+    }
+    let asked = a.name.clone() ?? ""
+    let temporary = a.temporary
+    let asker = if a.tentative { client } else { 0 }
+    route.check()?
+    if a.name is .Some(_) { checked_name(asked)? } else if route.via != "" {
+        fail bc.api.advise(
+            "invalid_params",
+            "a machine with a via command needs a name",
+            "give it one: --name <name>",
+        )
+    }
+    for m in 0..c.links.machines.len() {
+        let k = c.links.machines[m].known.clone()
+        let same = k.dials() && k.target == route.target && k.via == route.via
+            && k.session == route.session
+        if !same || k.id != "" || asked != "" && asked != k.name { continue }
+        c.links.machines[m].known.temporary = temporary
+        if c.links.machines[m].asker != 0 { c.links.machines[m].asker = asker }
+        note_links(mut c)
+        begin_saved(mut c, m)
+        return std.json.encode(c.links.machines[m].view(seats(c)))
+    }
+    let name = if asked == "" { c.links.free_name(named_after(route.host())) } else { asked }
+    if c.links.at(name) is .Some(m) {
+        let k = c.links.machines[m].known.clone()
+        if k.dials() || k.member is .Some(_) || asked == "" {
+            fail bc.api.advise(
+                "name_taken",
+                "a machine called ${name} exists",
+                "another name: --name; or first: bc machine rm ${name}",
+            )
+        }
+        c.links.machines[m].known = Known {
+            target: route.target.clone(),
+            via: route.via.clone(),
+            session: route.session.clone(),
+            temporary,
+            ..k.clone(),
+        }
+        note_links(mut c)
+        c.links.machines[m].untried = true
+        c.links.machines[m].asker = asker
+        begin_saved(mut c, m)
+        return std.json.encode(c.links.machines[m].view(seats(c)))
+    }
+    if c.links.count(false) >= MAX_MACHINES {
+        fail bc.api.refuse("too_many", "bc keeps at most ${MAX_MACHINES} machines")
+    }
+    c.links.push(
+        Known {
+            name,
+            target: route.target.clone(),
+            via: route.via.clone(),
+            session: route.session.clone(),
+            temporary,
+        },
+        std.sys.Clock.now(),
+    )
+    let m = c.links.machines.len() - 1
+    c.links.machines[m].asker = asker
+    note_links(mut c)
+    begin_saved(mut c, m)
+    c.links.machines[m].numbered = asked == ""
+        && c.links.machines[m].known.name != named_after(route.host())
+    std.json.encode(c.links.machines[m].view(seats(c)))
+}
+
+/// Forgets what a client added only for as long as it stays, when it has gone before the machine answered.
+priv fn drop_tentative(
+    mut c: Core,
+) needs { std.os.Libc, std.sys.ProcSys, std.sys.Net, std.sys.Clock } {
+    let m: u64 = 0
+    while m < c.links.machines.len() {
+        let asker = c.links.machines[m].asker
+        if asker == 0 || seat(c, asker) is .Some(_) {
+            m += 1
+            continue
+        }
+        let name = c.links.machines[m].known.name.clone()
+        let why = bc.api.refuse("unavailable", "${name} was not added")
+        give_up_dial(mut c, m, why)
+        if c.links.machines[m].untried {
+            take_way_back(mut c, m)
+            settle_caller(mut c, m, why)
+        } else { forget_machine(mut c, m) }
+        note_links(mut c)
+    }
+}
+
+/// Dials when the change to the list is on disk, or the disk did not take it.
+priv fn begin_saved(mut c: Core, m: u64) needs { std.sys.Clock } {
+    if c.links.machines[m].line != 0 { return }
+    mark(mut c, m, "connecting", .None)
+    c.links.machines[m].retry_at = .None
+    owe(mut c, Owed { then: .Dial(c.links.machines[m].n) })
+}
+
+/// Dials now, whatever came of the last time.
+priv fn begin(mut c: Core, m: u64) needs { std.sys.Clock } {
+    if c.links.machines[m].line != 0 { return }
+    mark(mut c, m, "connecting", .None)
+    c.links.machines[m].retry_at = .Some(std.sys.Clock.now())
+}
+
+priv fn mark(
+    mut c: Core,
+    m: u64,
+    state: str,
+    move why: Option<bc.api.Refusal>,
+) needs { std.sys.Clock } {
+    if c.links.machines[m].state != state { c.links.machines[m].since_ms = wall_ms() }
+    c.links.machines[m].state = state.clone()
+    c.links.machines[m].why = why
+}
+
+priv fn machine_list(c: Core) -> str {
+    let all: Vec<bc.api.Machine> = []
+    let found = seats(c)
+    for i in 0..c.links.machines.len() { all.push(c.links.machines[i].view(found)) }
+    std.json.encode(all)
+}
+
+priv fn machine_connect(
+    mut c: Core,
+    client: u64,
+    request: str,
+    a: bc.ask.MachineConnect,
+) needs { std.sys.Clock } fails { bc.api.Refusal } {
+    let m = known_machine(c, a.machine)?
+    if !c.links.machines[m].known.dials() {
+        fail c.links.machines[m].known.no_way("invalid_params")
+    }
+    if a.again && c.links.machines[m].line != 0 {
+        give_up_dial(
+            mut c,
+            m,
+            bc.api.refuse(
+                "unavailable",
+                "the line to ${c.links.machines[m].known.name} starts again",
+            ),
+        )
+        mark(mut c, m, "connecting", .None)
+    }
+    if a.dial && c.links.machines[m].line == 0 {
+        c.links.machines[m].tries = 0
+        begin(mut c, m)
+    }
+    c.waits.push(Wait.new(client, request, 0, .Reached(c.links.machines[m].n), .None))
+}
+
+priv fn machine_rename(
+    mut c: Core,
+    a: bc.ask.MachineRename,
+) -> str needs { std.sys.Clock } fails { bc.api.Refusal } {
+    let m = known_machine(c, a.machine)?
+    let new = a.new_name
+    let old = c.links.machines[m].known.name.clone()
+    checked_name(new)?
+    if new == old { return std.json.encode(c.links.machines[m].view(seats(c))) }
+    if c.links.at(new) is .Some(_) {
+        fail bc.api.refuse("name_taken", "a machine called ${new} exists")
+    }
+    c.links.machines[m].known.name = new.clone()
+    note_links(mut c)
+    renamed(mut c, m, old)
+    std.json.encode(c.links.machines[m].view(seats(c)))
+}
+
+/// The other core learns its new name here with a new `hello`.
+priv fn renamed(mut c: Core, m: u64, old: str) needs { std.sys.Clock } {
+    if seat(c, c.links.machines[m].peer) is .Some(i) { c.clients[i].gone = true }
+    let new = c.links.machines[m].known.name.clone()
+    rename_parents(mut c, old, new)
+    follow_renamed(mut c, old, new)
+    give_up(
+        mut c,
+        m,
+        bc.api.refuse("unavailable", "${old} has a new name: ${c.links.machines[m].known.name}"),
+    )
+}
+
+priv fn machine_rm(
+    mut c: Core,
+    a: bc.ask.MachineRm,
+) -> str needs { std.sys.ProcSys, std.sys.Net, std.sys.Clock } fails { bc.api.Refusal } {
+    let m = known_machine(c, a.machine)?
+    let known = c.links.machines[m].known.clone()
+    if known.member is .Some(place) {
+        if place.there {
+            fail bc.api.advise(
+                "conflict",
+                "${known.name} is a member of the space ${place.within}, which would bring it back",
+                "for everybody: bc space revoke ${place.name}; for this core: bc space leave",
+            )
+        }
+    }
+    give_up(mut c, m, bc.api.refuse("unavailable", "${known.name} was removed"))
+    forget_machine(mut c, m)
+    note_links(mut c)
+    "{\"removed\":${std.json.encode(known.name)}}"
+}

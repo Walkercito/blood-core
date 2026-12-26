@@ -1,0 +1,251 @@
+namespace bc.core
+
+const MAX_CONFIG: u64 = 65536
+
+/// A draft that was left this long is taken for forgotten.
+const DRAFT_NS: u64 = 60000000000
+const MAX_NUMBER: f64 = 1000000000.0
+const MACHINE_NS: u64 = 30000 * MS
+const WAIT_S: f64 = 180.0
+
+const MB: u64 = 1048576
+const HISTORY: u64 = 5 * MB
+const SETTINGS: str = "shell, detach_key, headless, history_mb, restore_screen, notes, notes_quiet, draft_wait, wait_timeout, machine_timeout, socket and service"
+
+/// How soon a kept terminal looks again at settings that give it no shell.
+const CONFIG_RETRY_NS: u64 = 3000 * MS
+
+/// What `config.toml` says.
+struct Settings {
+    /// Whether anything is typed that no request asked for.
+    notes: bool = true,
+    /// The program of a terminal that names none. Empty: the user's own shell.
+    shell: Vec<str> = [],
+    /// How long a draft holds up messages after the last key, when it is not `Core.draft_ns`.
+    draft_ns: Option<u64> = .None,
+    /// How long another core may take to answer.
+    machine_ns: u64 = MACHINE_NS,
+    /// How long a person has to rest before a note, when it is not `Core.quiet_ns`.
+    quiet_ns: Option<u64> = .None,
+    /// The end of a wait that names none, in seconds.
+    wait_s: f64 = WAIT_S,
+    /// The size of a terminal that nobody looks at yet.
+    size: bc.holder.Size = bc.holder.Size { rows: 120, cols: 200 },
+    /// Bytes of history for each terminal.
+    history: u64 = HISTORY,
+    /// Whether a kept terminal shows above its new shell what the lost program left.
+    restore: bool = false,
+    /// The byte of the key that leaves a terminal.
+    detach: u8 = 0x1c,
+    /// Where the core listens. Empty: in the runtime folder.
+    socket: str = "",
+    /// Whether the core and the holder start as services of the user's systemd.
+    service: bool = false,
+}
+
+/// The folder of the user's files, and what they said when they were last needed.
+struct Config { dir: str, last: Settings, logged: str }
+
+priv fn no_config(dir: str) -> Config { Config { dir: dir.clone(), last: Settings {}, logged: "" } }
+
+/// Reads the file again, so that a change needs no restart.
+fn Config.read(c: Config) -> Settings needs { std.sys.Fs } fails { bc.api.Refusal } {
+    let path = "${c.dir}/config.toml"
+    if !(std.sys.Fs.exists(path) ?? true) { return Settings {} }
+    let text = text_of(path, MAX_CONFIG) catch { why => fail bc.api.refuse("config", why.message) }
+    settings_of(text) catch { why => fail bc.api.refuse("config", "${path}: ${why.message}") }
+}
+
+/// The byte that a plain terminal sends for the key that leaves a terminal.
+pub fn detach_key(dir: str) -> u8 needs { std.sys.Fs } fails { bc.api.Refusal } {
+    no_config(dir).read()?.detach
+}
+
+/// Where the user wants the core to listen. A broken file does not hide the core: the default counts.
+pub fn socket_of(dir: str) -> Option<str> needs { std.sys.Fs } {
+    let set = no_config(dir).read() catch { bc.api.Refusal { .. } => { return .None } }
+    if set.socket.is_empty() { .None } else { .Some(set.socket.clone()) }
+}
+
+/// Whether the user wants services. A broken file does not stop a start.
+pub fn as_service(dir: str) -> bool needs { std.sys.Fs } {
+    (no_config(dir).read() catch { bc.api.Refusal { .. } => { return false } }).service
+}
+
+/// For what cannot refuse a bad file: it goes on with the defaults and says so once in the log.
+fn Config.refresh(mut c: Config) needs { std.sys.Fs, std.os.Libc } {
+    c.last = c.read() catch {
+        why => {
+            c.log(why.message, "; using delivery defaults")
+            return
+        },
+    }
+    c.logged = ""
+}
+
+/// `then`: what `bc` does about it, said behind the reason.
+fn Config.log(mut c: Config, why: str, then: str) needs { std.os.Libc } {
+    c.last = Settings {}
+    if why != c.logged { std.os.eprint("bc: ${why}${then}\n") ?? () }
+    c.logged = why.clone()
+}
+
+/// The program of a terminal that names none, and its arguments.
+fn Settings.command(s: Settings) -> Vec<str> needs { std.sys.Env } {
+    if s.shell.is_empty() { [std.sys.Env.var_non_empty("SHELL") ?? "/bin/sh"] } else {
+        s.shell.clone()
+    }
+}
+
+/// The part of TOML that these settings need: `key = value`, comments, both kinds of one-line strings, lists.
+priv fn settings_of(text: str) -> Settings fails { bc.api.Refusal } {
+    let s = Settings {}
+    let r = Toml { text: text.clone(), at: 0 }
+    let seen: Vec<str> = []
+    loop {
+        r.skip(true)
+        if r.at >= text.len() { return s }
+        let name = r.word().clone()
+        r.skip(false)
+        if !r.take('=') { fail r.bad("expected a setting like draft_wait = 60") }
+        r.skip(false)
+        if seen.contains(name) { fail r.bad("$name is set twice") }
+        match name {
+            "notes" => s.notes = r.flag(name)?,
+            "service" => s.service = r.flag(name)?,
+            "restore_screen" => s.restore = r.flag(name)?,
+            "shell" => {
+                s.shell = r.list()?
+                if s.shell.is_empty() || s.shell[0].is_empty() {
+                    fail r.bad("shell needs a program, like [\"nu\"]")
+                }
+            },
+            "draft_wait" => s.draft_ns = .Some(nanos(r.number(name, "seconds")?)),
+            "notes_quiet" => s.quiet_ns = .Some(nanos(r.number(name, "seconds")?)),
+            "wait_timeout" => s.wait_s = r.number(name, "seconds")?,
+            "history_mb" => s.history = (r.number(name, "MB")? * MB.to_f64()).to_u64(),
+            "headless" => s.size = r.size()?,
+            "detach_key" => s.detach = r.key()?,
+            "socket" => {
+                s.socket = r.string()?.clone()
+                if !s.socket.starts_with("/") { fail r.bad("socket needs a whole path, from /") }
+            },
+            "machine_timeout" => {
+                s.machine_ns = nanos(r.number(name, "seconds")?)
+                if s.machine_ns == 0 { fail r.bad("machine_timeout is more than 0 seconds") }
+            },
+            _ => fail r.bad("no setting ${bc.api.clip(name, MAX_NAME)}; there are ${SETTINGS}"),
+        }
+        seen.push(name)
+        r.skip(false)
+        if r.at < text.len() && !r.take('\n') { fail r.bad("one setting for each line") }
+    }
+}
+
+struct Toml { text: str, at: u64 }
+
+priv fn nanos(seconds: f64) -> u64 { (seconds * 1000.0).to_u64() * MS }
+
+fn Toml.number(mut r: Toml, name: str, unit: str) -> f64 fails { bc.api.Refusal } {
+    let n = std.num.parse_f64(r.word()) catch {
+        std.Malformed { .. } => fail r.bad("$name is a number of $unit"),
+    }
+    if !std.f64.is_finite(n) || n > MAX_NUMBER {
+        fail r.bad("$name is a number of $unit up to a billion")
+    }
+    if n < 0.0 { fail r.bad("$name is a number of $unit from 0") }
+    n
+}
+
+fn Toml.flag(mut r: Toml, name: str) -> bool fails { bc.api.Refusal } {
+    match r.word() { "true" => true, "false" => false, _ => fail r.bad("$name is true or false") }
+}
+
+fn Toml.size(mut r: Toml) -> bc.holder.Size fails { bc.api.Refusal } {
+    let said = r.string()?.clone()
+    try {
+        let cut = std.text.split_once(said, "x")?
+        let size = bc.holder.Size {
+            cols: std.num.parse_u16(cut.before)?,
+            rows: std.num.parse_u16(cut.after)?,
+        }
+        check_size(size)?
+        size
+    } catch {
+        _ => fail r.bad(
+            "headless is a size in columns and rows up to ${MAX_SIDE}, like \"200x120\"",
+        ),
+    }
+}
+
+/// ctrl+[ is what every arrow key begins with, so it cannot be the key.
+fn Toml.key(mut r: Toml) -> u8 fails { bc.api.Refusal } {
+    let said = std.text.ascii_lower_str(r.string()?.clone())
+    let key = if said.len() == 6 && said.starts_with("ctrl+") { said.byte(5) } else { 0 }
+    if !(key >= 'a' && key <= 'z' || key == '@' || key >= '\\' && key <= '_') {
+        fail r.bad("detach_key is ctrl+ and a letter or one of @ \\ ] ^ _, like 'ctrl+q'")
+    }
+    key & 0x1f
+}
+
+fn Toml.bad(r: Toml, why: str) -> bc.api.Refusal {
+    let line: u64 = 1
+    for i in 0..r.at { if r.text.byte(i) == '\n' { line += 1 } }
+    bc.api.refuse("config", "line ${line}: $why")
+}
+
+fn Toml.is(r: Toml, byte: u8) -> bool { r.at < r.text.len() && r.text.byte(r.at) == byte }
+
+fn Toml.take(mut r: Toml, byte: u8) -> bool {
+    if !r.is(byte) { return false }
+    r.at += 1
+    true
+}
+
+/// Passes blanks and a comment, and with `lines` any number of them.
+fn Toml.skip(mut r: Toml, lines: bool) {
+    loop {
+        if r.is('#') { while r.at < r.text.len() && !r.is('\n') { r.at += 1 } }
+        if !(r.is(' ') || r.is('\t') || r.is('\r') || lines && r.is('\n')) { return }
+        r.at += 1
+    }
+}
+
+fn Toml.word(mut r: Toml) -> str {
+    let from = r.at
+    while r.at < r.text.len()
+        && !(r.is(' ') || r.is('\t') || r.is('\r') || r.is('\n') || r.is('=') || r.is('#')) {
+        r.at += 1
+    }
+    r.text[from..r.at]
+}
+
+fn Toml.list(mut r: Toml) -> Vec<str> fails { bc.api.Refusal } {
+    let out: Vec<str> = []
+    if !r.take('[') { fail r.bad("shell is a list, like [\"nu\"]") }
+    loop {
+        r.skip(true)
+        if r.take(']') { return out }
+        out.push(r.string()?.clone())
+        r.skip(true)
+        if !r.take(',') && !r.is(']') { fail r.bad("expected , or ] in the list") }
+    }
+}
+
+/// The escapes of a basic string are those of JSON.
+fn Toml.string(mut r: Toml) -> str fails { bc.api.Refusal } {
+    let from = r.at
+    let plain = r.is('\'')
+    if !plain && !r.is('"') { fail r.bad("expected a string in quotes") }
+    let quote = r.text.byte(from)
+    r.at += 1
+    while !r.is(quote) {
+        if r.at >= r.text.len() || r.is('\n') { fail r.bad("a string has no end") }
+        r.at += if !plain && r.is('\\') && r.at + 1 < r.text.len() { 2 } else { 1 }
+    }
+    r.at += 1
+    if plain { return r.text[from + 1..r.at - 1] }
+    std.json.decode<str>(r.text[from..r.at]) catch {
+        std.json.Bad { .. } => fail r.bad("a string has an escape that is not known"),
+    }
+}

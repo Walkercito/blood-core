@@ -1,0 +1,11 @@
+namespace bc.spaces
+
+test "an invite and a card are taken bare or inside the answer that a pipe gets" {
+    assert bare("bc-invite-x", "token") == "bc-invite-x"
+    assert bare("{\"id\":\"1\",\"token\":\"x\"}", "token") == "x"
+    assert bare("{\n  \"token\": \"x\"\n}\n", "token") == "x"
+    assert bare("{\"card\":\"y\"}", "card") == "y"
+    for bad in ["{", "{\"token\":", "{\"card\":\"y\"}", "{\"token\":7}"] {
+        assert bare(bad, "token") == bad
+    }
+}

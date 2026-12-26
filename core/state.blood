@@ -1,0 +1,426 @@
+namespace bc.core
+
+/// A run or a label that would make the saved records larger than this is refused.
+const MAX_RECORDS: u64 = 33554432
+
+/// Far above `MAX_RECORDS`: what programs report afterwards can grow a state but never make it unreadable.
+const MAX_STATE: u64 = 268435456
+
+/// What programs ask for may not take the room that new terminals need.
+const MAX_WISHED: u64 = MAX_RECORDS / 2
+
+const MAX_FINISHED: u64 = 500
+
+/// How long the record of a finished terminal stays: a day after its live parent saw the end, or else a day after the end.
+const RETAIN_MS: u64 = 86400000
+
+/// How long a run waits for the holder.
+const SPAWN_NS: u64 = 10000 * MS
+
+/// The nine digits an address may have.
+const MAX_ID: u32 = 999999999
+
+/// Titles and statuses can change with every output, so they are saved at most this often.
+const SAVE_GAP_NS: u64 = 500 * MS
+
+/// The same for a state that is another word now, and for the turn that ends with it: a crash should not lose these,
+/// so only many words in a row make them wait.
+const WORD_GAP_NS: u64 = 50 * MS
+
+const WORDS_AT_ONCE: u64 = 4
+
+const RETRY_NS: u64 = 1000 * MS
+
+/// In the name of each file that `std.sys.AtomicFile` has not finished.
+const STAGED: str = ".blood-tmp-"
+
+/// How long freed memory waits to go back to the system, once for all that is freed until then. The allocator keeps
+/// it otherwise, and giving it back takes about a millisecond.
+const TRIM_NS: u64 = 500 * MS
+
+@derive(std.Json)
+struct Kept {
+    info: bc.api.Terminal,
+    /// How much of the output `info` reflects.
+    seen: u64,
+    follows: bool = false,
+    unheard: bool = false,
+    news: u64 = 0,
+    folder: Option<str> = .None,
+    killed: bool = false,
+    sized: bool = false,
+    losses: u64 = 0,
+    started_ms: u64 = 0,
+    heard_ms: u64 = 0,
+    first: Option<KeptFirst> = .None,
+    reporter: Option<Reporter> = .None,
+    display: bc.display.Display = bc.display.Display {},
+    resume: Option<bc.resume.Resume> = .None,
+    scope: Option<str> = .None,
+    /// `Term.owed`, so that a sender can go on waiting at the next core.
+    owed: std.Map<str, u64> = std.Map<str, u64>.new(),
+}
+
+/// What the next core is told of a terminal and what no file may have: what its run put over the environment of the
+/// core, what a person was typing, and what others look for in its output.
+@derive(std.Json)
+struct Run {
+    id: u32,
+    env: std.Map<str, str>,
+    person: Option<bc.term.Person> = .None,
+    waits: Vec<Handed> = [],
+}
+
+/// The first message of a template that was not typed yet.
+@derive(std.Json)
+struct KeptFirst {
+    text: str,
+    quiet: bool,
+    /// A member of a space asked for it. The next core cannot ask for the rights of that member, so it is not typed.
+    member: bool = false,
+}
+
+@derive(std.Json)
+struct Saved {
+    next: u32,
+    terminals: Vec<Kept>,
+    holder: Option<Who> = .None,
+    leftovers: Vec<str> = [],
+}
+
+/// What is on disk, and what there still has to change.
+struct Shelf {
+    dir: str,
+    /// The size of the last saved state plus what was added since.
+    size: u64,
+    dirty: bool,
+    /// When a change that can wait gets saved.
+    save_at: Option<u64>,
+    /// When it was saved last.
+    saved_at: u64,
+    /// When the words so far are all paid for, at one in `WORD_GAP_NS`.
+    word_at: u64,
+    /// The disk refused the last save, and gets it again at this time.
+    retry_at: Option<u64>,
+    trim_at: Option<u64>,
+    /// No terminal takes a step to rest before this.
+    rest_from: u64,
+    /// Terminals whose text is on disk but which the holder still has.
+    shelved: Vec<u32>,
+    /// Records dropped since the last save, whose texts go after it.
+    dropped: Vec<u32>,
+    /// Whether programs that ask for it are started again.
+    resumes: bool,
+    /// Files that no record names since the last save.
+    unused: Vec<str>,
+    /// Whether the documents and the machines changed since the last save.
+    docs: bool,
+    links: bool,
+    /// The number of the last save that went to the writer, and of the last one that is on disk.
+    sent: u64,
+    written: u64,
+    batch: Option<Batch>,
+}
+
+priv fn empty_shelf(dir: str, resumes: bool) -> Shelf {
+    Shelf {
+        dir: dir.clone(),
+        size: 0,
+        dirty: false,
+        save_at: .None,
+        saved_at: 0,
+        word_at: 0,
+        retry_at: .None,
+        trim_at: .None,
+        rest_from: 0,
+        shelved: [],
+        dropped: [],
+        resumes,
+        unused: [],
+        docs: false,
+        links: false,
+        sent: 0,
+        written: 0,
+        batch: .None,
+    }
+}
+
+priv fn state_path(dir: str) -> str { "${dir}/state.json" }
+
+/// Makes room for `extra` more bytes of records, dropping the oldest finished ones first.
+priv fn make_room(mut c: Core, extra: u64) needs { std.sys.Clock } fails { bc.api.Refusal } {
+    while c.shelf.size + extra > MAX_RECORDS {
+        let .Some(i) = oldest_finished(c) else {
+            fail bc.api.refuse(
+                "unavailable",
+                "the records of all terminals would pass ${MAX_RECORDS} bytes",
+            )
+        }
+        c.shelf.size -= std.num.min(c.shelf.size, weight(c.terms[i].info))
+        drop_record(mut c, i)
+    }
+    c.shelf.size += extra
+}
+
+priv fn weight(info: bc.api.Terminal) -> u64 { std.json.encode(info).len() }
+
+/// One that is to be removed anyway goes before all others.
+priv fn oldest_finished(c: Core) -> Option<u64> {
+    let oldest: Option<u64> = .None
+    for i in 0..c.terms.len() {
+        if c.terms[i].live() { continue }
+        if oldest is .Some(o) {
+            let (was, is) = (c.terms[o].info.rm, c.terms[i].info.rm)
+            if was && !is || was == is && ended_ms(c.terms[o]) <= ended_ms(c.terms[i]) { continue }
+        }
+        oldest = .Some(i)
+    }
+    oldest
+}
+
+/// Drops the finished terminals whose time is over, and sets when the next one goes. A child whose live parent knows
+/// nothing of its end stays.
+priv fn forget_old(mut c: Core) needs { std.sys.Clock } {
+    if !c.welcomed { return }
+    let now = wall_ms()
+    let next: Option<u64> = .None
+    let i: u64 = 0
+    while i < c.terms.len() {
+        if c.terms[i].live() {
+            i += 1
+            continue
+        }
+        if !c.terms[i].unheard && c.terms[i].heard_ms == 0 { c.terms[i].heard_ms = now }
+        let at = std.num.min(ended_ms(c.terms[i]), now) + c.retain_ms
+        if at <= now && parent_of(c, i) is .Some(_) {
+            if c.terms[i].unheard {
+                i += 1
+                continue
+            }
+            at = std.num.max(at, std.num.min(c.terms[i].heard_ms, now) + c.retain_ms)
+        }
+        if at <= now {
+            drop_record(mut c, i)
+            continue
+        }
+        if !(next is .Some(n) && n <= at) { next = .Some(at) }
+        i += 1
+    }
+    c.forget_at = if next is .Some(at) { .Some(std.sys.Clock.now() + (at - now) * MS) } else {
+        .None
+    }
+}
+
+priv fn ended_ms(t: bc.term.Term) -> u64 { t.info.finished_ms ?? 0 }
+
+priv fn drop_record(mut c: Core, i: u64) needs { std.sys.Clock } {
+    emit(mut c, i, "removed", "{}")
+    end_streams(mut c, i, "removed")
+    c.shelf.dropped.push(c.terms[i].id)
+    if c.terms[i].live() || c.terms[i].last is .Some(_) {
+        c.shelf.shelved.push(c.terms[i].id)
+    }
+    c.terms.try_remove(i)
+    c.shelf.dirty = true
+}
+
+/// Records what changed. A disk that takes nothing costs a crashed core its memory, but never a program. One save is
+/// under way at a time, so a writer that hangs is only waited for.
+priv fn keep(
+    mut c: Core,
+) needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Net, std.sys.Unix, std.sys.ProcSys, std.sys.Env, std.sys.Random } {
+    let now = std.sys.Clock.now()
+    if !c.shelf.dirty && !(c.shelf.save_at is .Some(at) && (at <= now || c.leave_by is .Some(_)))
+        || !c.welcomed || c.shelf.batch is .Some(_) { return }
+    if c.shelf.retry_at is .Some(at) && at > now && c.owed.is_empty() { return }
+    save(mut c, false) catch {
+        std.sys.IoError { kind, path } => save_failed(mut c, "${path}: ${kind}"),
+    }
+}
+
+/// Whether the records are as this core found them: then its end needs no writer, which it would have to start.
+priv fn untouched(c: Core) -> bool {
+    c.disk.is_empty() && !c.shelf.dirty && c.shelf.save_at is .None && c.shelf.unused.is_empty()
+        && !(c.terms.any { t => t.live() || t.last is .Some(_) })
+}
+
+/// Sends all that changed to the writer, texts before the records that say they are there; with `screens`, also
+/// what the kept terminals show now.
+priv fn save(
+    mut c: Core,
+    screens: bool,
+) needs { std.sys.Clock, std.os.Libc, std.sys.Net, std.sys.Unix, std.sys.ProcSys } fails { std.sys.IoError } {
+    let finished: u64 = 0
+    for t in c.terms { if !t.live() { finished += 1 } }
+    while finished > MAX_FINISHED && oldest_finished(c) is .Some(i) {
+        drop_record(mut c, i)
+        finished -= 1
+    }
+    let state = encoded(c)
+    if state.len() > MAX_STATE { fail std.sys.io_of(std.os.EFBIG, state_path(c.shelf.dir)) }
+    if c.disk.is_empty() { start_writer(mut c)? }
+    let dir = c.shelf.dir.clone()
+    let tx = std.bytes.Bytes.new()
+    for i in 0..c.terms.len() {
+        let id = c.terms[i].id
+        if c.terms[i].last is .None
+            && !(screens && c.terms[i].live() && c.terms[i].info.keep
+                && !c.terms[i].text(0).text.is_empty()) {
+            continue
+        }
+        ask_disk(mut tx, FOLDER, texts(dir))
+        put_text(
+            mut tx,
+            text_path(dir, id),
+            std.json.encode(c.terms[i].last.clone() ?? kept_text(mut c.terms[i])),
+        )
+        c.shelf.unused.retain { name => name != text_name(id) }
+        if !c.terms[i].live() && !c.shelf.shelved.contains(id) { c.shelf.shelved.push(id) }
+    }
+    if c.shelf.docs { put_text(mut tx, docs_path(dir), std.json.encode(wanted_docs(c))) }
+    put_text(mut tx, state_path(dir), state)
+    if c.shelf.links { put_text(mut tx, links_path(c.links.dir), kept_links(c.links)) }
+    for id in c.shelf.dropped {
+        ask_disk(mut tx, REMOVE, text_path(dir, id))
+        ask_disk(mut tx, REMOVE, put_folder(dir, id))
+    }
+    for name in c.shelf.unused { ask_disk(mut tx, REMOVE, "${dir}/${name}") }
+    ask_disk(mut tx, SAVE, "")
+    let seen: Vec<(u32, u64, u64)> = []
+    for t in c.terms { seen.push((t.id, t.started_ms, t.learned())) }
+    c.shelf.size = state.len()
+    c.shelf.batch = .Some(
+        Batch {
+            at: std.sys.Clock.now(),
+            seen,
+            shelved: std.mem.replace(mut c.shelf.shelved, []),
+            dropped: std.mem.replace(mut c.shelf.dropped, []),
+            unused: std.mem.replace(mut c.shelf.unused, []),
+            docs: std.mem.replace(mut c.shelf.docs, false),
+            links: std.mem.replace(mut c.shelf.links, false),
+        },
+    )
+    c.shelf.sent += 1
+    c.shelf.dirty = false
+    c.shelf.save_at = .None
+    if c.disk[0].conn.backlog() == 0 { c.disk[0].conn.tx = tx } else {
+        c.disk[0].conn.tx.push_bytes(tx.view_of())
+    }
+}
+
+priv fn encoded(c: Core) -> str {
+    let saved = Saved {
+        next: c.next,
+        terminals: [],
+        holder: c.holders[0].who.clone(),
+        leftovers: c.keeper.leftovers.clone(),
+    }
+    for t in c.terms {
+        let first: Option<KeptFirst> = if t.first is .Some(one)
+            && t.info.task != .Some(bc.term.TASK_TYPING) {
+            .Some(
+                KeptFirst {
+                    text: one.text.clone(),
+                    quiet: one.quiet,
+                    member: one.from is .Some(_),
+                },
+            )
+        } else { .None }
+        let owed = std.Map<str, u64>.new()
+        for (who, turn) in t.owed { owed.insert(who.clone(), turn) }
+        saved.terminals.push(
+            Kept {
+                owed,
+                info: t.info.clone(),
+                seen: t.learned(),
+                follows: t.follows,
+                unheard: t.unheard,
+                news: t.news,
+                folder: t.folder.clone(),
+                killed: t.killed,
+                sized: t.sized,
+                losses: t.losses,
+                started_ms: t.started_ms,
+                heard_ms: t.heard_ms,
+                first,
+                reporter: t.reporter,
+                display: t.display.clone(),
+                resume: t.resume.clone(),
+                scope: t.scope.clone(),
+            },
+        )
+    }
+    std.json.encode(saved)
+}
+
+/// All up to the last save is on disk.
+priv fn save_worked(
+    mut c: Core,
+) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Random } {
+    let .Some(done) = c.shelf.batch.take() else { return }
+    c.shelf.written = c.shelf.sent
+    c.shelf.saved_at = std.sys.Clock.now()
+    c.shelf.retry_at = .None
+    let i: u64 = 0
+    for (id, started_ms, seen) in done.seen {
+        if i == c.terms.len() { break }
+        if c.terms[i].id != id { continue }
+        if c.terms[i].started_ms == started_ms { c.terms[i].saved = seen }
+        i += 1
+    }
+    for id in done.shelved {
+        tell(mut c, id, bc.holder.RELEASE, bc.api.Done { ok: true })
+        if find(c, id) is .Some(i) { c.terms[i].last = .None }
+    }
+    if !done.shelved.is_empty() { trim_soon(mut c) }
+    pay(mut c, "")
+}
+
+/// For after the screen of a program or the buffers of a client, which can be many megabytes.
+priv fn trim_soon(mut c: Core) needs { std.sys.Clock } {
+    if c.shelf.trim_at is .None { c.shelf.trim_at = .Some(std.sys.Clock.now() + TRIM_NS) }
+}
+
+/// What was asked is still to do, and all who wait for it hear why.
+priv fn save_failed(
+    mut c: Core,
+    why: str,
+) needs { std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random } {
+    if c.shelf.retry_at is .None {
+        std.os.eprint("bc: cannot save the records, will try again: ${why}\n") ?? ()
+    }
+    c.shelf.retry_at = .Some(std.sys.Clock.now() + RETRY_NS)
+    c.shelf.dirty = true
+    let _ = redo(mut c)
+    pay(mut c, why)
+}
+
+/// What the save on its way has is to do once more. `false` if there is none.
+priv fn redo(mut c: Core) -> bool {
+    let .Some(lost) = c.shelf.batch.take() else { return false }
+    c.shelf.shelved.append_move(lost.shelved)
+    c.shelf.dropped.append_move(lost.dropped)
+    c.shelf.unused.append_move(lost.unused)
+    c.shelf.docs = c.shelf.docs || lost.docs
+    c.shelf.links = c.shelf.links || lost.links
+    true
+}
+
+/// Notes a change that may come often: the first is saved at once, and those right after it together.
+priv fn keep_soon(mut c: Core) {
+    if c.shelf.save_at is .None { c.shelf.save_at = .Some(c.shelf.saved_at + SAVE_GAP_NS) }
+}
+
+/// Keeps what `news` says: another word sooner than the rest.
+priv fn keep_news(mut c: Core, news: [bc.term.News]) needs { std.sys.Clock } {
+    keep_soon(mut c)
+    if !(news.any { one => one is .Turn(_, _) || one is .Status(_, _, true) }) { return }
+    let now = std.sys.Clock.now()
+    let soon = std.num.max(now, c.shelf.word_at.saturating_sub(WORDS_AT_ONCE * WORD_GAP_NS))
+    if c.shelf.save_at is .Some(at) && at > soon {
+        c.shelf.save_at = .Some(soon)
+        c.shelf.word_at = std.num.max(now, c.shelf.word_at) + WORD_GAP_NS
+    }
+}
+
+priv fn wall_ms() -> u64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1000000).to_u64() }

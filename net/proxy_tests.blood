@@ -1,0 +1,127 @@
+namespace bc.net
+
+priv fn proxy(at: str, except: str) -> Option<Proxy> fails { bc.space.Refusal, std.Malformed } {
+    Proxy.read(std.sys.EnvMap.from([("HTTPS_PROXY", at.clone()), ("NO_PROXY", except.clone())])?)?
+}
+
+test "a proxy is read from the environment as other programs read it" {
+    let rows = [
+        ("http://10.0.0.1:3128", "10.0.0.1:3128", ""),
+        ("proxy.example", "proxy.example:80", ""),
+        ("HTTP://ann:pass%40word@proxy.example:8080/", "proxy.example:8080", "ann:pass@word"),
+        ("http://ann:a@b@[fd00::1]:3128", "[fd00::1]:3128", "ann:a@b"),
+        ("http://ann@proxy.example:1", "proxy.example:1", "ann:"),
+    ]
+    for (text, at, login) in rows {
+        let read = proxy(text, "")?
+        assert read is .Some(p) && p.at == at
+        let sent = if read is .Some(p) { p.request("r.example:443") } else { "" }
+        let want = if login == "" { "" } else {
+            "Proxy-Authorization: Basic ${std.enc.base64_str(std.bytes.of_str(login).view_of(), .Standard)}\r\n"
+        }
+        assert sent == "CONNECT r.example:443 HTTP/1.1\r\nHost: r.example:443\r\n${want}\r\n"
+    }
+    assert proxy("", "")? is .None
+}
+
+test "a refused proxy setting is named and never repeated" {
+    for text in [
+        "https://ann:secret@proxy.example:1",
+        "socks5://ann:secret@x:1",
+        "http://ann:secret@",
+        "http://ann:secret@x:0",
+        "http://ann:sec\r\nret@x:1",
+        "http://ann:secret@x:99999",
+    ] {
+        let _ = proxy(text, "") catch {
+            bc.space.Refusal { code, message } => {
+                assert code == "bad_proxy" && !std.text.contains(message, "secret")
+                    && !std.text.contains(message, "ann")
+                    && std.text.contains(message, "HTTPS_PROXY")
+                continue
+            },
+            std.Malformed { at } => fail std.Malformed { at },
+        }
+        assert text == "refused"
+    }
+}
+
+test "some hosts are reached without the proxy" {
+    let read = proxy(
+        "http://p:1",
+        "a.example, .b.example,10.0.0.7,c.example:443,fd00::1,[fd00::2]:7",
+    )?
+    assert read is .Some(_)
+    let Some(p) = read else { return }
+    for at in [
+        "a.example:443",
+        "x.a.example:1",
+        "A.EXAMPLE.:443",
+        "b.example:1",
+        "10.0.0.7:5",
+        "c.example:443",
+        "[fd00::1]:9",
+        "[fd00::2]:7",
+        "localhost:1",
+        "127.0.0.1:443",
+        "[::1]:443",
+    ] {
+        assert !p.serves(at)
+    }
+    for at in [
+        "xa.example:443",
+        "10.0.0.70:5",
+        "c.example:444",
+        "[fd00::2]:8",
+        "other.example:443",
+    ] { assert p.serves(at) }
+    assert proxy("http://p:1", "*")? is .Some(all) && !all.serves("other.example:443")
+}
+
+test "a proxy is never asked for an address of its own computer, however it is written" {
+    let read = proxy("http://p:1", "")?
+    assert read is .Some(_)
+    let Some(p) = read else { return }
+    let asked: Vec<str> = []
+    for at in [
+        "0.0.0.0:1",
+        "[::]:1",
+        "[::1]:1",
+        "[0:0:0:0:0:0:0:1]:1",
+        "[::ffff:127.0.0.1]:1",
+        "[::ffff:7f00:1]:1",
+        "[::ffff:0.0.0.0]:1",
+        "[::127.0.0.1]:1",
+        "[::1%1]:1",
+        "[::1%25lo]:1",
+        "0.1.2.3:1",
+        "127.1:1",
+        "127.0.0.1.:1",
+        "127.9.9.9:1",
+        "0:1",
+        "2130706433:1",
+        "0x7f000001:1",
+        "0x7f.1:1",
+        "0X7F.0.0.1:1",
+        "0177.0.0.1:1",
+        "127.000.000.001:1",
+        "%6cocalhost:1",
+        "LOCALHOST.:1",
+        "a.localhost:1",
+        "224.0.0.1:1",
+        "a/b:1",
+        "a@127.0.0.1:1",
+        "①②⑦.0.0.1:1",
+        "ｌocalhost:1",
+    ] { if p.serves(at) { asked.push(at.clone()) } }
+    assert std.text.join(asked, " ") == ""
+    for at in [
+        "10.0.0.1:1",
+        "[fd00::1]:1",
+        "[::ffff:10.0.0.1]:1",
+        "relay-1.example:443",
+        "127.example:1",
+        "0x7f.example:1",
+        "my_relay:1",
+    ] { assert p.serves(at) }
+}

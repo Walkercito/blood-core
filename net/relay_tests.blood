@@ -1,0 +1,382 @@
+/// A relay between cores that have no direct path.
+namespace bc.net
+
+fn Node.nowhere(mut n: Node, now: u64) needs { bc.native.Quic } {
+    let places: Vec<bc.native.Addr> = []
+    for i in 0..bc.space.MAX_PLACES {
+        places.push(
+            bc.quic.to_native(std.sys.SocketAddr.from_ip(loopback().ip(), (i + 1).to_u16())),
+        )
+    }
+    n.given = move places
+    n.announce(now)
+}
+
+/// The system gives a free UDP port, and another program may have the TCP port of the same number. A directory keeps its
+/// port, so each try has a new one.
+fn World.serve(
+    mut w: World,
+    space: [u8; 32],
+) -> u64 needs { std.sys.Host, bc.native.Quic } fails { bc.space.Refusal } {
+    let dir = w.dir()
+    loop {
+        let node = Node.serve(dir, space, loopback(), w.now, w.wall) catch {
+            why => {
+                if why.code != "port_taken" { fail dbg(why) }
+                dir = "${dir}x"
+                continue
+            },
+        }
+        return w.add(dir, move node)
+    }
+}
+
+fn World.name_relay(
+    mut w: World,
+    i: u64,
+    r: u64,
+) needs { std.sys.Host, bc.native.Quic } fails { bc.space.Refusal } {
+    let port = w.cores[r].node[0].link.port()
+    w.act(i, .Relay { key: w.cores[r].node[0].me, at: "127.0.0.1:$port" })?
+}
+
+fn World.at_relay(w: World, i: u64) -> bool {
+    w.cores[i].node[0].peers.any(|p| p.relay && p.stage == .Up && !p.gone)
+}
+
+/// `a` with a relay that it named, and a member that joined through it. Both say only wrong places for themselves.
+fn World.behind_relay(mut w: World) -> (
+    u64,
+    u64,
+    u64,
+) needs { std.sys.Host, bc.native.Quic } fails { bc.space.Refusal, Lost } {
+    let a = w.found("work", "a")?
+    w.cores[a].node[0].nowhere(w.now)
+    let r = w.serve(w.space(a))?
+    w.name_relay(a, r)?
+    if !w.until(40, |w| w.at_relay(a)) { fail Lost { at: "a at the relay" } }
+    let b = w.join_from(w.invite(a)?, "b")?
+    if !w.until(20, |w| w.told(b, "ready") && w.up(a, b)) {
+        fail Lost { at: "${w.heard(a)} / ${w.heard(b)}" }
+    }
+    (a, r, b)
+}
+
+fn World.join_from(
+    mut w: World,
+    text: str,
+    name: str,
+) -> u64 needs { std.sys.Host, bc.native.Quic } fails { bc.space.Refusal } {
+    let i = w.join(text, name)?
+    w.cores[i].node[0].nowhere(w.now)
+    i
+}
+
+fn World.is_relayed(w: World, from: u64, to: u64) -> bool needs { bc.native.Quic } {
+    let key = w.cores[to].node[0].me
+    let n = w.cores[from].node[0]
+    for p in n.peers {
+        if p.key == key && !p.gone && n.link.peer(p.id) is .Some(x) {
+            return bc.quic.is_relayed(x.1)
+        }
+    }
+    false
+}
+
+test "a core joins through a relay and talks through it" {
+    provide { std.sys.Host, bc.native.Quic } {
+        let w = World.new()?
+        defer w.close()
+        let (a, r, b) = w.behind_relay()?
+        assert w.is_relayed(a, b) && w.is_relayed(b, a)
+        w.pass(65)
+        assert w.up(a, b) && w.is_relayed(a, b)
+        assert w.names(r) == "a b" && w.call(b, a) == "full" && w.call(a, b) == "full"
+        assert w.cores[a].node[0].peers.count(|p| p.level is .Some(_)) == 1
+    }
+}
+
+test "a direct path is asked for only after the relay said from where it sees this core" {
+    provide { std.sys.Host, bc.native.Quic } {
+        let w = World.new()?
+        defer w.close()
+        let (a, _, b) = w.behind_relay()?
+        w.pass(20)
+        let relay = w.cores[b].node[0].peers.find_index(|p| p.relay) ?? 9
+        let peer = w.cores[b].node[0].peers.find_index(|p| !p.relay) ?? 9
+        w.cores[b].node[0].peers[relay].stage = .Greeting
+        w.cores[b].node[0].peers[relay].since = w.now
+        w.cores[b].node[0].peers[peer].ways.at = .Some(w.now)
+        w.pass(3)
+        assert w.cores[a].node[0].peers.all(|p| p.ways.places.is_empty())
+        w.cores[b].node[0].peers[relay].stage = .Up
+        assert w.until(1, |w| w.cores[a].node[0].peers.any(|p| p.ways.places.len() > 0))
+    }
+}
+
+test "a relay is used as soon as it is named" {
+    provide { std.sys.Host, bc.native.Quic } {
+        let w = World.new()?
+        defer w.close()
+        let a = w.found("work", "a")?
+        let r = w.serve(w.space(a))?
+        w.pass(5)
+        w.name_relay(a, r)?
+        assert w.until(2, |w| w.at_relay(a))
+    }
+}
+
+test "a relay that comes back carries its members again" {
+    provide { std.sys.Host, bc.native.Quic } {
+        let w = World.new()?
+        defer w.close()
+        let (a, r, b) = w.behind_relay()?
+        w.pass(15)
+        w.stop(r)?
+        assert w.until(2, |w| w.told(a, "down relay_lost") && w.told(b, "down relay_lost"))
+        assert !w.up(a, b)
+        w.start_relay(r, w.space(a))?
+        assert w.until(60, |w| w.up(a, b))
+        assert w.names(r) == "a b"
+    }
+}
+
+fn World.start_relay(
+    mut w: World,
+    i: u64,
+    space: [u8; 32],
+) needs { std.sys.Host, bc.native.Quic } fails { bc.space.Refusal } {
+    w.cores[i].node.push_linear(
+        Node.serve(w.cores[i].dir, space, loopback(), w.now, w.wall) catch { why => fail dbg(why) },
+    )
+}
+
+fn World.meets_at(w: World, i: u64, r: u64) -> bool {
+    let key = w.cores[r].node[0].me
+    w.cores[i].node[0].peers.any(|p| p.relay && p.key == key && p.stage == .Up && !p.gone)
+}
+
+test "members move to another relay and keep each other" {
+    provide { std.sys.Host, bc.native.Quic } {
+        let w = World.new()?
+        defer w.close()
+        let (a, old, b) = w.behind_relay()?
+        let new = w.serve(w.space(a))?
+        w.name_relay(a, new)?
+        assert w.until(20, |w| w.meets_at(a, new) && w.meets_at(b, new))
+        w.act(a, .Unrelay { key: w.key(old) })?
+        assert w.until(20, |w| !w.meets_at(a, old) && !w.meets_at(b, old) && w.up(a, b))
+        w.stop(old)?
+        w.pass(65)
+        assert w.up(a, b) && w.is_relayed(a, b) && w.names(new) == "a b"
+        assert w.call(a, b) == "full" && w.call(b, a) == "full"
+    }
+}
+
+test "a core that was away while its relay died finds the others at the next one" {
+    provide { std.sys.Host, bc.native.Quic } {
+        let w = World.new()?
+        defer w.close()
+        let (a, first, b) = w.behind_relay()?
+        let second = w.serve(w.space(a))?
+        w.name_relay(a, second)?
+        assert w.until(20, |w| w.meets_at(a, second) && w.meets_at(b, second))
+        w.stop(a)?
+        w.stop(first)?
+        w.pass(30)
+        w.start(a)?
+        w.cores[a].node[0].nowhere(w.now)
+        assert w.until(60, |w| w.up(a, b))
+        assert w.is_relayed(a, b) && w.call(a, b) == "full"
+    }
+}
+
+test "a revoked member loses the relay as well" {
+    provide { std.sys.Host, bc.native.Quic } {
+        let w = World.new()?
+        defer w.close()
+        let (a, r, b) = w.behind_relay()?
+        w.act(a, .Revoke { key: w.cores[b].node[0].me })?
+        assert w.until(3, |w| w.told(b, "down key_revoked"))
+        w.pass(60)
+        assert !w.one_way(a, b)
+            && !w.cores[r].node[0].peers.any(|p| p.key == w.cores[b].node[0].me && !p.gone)
+        assert w.names(r) == "a"
+    }
+}
+
+test "a relay serves only the space that its operator named and takes no part in it" {
+    provide { std.sys.Host, bc.native.Quic } {
+        let w = World.new()?
+        defer w.close()
+        let (a, r, b) = w.behind_relay()?
+        let x = w.found("home", "x")?
+        w.name_relay(x, r)?
+        w.pass(10)
+        assert !w.cores[r].node[0].peers.any(|p| p.key == w.cores[x].node[0].me && p.stage == .Up)
+        assert w.up(a, b)
+        let refused = false
+        w.act(r, .Revoke { key: w.cores[b].node[0].me }) catch {
+            bc.space.Refusal { .. } => { refused = true },
+        }
+        assert refused && w.names(a) == "a b"
+        w.stop(r)?
+        let used = false
+        w.start_relay(r, w.space(x)) catch {
+            bc.space.Refusal { code, .. } => { used = code == "dir_used" },
+        }
+        assert used
+    }
+}
+
+test "an invite that was never made opens nothing at the relay" {
+    provide { std.sys.Host, bc.native.Quic } {
+        let w = World.new()?
+        defer w.close()
+        let (a, r, b) = w.behind_relay()?
+        let text = w.invite(a)?
+        let card = bc.space.read_card(text)?
+        let forged = bc.space.Card {
+            space: card.space,
+            key: card.key,
+            mark: card.mark.clone(),
+            secret: .Some([7u8; 16]),
+            places: card.places.clone(),
+            relays: card.relays.clone(),
+        }
+        let c = w.join_from(forged.text(), "c")?
+        assert w.until(5, |w| w.cores[r].node[0].peers.any(|p| p.knocked))
+        w.pass(20)
+        assert w.heard(c) == "unreachable no_answer"
+        assert w.names(a) == "a b" && w.up(a, b)
+    }
+}
+
+test "two cores leave the relay when a direct path works" {
+    provide { std.sys.Host, bc.native.Quic } {
+        let w = World.new()?
+        defer w.close()
+        let (a, r, b) = w.behind_relay()?
+        assert w.is_relayed(a, b)
+        w.cores[a].node[0].given = []
+        w.pass(301)
+        assert w.up(a, b) && !w.is_relayed(a, b) && !w.is_relayed(b, a)
+        w.stop(r)?
+        w.pass(40)
+        assert w.up(a, b) && !w.told(a, "down relay_lost")
+    }
+}
+
+/// `work` with a relay and `home` without one, linked, and nobody has a direct path.
+fn World.link_behind_relay(mut w: World) -> (
+    u64,
+    u64,
+    u64,
+    u64,
+) needs { std.sys.Host, bc.native.Quic } fails { bc.space.Refusal, Lost } {
+    let (a, r, b) = w.behind_relay()?
+    let x = w.found("home", "x")?
+    w.cores[x].node[0].nowhere(w.now)
+    w.link(a, x, .Talk)?
+    w.link(x, a, .See)?
+    if !w.until(
+        90,
+        |w| w.up(a, x) && w.names(r) == "a b" && w.cores[b].node[0].spaces().len() == 2,
+    ) { fail Lost { at: "${w.heard(a)} / ${w.heard(x)}" } }
+    (a, r, b, x)
+}
+
+test "a member of a linked space comes through the relay" {
+    provide { std.sys.Host, bc.native.Quic } {
+        let w = World.new()?
+        defer w.close()
+        let (_, _, b, x) = w.link_behind_relay()?
+        w.pass(5)
+        assert w.call(x, b) == "talk" && w.is_relayed(x, b)
+        w.pass(100)
+        assert w.call(x, b) == "talk"
+    }
+}
+
+test "members of two spaces do not meet at the relay of a third one" {
+    provide { std.sys.Host, bc.native.Quic } {
+        let w = World.new()?
+        defer w.close()
+        let (a, r, _, x) = w.link_behind_relay()?
+        let z = w.found("club", "z")?
+        w.cores[z].node[0].nowhere(w.now)
+        w.link(a, z, .Talk)?
+        w.link(z, a, .See)?
+        assert w.until(90, |w| w.up(a, z) && w.at_relay(z) && w.at_relay(x))
+        assert w.ask(z, r, w.key(a)) != "not_connected" && w.ask(z, r, w.key(x)) == "not_connected"
+    }
+}
+
+/// Asks the relay for a way to `key` without the checks of an honest core, and says why it failed.
+fn World.ask(
+    mut w: World,
+    i: u64,
+    r: u64,
+    key: bc.key.Key,
+) -> str needs { std.sys.Host, bc.native.Quic } {
+    let relay = w.key(r)
+    w.cores[i].news = []
+    w.cores[i].node[0].tries.push(
+        Try {
+            key,
+            space: w.space(i),
+            places: [],
+            ids: [],
+            next: w.now,
+            vouched: false,
+            asked: true,
+            relay: false,
+            via: [relay],
+            waiting: [],
+            until: w.now + RELAY_TIME,
+            why: "",
+            carry_at: .None,
+        },
+    )
+    let _ = w.until(3, |w| w.cores[i].news.any(|n| n is .Unreachable { .. }))
+    for n in w.cores[i].news { if n is .Unreachable { why, .. } { return why.clone() } }
+    ""
+}
+
+test "a relay with a host name is used once its owner has looked it up" {
+    provide { std.sys.Host, bc.native.Quic } {
+        let w = World.new()?
+        defer w.close()
+        let a = w.found("work", "a")?
+        let r = w.serve(w.space(a))?
+        w.act(a, .Relay { key: w.key(r), at: "relay.test:7000" })?
+        w.pass(40)
+        assert !w.at_relay(a) && w.cores[a].node[0].relay_names() == ["relay.test:7000"]
+        let proxy = Proxy.read(
+            std.sys.EnvMap.from([("HTTPS_PROXY", "http://proxy.test:3128")]),
+        )?
+        w.cores[a].node[0].set_proxy(proxy)
+        assert w.cores[a].node[0].relay_names() == ["relay.test:7000", "proxy.test:3128"]
+        w.cores[a].node[0].set_proxy(.None)
+        w.cores[a].node[0].resolve("relay.test:7000", w.cores[r].node[0].places())
+        assert w.until(2, |w| w.at_relay(a))
+        w.cores[a].node[0].set_proxy(proxy)
+        assert w.cores[a].node[0].relay_names().is_empty()
+    }
+}
+
+test "the relay of a linked space is left when nobody is reached through it" {
+    provide { std.sys.Host, bc.native.Quic } {
+        let w = World.new()?
+        defer w.close()
+        let (a, _, b, x) = w.link_behind_relay()?
+        w.pass(5)
+        assert w.at_relay(x)
+        w.crash(a)?
+        w.crash(b)?
+        w.pass(30)
+        assert w.at_relay(x)
+        assert w.until(400, |w| !w.at_relay(x))
+        assert w.cores[x].node[0].peers.is_empty()
+    }
+}

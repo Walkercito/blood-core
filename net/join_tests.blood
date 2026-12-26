@@ -1,0 +1,205 @@
+namespace bc.net
+
+test "a core joins with an invite, and both sides know each other" {
+    provide { std.sys.Host, bc.native.Quic } {
+        let w = World.new()?
+        defer w.close()
+        w.gather(["b"])?
+        assert w.told(0, "joined b") && w.told(0, "up b") && w.told(1, "up a")
+        assert w.names(0) == "a b" && w.names(1) == "a b"
+    }
+}
+
+test "members that never met find each other, and come back after a restart" {
+    provide { std.sys.Host, bc.native.Quic } {
+        let w = World.new()?
+        defer w.close()
+        w.gather(["b", "c"])?
+        assert w.until(40, |w| w.up(1, 2))
+        let port = w.cores[1].node[0].link.port()
+        w.stop(0)?
+        w.stop(1)?
+        w.crash(2)?
+        w.start(1)?
+        w.start(2)?
+        assert w.until(40, |w| w.up(1, 2))
+        assert w.cores[1].node[0].link.port() == port
+        assert w.names(1) == "a b c" && w.names(2) == "a b c"
+    }
+}
+
+test "an invite that was used, changed or is too old lets nobody in" {
+    provide { std.sys.Host, bc.native.Quic } {
+        let w = World.new()?
+        defer w.close()
+        let a = w.found("work", "a")?
+        let text = w.invite(a)?
+        let b = w.join(text, "b")?
+        assert w.until(10, |w| w.told(b, "ready"))
+        let thief = w.join(text, "c")?
+        assert w.until(10, |w| w.told(thief, "unreachable invite_used"))
+
+        let guessed = bc.space.read_card(w.invite(a)?)?
+        guessed.secret = .Some([7u8; 16])
+        let guesser = w.join(guessed.text(), "d")?
+        assert w.until(10, |w| w.told(guesser, "unreachable invite_unknown"))
+
+        let late = w.invite(a)?
+        w.pass(bc.space.INVITE_LIFE)
+        let slow = w.join(late, "e")?
+        assert w.until(10, |w| w.told(slow, "unreachable invite_unknown"))
+        assert w.names(a) == "a b"
+
+        let end = w.cores[a].node[0].clock() + 60
+        let short = w.cores[a].node[0].invite(bc.space.FULL, end)?
+        w.pass(60)
+        let over = w.join(short, "f")?
+        assert w.until(10, |w| w.told(over, "unreachable invite_unknown"))
+        assert w.names(a) == "a b"
+    }
+}
+
+test "someone else who answers at the address of the inviter gets nothing" {
+    provide { std.sys.Host, bc.native.Quic } {
+        let w = World.new()?
+        defer w.close()
+        let a = w.found("work", "a")?
+        let other = w.found("work", "x")?
+        let card = bc.space.read_card(w.invite(a)?)?
+        card.places = w.cores[other].node[0].places()
+        let b = w.join(card.text(), "b")?
+        assert w.until(10, |w| w.told(b, "unreachable wrong_key"))
+        assert w.cores[other].news.is_empty()
+    }
+}
+
+test "only the core that made the invite can end a join" {
+    provide { std.sys.Host, bc.native.Quic } {
+        let w = World.new()?
+        defer w.close()
+        let a = w.found("work", "a")?
+        let text = w.invite(a)?
+        let card = bc.space.read_card(text)?
+        let b = w.join(text, "b")?
+        let stranger = bc.key.Seed.new().key()
+        let false_ends = [
+            (stranger, CODE_REFUSED, false),
+            (stranger, CODE_REFUSED, true),
+            (card.key, CODE_BROKEN, false),
+        ]
+        for (key, code, relay) in false_ends {
+            let id = bc.quic.Id { slot: 900, tag: 900 }
+            w.cores[b].node[0].greet(
+                id,
+                key,
+                bc.quic.to_native(loopback()),
+                card.space,
+                true,
+                false,
+                true,
+                relay,
+                0,
+                w.now,
+            )
+            w.cores[b].node[0].on(
+                .Closed { id, end: bc.quic.End { by: .Peer, code, reason: "invite_used" } },
+                w.now,
+            )
+            assert w.cores[b].node[0].refused() is .None
+        }
+        assert w.until(10, |w| w.told(b, "ready"))
+    }
+}
+
+test "of two cores with the same invite exactly one gets in"(seed: u64) {
+    provide { std.sys.Host, bc.native.Quic } {
+        let w = World.new()?
+        defer w.close()
+        let a = w.found("work", "a")?
+        let text = w.invite(a)?
+        let b = w.join(text, "b")?
+        for _ in 0..seed { w.turn(MS) }
+        let c = w.join(text, "c")?
+        assert w.until(
+            10,
+            |w| (w.told(b, "ready") || w.told(c, "ready"))
+                && (w.told(b, "unreachable invite_used") || w.told(c, "unreachable invite_used")),
+        )
+        assert w.told(b, "ready") != w.told(c, "ready")
+        assert w.cores[a].node[0].home() is .Some(home) && home.members.len() == 2
+    }
+}
+
+test "a crash after an invite was spent leaves it to the same core only" {
+    provide { std.sys.Host, bc.native.Quic } {
+        let w = World.new()?
+        defer w.close()
+        let a = w.found("work", "a")?
+        let text = w.invite(a)?
+        let log = "${w.cores[a].dir}/log"
+        let before = std.sys.Fs.read_regular_bounded_nofollow(log, MAX_BOOK)?
+        let b = w.join(text, "b")?
+        assert w.until(10, |w| w.told(a, "joined b"))
+        w.crash(a)?
+        w.crash(b)?
+        bc.session.replace_private(log, before.view_of(), .Some(.Stable))?
+        w.start(a)?
+        assert w.names(a) == "a"
+        let thief = w.join(text, "c")?
+        assert w.until(10, |w| w.told(thief, "unreachable invite_used"))
+        let again = Node.join(w.cores[b].dir, text, "b", loopback(), w.now, w.wall) catch {
+            why => fail dbg(why),
+        }
+        w.cores[b].node.push_linear(move again)
+        assert w.until(10, |w| w.told(b, "ready"))
+        assert w.names(a) == "a b" && w.names(b) == "a b"
+    }
+}
+
+test "a name that is taken does not cost the invite" {
+    provide { std.sys.Host, bc.native.Quic } {
+        let w = World.new()?
+        defer w.close()
+        w.gather(["b"])?
+        let text = w.invite(0)?
+        let twin = w.join(text, "b")?
+        assert w.until(10, |w| w.told(twin, "unreachable name_taken"))
+        w.stop(twin)?
+        w.cores[twin].node.push_linear(
+            Node.join(w.cores[twin].dir, text, "c", loopback(), w.now, w.wall) catch {
+                why => fail dbg(why),
+            },
+        )
+        assert w.until(10, |w| w.told(twin, "ready"))
+        assert w.names(0) == "a b c"
+    }
+}
+
+test "a port that someone chose is kept, and a taken one is reported" {
+    provide { std.sys.Host, bc.native.Quic } {
+        let w = World.new()?
+        defer w.close()
+        let a = w.found("work", "a")?
+        let port = w.cores[a].node[0].link.port()
+        let taken = std.sys.SocketAddr.localhost(port)
+        let why = ""
+        try {
+            let node = Node.found(
+                "${w.dir()}x",
+                "work",
+                "b",
+                bc.key.Seed.new().key(),
+                taken,
+                w.now,
+                w.wall,
+            )?
+            node.crash()
+        } catch { bc.space.Refusal { code, .. } => { why = code } }
+        assert why == "port_taken"
+        w.stop(a)?
+        let n = Node.open(w.cores[a].dir, taken, w.now, w.wall) catch { why => fail dbg(why) }
+        let again = n.link.port()
+        n.crash()
+        assert again == port
+    }
+}

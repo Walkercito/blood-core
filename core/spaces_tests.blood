@@ -1,0 +1,357 @@
+namespace bc.core
+
+/// An agent that is there for a second before it says that it is ready, and a second after its first line.
+const AGENT: str = "import sys, time
+def say(text): sys.stdout.write(text); sys.stdout.flush()
+say('up ')
+time.sleep(1)
+say(chr(27) + ']7501;state=idle' + chr(7))
+input()
+say(chr(27) + ']7501;state=working' + chr(7))
+time.sleep(1)"
+
+test "members of a space are machines, and their terminals have an address here" {
+    provide {
+        bc.group.Sys,
+        std.sys.Host,
+        bc.native.Quic,
+        std.os.Libc,
+        pty.PtySys,
+        std.sys.ProcSys,
+        bc.pidfd.Sys,
+        bc.child.Linux,
+    } {
+        let s = Sites.two(bc.space.FULL)?
+        defer Sites.close(move s)
+        let met = s.meet()?
+        assert has(met, "connected")
+        let ran = s.ask(
+            0,
+            "terminal.run",
+            "{\"on\":\"two\",\"name\":\"far\",\"line\":\"echo from-two; cat\"}",
+        )?
+        assert has(ran, "\"address\":\"two/t1\"")
+        assert has(s.ask(0, "terminal.list", "{}")?, "two/t1")
+        assert has(s.ask(1, "terminal.read", "{\"terminal\":\"t1\"}")?, "from-two")
+        assert has(s.ask(0, "terminal.list", "{\"on\":\"two.work\"}")?, "t1")
+    }
+}
+
+test "a member that was put out loses its lines, and its name stays until a person removes it" {
+    provide {
+        bc.group.Sys,
+        std.sys.Host,
+        bc.native.Quic,
+        std.os.Libc,
+        pty.PtySys,
+        std.sys.ProcSys,
+        bc.pidfd.Sys,
+        bc.child.Linux,
+    } {
+        let s = Sites.two(bc.space.FULL)?
+        defer Sites.close(move s)
+        let met = s.meet()?
+        assert has(met, "connected")
+        let key = s.all[1].core.rooms[0].node.me
+        s.all[0].core.rooms[0].node.act(bc.space.Act.Revoke { key }, std.sys.Clock.now())?
+        assert s.until(0, |c| state_of(c, "two") == "unreachable")?
+        assert s.until(0, |c| c.clients.all({ one => one.side == .Local }))?
+        assert has(s.ask(0, "terminal.list", "{\"on\":\"two\"}")?, "no longer in the space")
+        assert has(s.ask(1, "terminal.list", "{\"on\":\"one\"}")?, "\"error\"")
+        assert has(s.ask(0, "machine.rm", "{\"machine\":\"two\"}")?, "\"result\"")
+        assert !s.ask(0, "machine.list", "{}")?.contains("two")
+    }
+}
+
+test "a space whose address is lost or damaged stays closed, and the core works without it" {
+    provide {
+        bc.group.Sys,
+        std.sys.Host,
+        bc.native.Quic,
+        std.os.Libc,
+        pty.PtySys,
+        std.sys.ProcSys,
+        bc.pidfd.Sys,
+        bc.child.Linux,
+    } {
+        let s = Sites.two(bc.space.FULL)?
+        defer Sites.close(move s)
+        let met = s.meet()?
+        assert has(met, "connected")
+        let dir = "${s.home.path()}/two"
+        let bind = "${dir}/spaces/work/${BIND}"
+        let texts: Vec<Option<str>> = [.Some(""), .Some("nowhere"), .Some("127.0.0.1"), .None]
+        for text in texts {
+            Site.close(move s.all.pop_linear()?)
+            std.sys.Fs.remove(bind)?
+            if text is .Some(words) { std.sys.write_text(bind, words)? }
+            s.all.push_linear(Site.open(dir)?)
+            assert s.until(1, |c| c.entered)? && s.all[1].core.rooms.is_empty()
+            assert has(s.ask(1, "terminal.list", "{}")?, "\"result\"")
+            if text is .None { std.sys.write_text(bind, "")? }
+        }
+    }
+}
+
+test "a core that comes back finds its spaces, names and lines again" {
+    provide {
+        bc.group.Sys,
+        std.sys.Host,
+        bc.native.Quic,
+        std.os.Libc,
+        pty.PtySys,
+        std.sys.ProcSys,
+        bc.pidfd.Sys,
+        bc.child.Linux,
+    } {
+        let s = Sites.two(bc.space.FULL)?
+        defer Sites.close(move s)
+        let met = s.meet()?
+        assert has(met, "connected")
+        let dir = "${s.home.path()}/two"
+        Site.close(move s.all.pop_linear()?)
+        s.all.push_linear(Site.open(dir)?)
+        assert has(s.meet()?, "connected")
+        assert s.all[1].core.links.machines.len() == 1
+        assert has(s.ask(1, "terminal.list", "{\"on\":\"one\"}")?, "\"result\"")
+    }
+}
+
+test "the first member with a name gets it, and nobody takes it from a machine that has it" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys } {
+        let dir = std.r#test.TempDir.with_prefix("bc")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let l = load_links(dir.path(), dir.path(), "", [], 1, 0)?
+        defer Links.close(move l)
+        let wanted = [("a", "work"), ("b", "work"), ("c", "work"), ("d", "home")]
+        let names: Vec<str> = []
+        for (key, within) in wanted {
+            let one = box_of(key, within)
+            let name = l.member_name(one) ?? "nobody"
+            names.push(name.clone())
+            l.push(Known { name, member: .Some(one) }, 0)
+        }
+        assert has(
+            std.text.join(names, " "),
+            "box box.work.bbbbbbbbbbbbbbbb box.work.cccccccccccccccc box.home",
+        )
+        assert names[0] == "box" && names[3] == "box.home"
+        assert names[1] == "box.work.bbbbbbbbbbbbbbbb" && names[2] == "box.work.cccccccccccccccc"
+        assert l.at("box") == .Some(0) && l.at("box.work") is .None && l.at("box.home") == .Some(3)
+        assert !good_member_name("t1") && !good_member_name("-x")
+    }
+}
+
+test "a list of machines from before the spaces still loads" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys } {
+        let dir = std.r#test.TempDir.with_prefix("bc")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let old = "{\"id\":\"0123456789abcdef\",\"machines\":[{\"name\":\"box\",\"target\":\"me@box\"}]}"
+        bc.session.replace_private(links_path(dir.path()), std.bytes.of_str(old).view_of(), .None)?
+        let l = load_links(dir.path(), dir.path(), "", [], 1, 0)?
+        defer Links.close(move l)
+        assert l.machines.len() == 1 && l.machines[0].known.dials()
+    }
+}
+
+test "an admin changes the rights of a member, and a change that makes no sense changes nothing" {
+    provide {
+        bc.group.Sys,
+        std.sys.Host,
+        bc.native.Quic,
+        std.os.Libc,
+        pty.PtySys,
+        std.sys.ProcSys,
+        bc.pidfd.Sys,
+        bc.child.Linux,
+    } {
+        let s = Sites.two(bc.space.FULL)?
+        defer Sites.close(move s)
+        let met = s.meet()?
+        assert has(met, "connected")
+        for (params, words) in [
+            ("{\"machine\":\"two\"}", "nothing to change"),
+            ("{\"machine\":\"two\",\"no_expiry\":true,\"extend\":\"7d\"}", "cannot combine"),
+            ("{\"machine\":\"two\",\"outbound\":\"root\"}", "no level of access"),
+            ("{\"machine\":\"two\",\"outbound\":\"none\",\"inbound\":\"none\"}", "both directions"),
+            ("{\"machine\":\"nobody\",\"outbound\":\"see\"}", "machine_unknown"),
+            ("{\"machine\":\"one\",\"admin\":false,\"outbound\":\"see\"}", "in one command"),
+        ] {
+            let before = s.all[0].core.rooms[0].node.rev()
+            assert has(s.ask(0, "machine.access", params)?, words)
+            assert s.all[0].core.rooms[0].node.rev() == before
+        }
+        let nothing = "{\"outbound\":\"none\",\"inbound\":\"none\"}"
+        assert has(s.ask(0, "network.invite.create", nothing)?, "both directions")
+        let _ = s.ask(0, "machine.access", "{\"machine\":\"two\",\"outbound\":\"none\"}")?
+        let left = s.ask(0, "machine.access", "{\"machine\":\"two\",\"inbound\":\"none\"}")?
+        assert has(left, "both directions")
+        let told = s.ask(
+            0,
+            "machine.access",
+            "{\"machine\":\"two\",\"outbound\":\"see\",\"extend\":\"7d\"}",
+        )?
+        assert has(told, "\"outbound\":\"see\"") && has(told, "\"inbound\":\"full\"")
+        assert has(told, "\"expires_at\":")
+        let forever = s.ask(0, "machine.access", "{\"machine\":\"two\",\"no_expiry\":true}")?
+        assert has(forever, "\"expires_at\":null") && has(forever, "\"outbound\":\"see\"")
+        let other = s.ask(1, "machine.access", "{\"machine\":\"one\",\"outbound\":\"see\"}")?
+        assert has(other, "\"kind\":\"denied\"")
+    }
+}
+
+test "machines of a person and members of a space do not take each other's places" {
+    provide {
+        bc.group.Sys,
+        std.sys.Host,
+        bc.native.Quic,
+        std.os.Libc,
+        pty.PtySys,
+        std.sys.ProcSys,
+        bc.pidfd.Sys,
+        bc.child.Linux,
+    } {
+        let s = Sites.two(bc.space.FULL)?
+        defer Sites.close(move s)
+        let now = std.sys.Clock.now()
+        for i in 0..MAX_MACHINES { s.all[0].core.links.push(Known { name: "own$i" }, now) }
+        let met = s.meet()?
+        assert has(met, "connected")
+        for i in 1..MAX_MEMBERS {
+            let place = Place { space: "ff", key: "$i", name: "m$i", within: "far" }
+            s.all[1].core.links.push(Known { name: "m$i", member: .Some(place) }, now)
+        }
+        assert s.all[1].core.links.count(true) == MAX_MEMBERS
+        let add = "{\"via\":\"false\",\"name\":\"mine\"}"
+        assert has(s.ask(0, "machine.add", add)?, "too_many")
+        assert has(s.ask(1, "machine.add", add)?, "mine")
+        assert state_of(s.all[1].core, "mine") != "nobody"
+    }
+}
+
+test "a member without a place reads that the space is full, and gets the next place that is free" {
+    provide {
+        bc.group.Sys,
+        std.sys.Host,
+        bc.native.Quic,
+        std.os.Libc,
+        pty.PtySys,
+        std.sys.ProcSys,
+        bc.pidfd.Sys,
+        bc.child.Linux,
+    } {
+        let s = Sites.two(bc.space.FULL)?
+        defer Sites.close(move s)
+        let _ = s.meet()?
+        let one = s.all[1].core.links.at("one") ?? MAX_MEMBERS
+        forget_machine(mut s.all[1].core, one)
+        for i in 0..MAX_MEMBERS {
+            let place = Place { space: "ff", key: "$i", name: "m$i", within: "far" }
+            s.all[1].core.links.push(
+                Known { name: "m$i", member: .Some(place) },
+                std.sys.Clock.now(),
+            )
+        }
+        let two = s.all[0].core.links.at("two") ?? MAX_MEMBERS
+        give_up(mut s.all[0].core, two, bc.api.refuse("unreachable", "cut"))
+        assert s.until(
+            0,
+            |c| has(std.json.encode(c.links.machines[two].why), "two: the space is full"),
+        )?
+        assert has(s.ask(0, "machine.list", "{}")?, "two: the space is full")
+        assert has(s.ask(1, "machine.rm", "{\"machine\":\"m7\"}")?, "removed")
+        assert has(s.ask(0, "machine.connect", "{\"machine\":\"two\"}")?, "two")
+        assert s.meet()? == "connected"
+    }
+}
+
+test "a core that was put out says why it is offline" {
+    provide {
+        bc.group.Sys,
+        std.sys.Host,
+        bc.native.Quic,
+        std.os.Libc,
+        pty.PtySys,
+        std.sys.ProcSys,
+        bc.pidfd.Sys,
+        bc.child.Linux,
+    } {
+        let s = Sites.two(bc.space.FULL)?
+        defer Sites.close(move s)
+        let met = s.meet()?
+        assert has(met, "connected")
+        assert has(s.ask(0, "network.status", "{}")?, "\"sync_state\":\"connected\"")
+        assert has(s.ask(0, "network.revoke", "{\"machine\":\"two\"}")?, "\"result\"")
+        assert s.until(1, |c| state_of(c, "one") != "connected")?
+        let told = s.ask(1, "network.status", "{}")?
+        assert has(told, "\"sync_state\":\"offline\"") && has(told, "key revoked")
+    }
+}
+
+/// The cores of these tests are bound to 127.0.0.1, so they do use a relay there.
+test "a relay that no member can use is refused, and is named on the log when another core brought it" {
+    provide {
+        bc.group.Sys,
+        std.sys.Host,
+        bc.native.Quic,
+        std.os.Libc,
+        pty.PtySys,
+        std.sys.ProcSys,
+        bc.pidfd.Sys,
+        bc.child.Linux,
+    } {
+        let s = Sites.two(rights(.See, .See))?
+        defer Sites.close(move s)
+        let _ = s.meet()?
+        let key = bc.key.Seed.new().key()
+        let url = std.enc.hex_str(key.raw)
+        let nowhere = "{\"relays\":[{\"url\":\"${url}@0.0.0.0:7000\"}]}"
+        let said = s.ask(0, "network.relays", nowhere)?
+        assert has(said, "invalid_params") && has(said, "no member would use the relay")
+        let good = "{\"relays\":[{\"url\":\"${url}@192.0.2.1:7000\"}]}"
+        assert !has(s.ask(0, "network.relays", good)?, "error")
+        s.all[0].core.rooms[0].node.act(.Relay { key, at: "0.0.0.0:7000" }, std.sys.Clock.now())?
+        assert s.until(1, |c| c.rooms[0].shunned == ["0.0.0.0:7000"])?
+    }
+}
+
+test "a relay with a name is looked up beside the loop, and a lookup that fails changes nothing" {
+    provide {
+        bc.group.Sys,
+        std.sys.Host,
+        bc.native.Quic,
+        std.os.Libc,
+        pty.PtySys,
+        std.sys.ProcSys,
+        bc.pidfd.Sys,
+        bc.child.Linux,
+    } {
+        let s = Sites.two(rights(.See, .See))?
+        defer Sites.close(move s)
+        let _ = s.meet()?
+        for i in 0..6 {
+            let key = bc.key.Seed.new().key()
+            s.all[0].core.rooms[0].node.act(
+                bc.space.Act.Relay { key, at: "r${i}.test:7000" },
+                std.sys.Clock.now(),
+            )?
+        }
+        start_lookups(mut s.all[0].core)?
+        assert lookups(s.all[0].core) == MAX_LOOKUPS
+        start_lookups(mut s.all[0].core)?
+        assert lookups(s.all[0].core) == MAX_LOOKUPS
+        let Some(q) = s.all[0].core.jobs[0].question.clone() else { return }
+        assert q.at.ends_with(".test:7000")
+        hear_lookup(mut s.all[0].core, q, "nothing\n")
+        let soon = s.all[0].core.rooms[0].asked[0].again
+        assert soon <= std.sys.Clock.now() + LOOK_SOON_NS
+        hear_lookup(mut s.all[0].core, q, "127.0.0.1:9\n")
+        assert s.all[0].core.rooms[0].asked[0].again > std.sys.Clock.now() + LOOK_SOON_NS
+        assert s.until(0, |c| lookups(c) == 0)?
+        start_lookups(mut s.all[0].core)?
+        for a in s.all[0].core.rooms[0].asked {
+            assert s.all[0].core.rooms[0].asked.filter(|b| b.at == a.at).len() == 1
+        }
+        hear_lookup(mut s.all[0].core, Question { room: 99, at: "gone:1" }, "127.0.0.1:9\n")
+    }
+}

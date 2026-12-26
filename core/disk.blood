@@ -1,0 +1,471 @@
+namespace bc.core
+
+/// The first word of the process that writes the records. The core has one thread, so a disk that hangs would stop
+/// it; this process hangs instead. It starts with the first save.
+pub const WRITER: str = "write"
+const DISK: std.sys.Token = std.sys.Token { raw: 3 }
+
+/// How long an answer waits for its save.
+const ANSWER_NS: u64 = 10000 * MS
+
+/// What a core asks its writer, in frames. Everything up to `SAVED` is one save; after the first thing that fails,
+/// the rest of it is left out.
+const FOLDER: u8 = 1
+const FILE: u8 = 2
+const PART: u8 = 3
+const PUT: u8 = 4
+const REMOVE: u8 = 5
+const SAVE: u8 = 6
+
+/// What a helper of the core does not end at.
+const ENDS: Vec<std.sys.Signal> = [.Int, .Term, .Hup]
+
+/// The answer to `SAVE`: empty, or why it failed.
+const SAVED: u8 = 7
+
+/// The other side of a core's saves.
+pub linear struct Writer {
+    priv conn: bc.conn.Conn,
+    priv path: str,
+    priv bytes: std.bytes.Bytes,
+    priv why: str,
+}
+
+pub fn Writer.new(move io: std.os.Fd) -> Writer needs { std.sys.Net } {
+    Writer { conn: bc.conn.Conn.new(move io), path: "", bytes: std.bytes.Bytes.new(), why: "" }
+}
+
+pub fn Writer.close(move w: Writer) needs { std.sys.Net } {
+    let Writer { conn, .. } = move w
+    bc.conn.Conn.close(move conn)
+}
+
+/// Writes what has arrived. `false` once the core is gone, and then nothing is left: the end comes after the last
+/// byte that the core sent.
+pub fn Writer.step(mut w: Writer) -> bool needs { std.sys.Net, std.sys.Fs } {
+    let open = w.conn.fill()
+    let rx = std.bytes.Bytes.new()
+    std.mem.swap(mut rx, mut w.conn.rx)
+    let at: u64 = 0
+    let good = try {
+        while bc.frame.next(rx, at)? is .Some(head) {
+            w.obey(head.kind, rx.view_range(head.from, head.to))
+            at = head.to
+        }
+        true
+    } catch { bc.frame.TooLong { .. } => false }
+    rx.consume(at)
+    std.mem.swap(mut rx, mut w.conn.rx)
+    good && w.conn.flush() && open
+}
+
+priv fn Writer.obey(mut w: Writer, kind: u8, payload: [u8]) needs { std.sys.Fs } {
+    if kind == PART { return w.bytes.push_bytes(payload) }
+    if kind == SAVE {
+        let why = std.mem.replace(mut w.why, "")
+        return bc.frame.push(mut w.conn.tx, 0, SAVED, std.bytes.of_str(why).view_of())
+    }
+    let text = std.text.from_utf8_lossy(payload)
+    if kind == FILE { w.path = text.clone() }
+    if w.why.is_empty() {
+        try {
+            if kind == FOLDER && !std.sys.Fs.exists(text)? {
+                std.sys.Fs.create_dir_mode(text, bc.session.PRIVATE)?
+            } else if kind == PUT {
+                bc.session.replace_private(w.path, w.bytes.view_of(), .None)?
+            } else if kind == REMOVE {
+                std.sys.Fs.remove(text) ?? std.sys.Fs.remove_tree(text) ?? ()
+            }
+        } catch { std.sys.IoError { kind, path } => { w.why = "${path}: ${kind}" } }
+    }
+    if kind == PUT { w.bytes = std.bytes.Bytes.new() }
+}
+
+/// Serves the core at the other end of stdin. It also has the lock of the state folder, so no other core reads the
+/// records before the last write of this one is done. A signal to all processes, as at a logout, also comes here,
+/// and the last save comes after it: so only the end of the core ends it.
+pub fn write() needs { std.sys.Net, std.sys.Fs, std.sys.Poll, std.os.Libc, std.sys.Signals } fails { std.sys.IoError } {
+    let unheard = std.sys.Signals.open(ENDS)?
+    defer std.sys.Signals.close(move unheard) ?? ()
+    let w = Writer.new(std.os.from_raw(0))
+    defer Writer.close(move w)
+    let poller = std.sys.Poll.open()?
+    defer std.sys.Poll.close(mut poller) ?? ()
+    let watch = bc.conn.IDLE
+    let events: Vec<std.sys.PollEvent> = []
+    while w.step() {
+        let want = bc.conn.Watch { read: true, write: w.conn.backlog() > 0, hangup: true }
+        bc.conn.watch(mut poller, 0, DISK, mut watch, want)?
+        std.sys.Poll.wait(mut poller, mut events, .None)?
+    }
+}
+
+/// The writer of this core.
+linear struct Disk {
+    conn: bc.conn.Conn,
+    watch: bc.conn.Watch,
+    /// 0 if it is no child of this process.
+    pid: i32,
+}
+
+/// Lets the writer at the other end of `io` do the saves.
+pub fn Core.help(mut c: Core, move io: std.os.Fd, pid: i32) needs { std.sys.Net } {
+    c.disk.push(Disk { conn: bc.conn.Conn.new(move io), watch: bc.conn.IDLE, pid })
+}
+
+priv fn start_writer(
+    mut c: Core,
+) needs { std.os.Libc, std.sys.Net, std.sys.Unix, std.sys.ProcSys } fails { std.sys.IoError } {
+    let (pid, io) = bc.child.writer("bc", [WRITER], [], c.locks) catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, "the process that writes"),
+        _ => ?,
+    }
+    c.help(move io, pid)
+}
+
+/// The locks of this core, which every writer holds too: no other may read what one still writes. `path` is of the
+/// one for the sockets.
+pub fn Core.hold(mut c: Core, move locks: Vec<i32>, path: str, holder: str) {
+    c.locks = move locks
+    c.lock_path = path.clone()
+    c.holders[0].path = holder.clone()
+}
+
+/// Without a wait: a disk that hangs may hold the writer, killed or not.
+priv fn drop_disk(mut c: Core) needs { std.sys.Net, std.sys.Poll, std.sys.ProcSys } {
+    let .Some(d) = c.disk.try_pop() else { return }
+    d.conn.watch(mut c.poller, DISK, mut d.watch, bc.conn.IDLE) ?? ()
+    let Disk { conn, pid, .. } = move d
+    bc.conn.Conn.close(move conn)
+    if pid != 0 {
+        bc.child.end(pid)
+        c.keeper.ending.push(pid)
+    }
+}
+
+/// One save on its way to the disk.
+struct Batch {
+    at: u64,
+    /// How much of the output of each terminal it has, and when its program started.
+    seen: Vec<(u32, u64, u64)>,
+    shelved: Vec<u32>,
+    dropped: Vec<u32>,
+    unused: Vec<str>,
+    docs: bool,
+    links: bool,
+}
+
+/// What happens once a change is on disk, or the disk did not take it.
+enum Then {
+    /// The answer to a request that is done.
+    Say(str),
+    Doc(str, Doc),
+    /// The program of a new terminal starts. What it is told meanwhile waits in `Owed.frames`.
+    Start(Wait),
+    /// The first message of a template is typed.
+    First,
+    /// A lost program starts again.
+    Again(Restart),
+    /// A call goes to another machine, which may then use the terminal with this address.
+    Pass(Call, str),
+    /// The first dial of the machine with this number, so that a slow disk does not let it fail and start again
+    /// before the one who added it has an answer.
+    Dial(u64),
+    /// All programs have ended, and the holder may go.
+    Goodbye,
+}
+
+struct Owed {
+    client: u64 = NOBODY,
+    request: str = "",
+    term: u32 = 0,
+    then: Then,
+    frames: std.bytes.Bytes = std.bytes.Bytes.new(),
+    /// The number of the save that has the change, and until when it waits for that.
+    needed: u64 = 0,
+    by: u64 = 0,
+}
+
+/// The number of the save that has everything up to now.
+priv fn needed(c: Core) -> u64 { c.shelf.sent + if c.shelf.dirty { 1 } else { 0 } }
+
+priv fn owe(mut c: Core, move one: Owed) needs { std.sys.Clock } {
+    c.owed.push(Owed { needed: needed(c), by: std.sys.Clock.now() + ANSWER_NS, ..one })
+}
+
+/// The answer to a request that changed the records, or `.None` if it has to wait for the disk.
+priv fn recorded(mut c: Core, client: u64, request: str, move json: str) -> Option<
+    str,
+> needs { std.sys.Clock } {
+    if c.shelf.written >= needed(c) { return .Some(json) }
+    owe(mut c, Owed { client, request: request.clone(), then: .Say(json) })
+    .None
+}
+
+/// Where the frames for a terminal go: a program that is not started yet gets them later.
+priv fn send_holder(mut c: Core, id: u32, kind: u8, bytes: [u8]) {
+    for n in 0..c.owed.len() {
+        if c.owed[n].term == id && c.owed[n].then is .Start(_) {
+            return bc.frame.push_stream(mut c.owed[n].frames, id, kind, bytes)
+        }
+    }
+    if kind == bc.holder.SPAWN && !c.holders[0].ids.contains(id) { c.holders[0].ids.push(id) }
+    let .Some(h) = holder_of(c, id) else { return }
+    bc.frame.push_stream(mut c.holders[h].conn.tx, id, kind, bytes)
+    if kind == bc.holder.RELEASE { c.holders[h].ids.retain { one => one != id } }
+}
+
+priv fn put_text(mut tx: std.bytes.Bytes, path: str, text: str) {
+    bc.frame.push(mut tx, 0, FILE, std.bytes.of_str(path).view_of())
+    bc.frame.push_stream(mut tx, 0, PART, std.bytes.of_str(text).view_of())
+    bc.frame.push(mut tx, 0, PUT, [])
+}
+
+priv fn ask_disk(mut tx: std.bytes.Bytes, kind: u8, path: str) {
+    bc.frame.push(mut tx, 0, kind, std.bytes.of_str(path).view_of())
+}
+
+/// Pays all that waited for a save that is done, or, with `why`, for one that is not.
+priv fn pay(
+    mut c: Core,
+    why: str,
+) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Random } {
+    let n: u64 = 0
+    while n < c.owed.len() {
+        if why.is_empty() && c.owed[n].needed > c.shelf.written {
+            n += 1
+            continue
+        }
+        let .Some(one) = c.owed.try_remove(n) else { return }
+        pay_one(mut c, move one, why)
+    }
+}
+
+/// Those that waited too long are refused, although the disk may still take it.
+priv fn owed_due(
+    mut c: Core,
+    now: u64,
+) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Random } {
+    let n: u64 = 0
+    while n < c.owed.len() {
+        if c.owed[n].by > now {
+            n += 1
+            continue
+        }
+        let .Some(one) = c.owed.try_remove(n) else { return }
+        c.shelf.dirty = true
+        if one.then is .Doc(_, _) { c.shelf.docs = true }
+        pay_one(mut c, move one, "the disk takes too long")
+    }
+}
+
+priv fn pay_one(
+    mut c: Core,
+    move one: Owed,
+    why: str,
+) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Random } {
+    let Owed { client, request, term, then, frames, .. } = move one
+    let saved = why.is_empty()
+    match move then {
+        .Say(json) => {
+            let line = if saved { result_line(request, json) } else {
+                refusal_line(
+                    request,
+                    bc.api.advise(
+                        "unavailable",
+                        "cannot save the state: ${why}; it may already have completed",
+                        "check the terminal and disk before retrying",
+                    ),
+                )
+            }
+            reply_to(mut c, client, request, line)
+        },
+        .Doc(name, doc) => {
+            if !saved {
+                let refusal = bc.api.refuse("internal", "cannot save the state: ${why}")
+                return reply_to(mut c, client, request, refusal_line(request, refusal))
+            }
+            let version = doc.version
+            c.docs.insert(name.clone(), doc)
+            publish_doc(mut c, "", DocNews { name, version }, false)
+            reply_to(mut c, client, request, result_line(request, "{\"version\":${version}}"))
+        },
+        .Start(wait) => {
+            let at = find(c, term)
+            if saved && at is .Some(i) {
+                if c.terms[i].live() {
+                    c.holders[0].ids.push(term)
+                    c.holders[0].conn.tx.push_bytes(frames.view_of())
+                    c.terms[i].start_by = .Some(std.sys.Clock.now() + c.spawn_ns)
+                }
+                return c.waits.push(wait)
+            }
+            let refusal = bc.api.refuse("unavailable", "cannot save a record of it: ${why}")
+            reply_to(mut c, client, request, refusal_line(request, refusal))
+            if at is .Some(i) && c.terms[i].live() {
+                c.terms[i].first = .None
+                c.terms[i].info.task = .None
+                forget_resume(mut c, i)
+                never_started(
+                    mut c,
+                    i,
+                    bc.api.refuse("spawn_failed", "there is no record of it"),
+                )
+            }
+        },
+        .Dial(number) => {
+            let .Some(m) = c.links.by_number(number) else { return }
+            if c.links.machines[m].retry_at is .None && c.links.machines[m].known.dials() {
+                begin(mut c, m)
+            }
+        },
+        .First => {
+            let .Some(i) = find(c, term) else { return }
+            if c.terms[i].first is .None || c.terms[i].info.task != .Some(bc.term.TASK_TYPING) {
+                return
+            }
+            let now = std.sys.Clock.now()
+            if !saved { c.terms[i].info.task = .Some(bc.term.TASK_WAITING) }
+            c.terms[i].typed_until = if saved { now } else { now + RETRY_NS }
+        },
+        .Again(way) => {
+            let at = find(c, term)
+            if at is .Some(i) && c.terms[i].revive_at == .Some(AFTER_SAVE) {
+                if saved && !c.stopping { return revive(mut c, i, .Some(way)) }
+                if c.terms[i].resume is .Some(r) {
+                    c.terms[i].resume = .Some(
+                        bc.resume.Resume { rearmed: false, launch: .None, ..r.clone() },
+                    )
+                }
+                c.shelf.dirty = true
+                if !c.stopping {
+                    stays_ended(term, "this cannot be recorded")
+                    revive(mut c, i, .None)
+                }
+            }
+            c.shelf.unused.push(way.file)
+        },
+        .Pass(call, address) => {
+            let refusal = if c.links.by_number(call.machine) is .Some(m) {
+                if saved {
+                    try {
+                        pass_on(mut c, m, move call)?
+                        return
+                    } catch { e => e }
+                } else {
+                    let _ = c.links.machines[m].known.rights.remove(address)
+                    bc.api.refuse("unavailable", "cannot save the state: ${why}")
+                }
+            } else { bc.api.refuse("unavailable", "the machine was removed") }
+            reply_to(mut c, client, request, refusal_line(request, refusal))
+        },
+        .Goodbye => { part_with_holders(mut c) },
+    }
+}
+
+/// What the writer says. One that is gone may have done a part of its save; the next one does it again.
+priv fn hear_disk(
+    mut c: Core,
+) needs { std.sys.Net, std.sys.Clock, std.os.Libc, std.sys.Poll, std.sys.Env, std.sys.Fs, std.sys.ProcSys, std.sys.Random } {
+    if c.disk.is_empty() { return }
+    let (open, answers) = answers_of(mut c.disk[0])
+    for why in answers { if why.is_empty() { save_worked(mut c) } else { save_failed(mut c, why) } }
+    if !open { lose_disk(mut c) }
+}
+
+priv fn answers_of(mut d: Disk) -> (bool, Vec<str>) needs { std.sys.Net } {
+    let open = d.conn.fill()
+    let answers: Vec<str> = []
+    let at: u64 = 0
+    try {
+        while bc.frame.next(d.conn.rx, at)? is .Some(head) {
+            answers.push(std.text.from_utf8_lossy(d.conn.rx.view_range(head.from, head.to)))
+            at = head.to
+        }
+    } catch { bc.frame.TooLong { .. } => { open = false } }
+    d.conn.rx.consume(at)
+    (open, answers)
+}
+
+priv fn lose_disk(
+    mut c: Core,
+) needs { std.sys.Poll, std.sys.ProcSys, std.sys.Net, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random } {
+    drop_disk(mut c)
+    if c.shelf.batch is .Some(_) { save_failed(mut c, "the process that writes ended") }
+}
+
+priv fn settle_disk(
+    mut c: Core,
+) needs { std.sys.Net, std.sys.Poll, std.sys.ProcSys, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    if c.disk.is_empty() { return }
+    if !c.disk[0].conn.flush() { return lose_disk(mut c) }
+    let want = bc.conn.Watch { read: true, write: c.disk[0].conn.backlog() > 0, hangup: true }
+    let have = c.disk[0].watch
+    c.disk[0].conn.watch(mut c.poller, DISK, mut have, want)?
+    c.disk[0].watch = have
+}
+
+/// Everything goes to disk once more before this core ends. A disk that hangs gets a moment to answer, or longer to
+/// take all of it; then the writer goes on alone, and the next core waits for that. When the writer ends too early,
+/// another one does it all again.
+pub fn Core.part(
+    mut c: Core,
+) needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Unix, std.sys.ProcSys, std.sys.Net, std.sys.Poll } {
+    if untouched(c) { return }
+    c.config.refresh()
+    let ahead = redo(mut c) && !c.disk.is_empty()
+    let from: u64 = if c.disk.is_empty() || c.disk[0].conn.backlog() == 0 { 0 } else {
+        c.disk[0].conn.tx.len()
+    }
+    try {
+        save(mut c, c.config.last.restore)?
+        leave_shots(mut c)
+        let all = std.bytes.Bytes.new()
+        all.push_bytes(c.disk[0].conn.tx.view_range(from, c.disk[0].conn.tx.len()))
+        let poller = std.sys.Poll.open()?
+        defer std.sys.Poll.close(mut poller) ?? ()
+        if see_off(mut c.disk[0], mut poller, if ahead { 3 } else { 2 })? { return }
+        drop_disk(mut c)
+        start_writer(mut c)?
+        c.disk[0].conn.tx = move all
+        if !see_off(mut c.disk[0], mut poller, 2)? { not_saved("the process that writes ended") }
+    } catch { std.sys.IoError { kind, path } => not_saved("${path}: ${kind}") }
+}
+
+priv fn not_saved(why: str) needs { std.os.Libc } {
+    std.os.eprint("bc: cannot save the records: ${why}\n") ?? ()
+}
+
+/// Waits for `answers` and then for the end of the writer. `false` if that comes first.
+priv fn see_off(
+    mut d: Disk,
+    mut poller: std.sys.Poller,
+    answers: u64,
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc } fails { std.sys.IoError } {
+    let watch = bc.conn.IDLE
+    let events: Vec<std.sys.PollEvent> = []
+    let start = std.sys.Clock.now()
+    let left = answers
+    while d.conn.flush() {
+        let more = d.conn.backlog() > 0
+        let now = std.sys.Clock.now()
+        let by = start + if more { ANSWER_NS } else { LEAVE_NS }
+        if now >= by {
+            if left > 0 {
+                std.os.eprint("bc: the records may not be saved: the disk takes too long\n") ?? ()
+            }
+            return true
+        }
+        let want = bc.conn.Watch { read: true, write: more, hangup: true }
+        d.conn.watch(mut poller, DISK, mut watch, want)?
+        std.sys.Poll.wait(mut poller, mut events, .Some(by - now))?
+        let (open, whys) = answers_of(mut d)
+        for why in whys {
+            left -= std.num.min(left, 1)
+            if !why.is_empty() { not_saved(why) }
+        }
+        if !open { break }
+        if left == 0 { d.conn.finish() }
+    }
+    left == 0
+}

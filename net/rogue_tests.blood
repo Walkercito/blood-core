@@ -1,0 +1,269 @@
+/// Peers that do not follow the rules: they have a key and a link, and send what the test wants.
+namespace bc.net
+
+/// Dials a core, sends `bytes` on the first stream and says why the core closed; empty when it did not within 3 s.
+fn World.provoke(
+    mut w: World,
+    seed: bc.key.Seed,
+    i: u64,
+    bytes: [u8],
+) -> str needs { std.sys.Host, bc.native.Quic } fails { std.sys.IoError, bc.quic.NoTls } {
+    let link = bc.quic.Link.open(seed, loopback())?
+    defer link.shut()
+    let to = w.cores[i].node[0].places()[0]
+    let _ = link.dial(w.cores[i].node[0].me, to, w.now)
+    let sent = 0
+    let on: Option<bc.quic.Id> = .None
+    for _ in 0..3000 {
+        w.turn(MS)
+        link.readable(w.now)
+        link.tick(w.now)
+        while link.next(w.now) is .Some(e) {
+            match e {
+                .Connected { id } => {
+                    let _ = link.start(id)
+                    on = .Some(id)
+                },
+                .Closed { end, .. } => {
+                    return if end.reason.len() > 0 { end.reason.clone() } else {
+                        "code ${end.code}"
+                    }
+                },
+                _ => {},
+            }
+        }
+        if on is .Some(id) && sent < bytes.len() {
+            sent += link.send(id, CONTROL, bytes[sent..bytes.len()]) ?? 0
+        }
+        link.flush(w.now)
+    }
+    ""
+}
+
+fn hello(space: [u8; 32], joining: bool) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    push_frame(mut out, .Hello { version: VERSION, space, joining })
+    out
+}
+
+fn World.space(w: World, i: u64) -> [u8; 32] { w.cores[i].node[0].logs[0].id }
+
+test "a stranger is refused, whatever it says" {
+    provide { std.sys.Host, bc.native.Quic } {
+        let w = World.new()?
+        defer w.close()
+        let a = w.found("work", "a")?
+        let space = w.space(a)
+        let nobody = hello(space, false)
+        push_frame(mut nobody, .Done { space })
+        assert w.provoke(bc.key.Seed.new(), a, nobody.view_of())? == "not_member"
+        assert w.provoke(bc.key.Seed.new(), a, hello([9u8; 32], false).view_of())? == "not_linked"
+        let twice = hello(space, true)
+        push_frame(mut twice, .Hello { version: VERSION, space, joining: true })
+        assert w.provoke(bc.key.Seed.new(), a, twice.view_of())? == "protocol"
+        let early = std.bytes.Bytes.new()
+        push_frame(mut early, .Join { secret: [1u8; 16], name: "z" })
+        assert w.provoke(bc.key.Seed.new(), a, early.view_of())? == "protocol"
+        let leave = hello(space, true)
+        push_frame(mut leave, .Leave)
+        assert w.provoke(bc.key.Seed.new(), a, leave.view_of())? == "protocol"
+        assert w.provoke(bc.key.Seed.new(), a, [255u8, 255, 5, 1])? == "protocol"
+        assert w.names(a) == "a" && w.cores[a].node[0].peers.is_empty()
+    }
+}
+
+test "random frames change nothing and stop nobody"(seed: u64) {
+    provide { std.sys.Host, bc.native.Quic } {
+        let w = World.new()?
+        defer w.close()
+        w.gather(["b"])?
+        let heads = w.cores[0].node[0].logs[0].mark().heads
+        let dice = std.rand.seeded(seed)
+        for _ in 0..12 {
+            let bytes = if dice.below(4) == 0 { std.bytes.Bytes.new() } else {
+                hello(w.space(0), dice.below(2) == 0)
+            }
+            for _ in 0..dice.below(6) {
+                let len = dice.below(120)
+                bytes.push_u16_be(len.to_u16())
+                bytes.push_byte(dice.below(10).to_u8())
+                for _ in 0..len { bytes.push_byte(dice.below(256).to_u8()) }
+            }
+            let at = bytes.len()
+            if at > 40 && dice.below(2) == 0 { bytes.set(dice.below(at), dice.below(256).to_u8()) }
+            let _ = w.provoke(bc.key.Seed.new(), 0, bytes.view_of())?
+        }
+        assert w.cores[0].node[0].logs[0].mark().heads == heads
+        assert w.up(0, 1)
+    }
+}
+
+test "a revoked admin cannot bring in a new key or fill the log" {
+    provide { std.sys.Host, bc.native.Quic } {
+        let w = World.new()?
+        defer w.close()
+        w.gather(["b"])?
+        w.act(0, .Admin { key: w.key(1) })?
+        assert w.until(
+            10,
+            |w| w.cores[1].node[0].home() is .Some(home) && home.member(w.key(1)) is .Some(m)
+                && m.admin,
+        )
+        let fresh = bc.key.Seed.new()
+        let bad = w.cores[1].node[0].seed
+        let hidden = w.cores[1].node[0].logs[0].log[0].clone()
+        hidden.write(
+            bad,
+            .Add { key: fresh.key(), name: "z", rights: bc.space.FULL, until: bc.space.NEVER },
+        )?
+        w.act(0, .Revoke { key: w.key(1) })?
+        w.turn(MS)
+        let heads = w.cores[0].node[0].logs[0].mark().heads
+        let space = w.space(0)
+        let said = hello(space, false)
+        for index in hidden.missing([]) { push_entry(mut said, space, hidden.raw(index)) }
+        push_frame(mut said, .Done { space })
+        assert w.provoke(fresh, 0, said.view_of())? == "not_member"
+        assert w.provoke(bad, 0, said.view_of())? == "key_revoked"
+        assert w.cores[0].node[0].logs[0].mark().heads == heads
+    }
+}
+
+test "a member that hides a part of the log is found out, and an entry that was changed ends its connection" {
+    provide { std.sys.Host, bc.native.Quic } {
+        let w = World.new()?
+        defer w.close()
+        w.gather(["b"])?
+        let space = w.space(0)
+        let b = w.cores[1].node[0].seed
+        w.stop(1)?
+        let hides = hello(space, false)
+        push_frame(
+            mut hides,
+            .Heads { space, mark: bc.space.Mark { rank: bc.space.UNBROKEN, heads: [[7u8; 32]] } },
+        )
+        push_frame(mut hides, .Done { space })
+        assert w.provoke(b, 0, hides.view_of())? == "log_incomplete"
+        let changed = hello(space, false)
+        let raw = w.cores[0].node[0].logs[0].log[0].raw(1)
+        let copy = std.bytes.Bytes.new()
+        copy.push_bytes(raw)
+        copy.set(120, copy.byte(120) ^ 1)
+        push_entry(mut changed, space, copy.view_of())
+        assert w.provoke(b, 0, changed.view_of())? == "protocol"
+        assert w.names(0) == "a b"
+    }
+}
+
+test "a core that was kept from a revocation learns it from the next honest member" {
+    provide { std.sys.Host, bc.native.Quic } {
+        let w = World.new()?
+        defer w.close()
+        w.gather(["b", "c"])?
+        assert w.until(40, |w| w.up(1, 2))
+        w.stop(1)?
+        w.act(0, .Revoke { key: w.key(2) })?
+        w.pass(1)
+        w.stop(0)?
+        w.start(1)?
+        assert w.until(70, |w| w.up(1, 2))
+        w.start(0)?
+        assert w.until(70, |w| !w.one_way(1, 2) && w.up(0, 1))
+        assert w.names(1) == "a b"
+    }
+}
+
+/// Opens `dials` connections with one key, says nothing on them for `seconds`, and counts why the core closed them.
+fn World.crowd(mut w: World, seed: bc.key.Seed, i: u64, dials: u64, seconds: u64) -> std.Map<
+    str,
+    u64,
+> needs { std.sys.Host, bc.native.Quic } fails { std.sys.IoError, bc.quic.NoTls } {
+    let link = bc.quic.Link.open(seed, loopback())?
+    defer link.shut()
+    let to = w.cores[i].node[0].places()[0]
+    let ends: std.Map<str, u64> = std.Map.new()
+    let dialed: u64 = 0
+    for t in 0..seconds * 100 {
+        if t % 50 == 0 && dialed < dials {
+            let _ = link.dial(w.cores[i].node[0].me, to, w.now)
+            dialed += 1
+        }
+        w.turn(10 * MS)
+        link.readable(w.now)
+        link.tick(w.now)
+        while link.next(w.now) is .Some(e) {
+            if e is .Closed { end, .. } {
+                ends.insert(end.reason.clone(), (ends.lookup(end.reason) ?? 0) + 1)
+            }
+        }
+        link.flush(w.now)
+    }
+    ends
+}
+
+test "one key holds four connections and a silent one ends, also when it is a member" {
+    provide { std.sys.Host, bc.native.Quic } {
+        let w = World.new()?
+        defer w.close()
+        let a = w.found("work", "a")?
+        let b = w.join(w.invite(a)?, "b")?
+        assert w.until(10, |w| w.up(a, b) && w.told(b, "ready"))
+        let member = bc.key.Seed.load("${w.cores[b].dir}/key")?
+        w.crash(b)?
+        w.pass(60)
+        let early = w.crowd(member, a, 6, 5)?
+        assert early.len() == 1 && early.lookup("busy") == .Some(2)
+        w.pass(60)
+        assert w.crowd(member, a, 1, 22)?.lookup("slow") == .Some(1)
+    }
+}
+
+test "a member that leaves the protocol is cut off" {
+    provide { std.sys.Host, bc.native.Quic } {
+        let w = World.new()?
+        defer w.close()
+        let a = w.found("work", "a")?
+        let b = w.join(w.invite(a)?, "b")?
+        assert w.until(10, |w| w.up(a, b) && w.told(b, "ready"))
+        let space = w.space(a)
+        let member = bc.key.Seed.load("${w.cores[b].dir}/key")?
+        w.crash(b)?
+        w.pass(60)
+        let greedy = hello(space, false)
+        for _ in 0..2 {
+            push_frame(
+                mut greedy,
+                .Heads { space, mark: bc.space.Mark { rank: bc.space.UNBROKEN, heads: [] } },
+            )
+        }
+        assert w.provoke(member, a, greedy.view_of())? == "protocol"
+        let lost = hello(space, false)
+        push_frame(mut lost, .Open { key: member.key() })
+        assert w.provoke(member, a, lost.view_of())? == "protocol"
+    }
+}
+
+test "a stranger cannot make a core check entries without end or join by way of a linked space" {
+    provide { std.sys.Host, bc.native.Quic } {
+        let w = World.new()?
+        defer w.close()
+        let a = w.found("work", "a")?
+        let x = w.found("home", "x")?
+        w.link(a, x, .Talk)?
+        w.link(x, a, .See)?
+        assert w.until(90, |w| w.up(a, x) && w.cores[a].node[0].spaces().len() == 2)
+        w.pass(5)
+        let long = hello(w.space(a), false)
+        let ahead = w.cores[a].node[0].logs[0].log[0].clone()
+        for name in ["one", "two"] {
+            ahead.append(w.cores[a].node[0].seed, .Rename { key: w.key(a), name: name.clone() })?
+        }
+        for _ in 0..=MAX_PROOF { push_entry(mut long, w.space(a), ahead.raw(ahead.len() - 1)) }
+        assert w.provoke(bc.key.Seed.new(), a, long.view_of())? == "too_far_behind"
+        let card = bc.space.read_card(w.invite(a)?)?
+        let aside = hello(w.space(x), true)
+        push_frame(mut aside, .Join { secret: card.secret ?? [0u8; 16], name: "z" })
+        assert w.provoke(bc.key.Seed.new(), a, aside.view_of())? == "protocol"
+        assert w.names(a) == "a"
+    }
+}

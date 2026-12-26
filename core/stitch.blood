@@ -1,0 +1,555 @@
+namespace bc.stitch
+
+/// Rows of two pages that must agree before they count as the same view, in percent: a timer may change.
+const SIMILAR: u64 = 70
+
+/// Rows that must agree at a distance before it counts as how far a page scrolled, in percent.
+const ALIGNED: u64 = 30
+
+/// A scrollbar has at least this many rows, so a lone box edge is none.
+const BAR_ROWS: u64 = 3
+
+/// Wheel steps sent at once.
+const NOTCHES: u64 = 3
+
+/// Silence that ends a redraw.
+const SETTLE_NS: u64 = 10000000
+
+/// How long a step may take to show, until the program proves slower.
+const STEP_NS: u64 = 120000000
+
+/// The longest such time, and the silence after which no wheel step is still waiting.
+const SLOWEST_NS: u64 = 1000000000
+
+/// How long a screen may go on moving before its history is given up, on the way up all steps together. Also how long
+/// the silence is waited for: a program that prints all the time has done its wheel steps by then.
+const RESTLESS_NS: u64 = 2000000000
+
+/// The longest way up.
+const READ_NS: u64 = 15000000000
+
+/// The least time for the way back, because leaving a view scrolled is worse than a late answer.
+const RETURN_NS: u64 = 5000000000
+
+/// Why a read is not complete.
+pub const GAP: str = "gap"
+pub const UNALIGNED: str = "unaligned"
+pub const UNMOVED: str = "unmoved"
+pub const TIMEOUT: str = "timeout"
+
+/// What the last column of a row shows, which is where programs draw a scrollbar.
+@derive(Copy, Eq)
+pub enum Edge { Plain, Track, Thumb, Corner }
+
+pub fn Edge.of(codepoint: u32) -> Edge {
+    match codepoint {
+        0x2502 => .Track,
+        0x2503 | 0x2588 => .Thumb,
+        0x2510 | 0x2518 | 0x2524 | 0x256e | 0x256f => .Corner,
+        _ => .Plain,
+    }
+}
+
+/// A row without its trailing blanks.
+pub struct Row { text: str, edge: Edge }
+
+/// A screen, from the top. `ids` are its rows without the scrollbar, which moves although the text does not.
+pub struct Page { rows: Vec<Row>, ids: Vec<str>, bar: bool }
+
+pub fn Page.of(move rows: Vec<Row>) -> Page {
+    let track: u64 = 0
+    let thumb: u64 = 0
+    for r in rows {
+        if r.edge == .Track { track += 1 }
+        if r.edge == .Thumb { thumb += 1 }
+    }
+    let bar = track > 0 && thumb > 0 && track + thumb >= BAR_ROWS
+    let ids: Vec<str> = []
+    for r in rows {
+        let drawn = bar && (r.edge == .Track || r.edge == .Thumb)
+        ids.push(if drawn { without_last(r.text) } else { r.text.clone() })
+    }
+    Page { rows, ids, bar }
+}
+
+/// All edges are three bytes long.
+priv fn without_last(text: str) -> str { std.text.trim_end(text[0..text.len() - 3]) }
+
+/// Whether its scrollbar shows that there is more above. A box corner ends the bar; rows that something
+/// covers do not.
+pub fn Page.is_down(p: Page) -> bool {
+    if !p.bar { return false }
+    let thumb: u64 = 0
+    while p.rows[thumb].edge != .Thumb { thumb += 1 }
+    while thumb > 0 {
+        thumb -= 1
+        if p.rows[thumb].edge == .Corner { return false }
+        if p.rows[thumb].edge == .Track { return true }
+    }
+    false
+}
+
+pub fn Page.mostly_blank(p: Page) -> bool {
+    let text: u64 = 0
+    for id in p.ids { if id != "" { text += 1 } }
+    text * 2 < p.ids.len()
+}
+
+/// Whether both show the same place. Inside a picture only the scrollbar tells two places apart.
+pub fn Page.similar(a: Page, b: Page) -> bool {
+    if a.ids.len() != b.ids.len() { return false }
+    let blank = a.bar && b.bar && a.mostly_blank()
+    let pairs: u64 = 0
+    let same: u64 = 0
+    for i in 0..a.ids.len() {
+        if blank && a.rows[i].edge != b.rows[i].edge { return false }
+        if a.ids[i] == "" && b.ids[i] == "" { continue }
+        pairs += 1
+        if a.ids[i] == b.ids[i] { same += 1 }
+    }
+    same * 100 >= pairs * SIMILAR
+}
+
+/// How the page after a scroll up joins the history, which starts with the page before.
+@derive(Copy)
+pub enum Merge {
+    Unchanged,
+    /// Nothing says how far it moved.
+    Unaligned,
+    /// The first `to` rows of the page take the place of the first `at` of the history.
+    Advanced { at: u64, to: u64 },
+    /// Text left the screen and only blank rows came: a blank stretch higher than the screen begins.
+    Blank,
+    /// Text came back above such a stretch: `from..to` of the page and one blank row, whatever the height
+    /// was, take the place of `from..first` of the history.
+    Beyond { from: u64, to: u64, first: u64 },
+}
+
+/// `history` starts with the rows of `before`, but may still show what a pinned header hid.
+pub fn merge(history: Page, before: Page, next: Page) -> Merge {
+    if before.ids.len() != next.ids.len() { return .Unaligned }
+    if before.ids == next.ids { return .Unchanged }
+    if aligned(before, next) is .Some((shift, anchor)) {
+        for at in 0..history.ids.len() {
+            if history.ids[at] == before.ids[anchor] || history.ids[at] == before.rows[anchor].text {
+                return .Advanced { at, to: anchor + shift }
+            }
+        }
+        return .Unaligned
+    }
+    if across(before, next) is .Some(m) { return m }
+    if before.similar(next) { .Unchanged } else { .Unaligned }
+}
+
+/// How many rows down the text of `before` is in `next`, and the first row that proves it: one that each
+/// page has once. Two possible distances prove none.
+priv fn aligned(before: Page, next: Page) -> Option<(u64, u64)> {
+    let numbers = std.Map<str, u64>.new()
+    let old = numbered(before.ids, mut numbers)
+    let new = numbered(next.ids, mut numbers)
+    let in_old = counted(old, numbers.len())
+    let in_new = counted(new, numbers.len())
+    let found: Option<(u64, u64)> = .None
+    for shift in 1..old.len() {
+        let pairs: u64 = 0
+        let same: u64 = 0
+        let anchor: Option<u64> = .None
+        for i in 0..old.len() - shift {
+            let (a, b) = (old[i], new[i + shift])
+            if a == 0 || b == 0 { continue }
+            pairs += 1
+            if a != b { continue }
+            same += 1
+            if anchor is .None && in_old[a] == 1 && in_new[a] == 1 { anchor = .Some(i) }
+        }
+        let .Some(at) = anchor else { continue }
+        if same * 100 < pairs * ALIGNED { continue }
+        if found is .Some(_) { return .None }
+        found = .Some((shift, at))
+    }
+    found
+}
+
+/// Rows as numbers, equal for equal text and 0 for a blank one, because each is compared with all others.
+priv fn numbered(ids: Vec<str>, mut numbers: std.Map<str, u64>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for id in ids {
+        if id == "" {
+            out.push(0)
+            continue
+        }
+        let n = numbers.get_cloned(id) ?? numbers.len() + 1
+        numbers.insert(id.clone(), n)
+        out.push(n)
+    }
+    out
+}
+
+priv fn counted(rows: Vec<u64>, highest: u64) -> Vec<u64> {
+    let counts: Vec<u64> = []
+    for _ in 0..highest + 1 { counts.push(0) }
+    for n in rows { counts[n] += 1 }
+    counts
+}
+
+/// Whether a blank stretch too high to align across lies between the pages. A few rows, such as a timer, may
+/// change at the same time. A page that lost its text must be mostly blank, or only a pinned row went.
+priv fn across(before: Page, next: Page) -> Option<Merge> {
+    let left: Vec<u64> = []
+    let came: Vec<u64> = []
+    let redrawn: Vec<u64> = []
+    for i in 0..next.ids.len() {
+        let (was, is_now) = (before.ids[i] != "", next.ids[i] != "")
+        if was && !is_now { left.push(i) }
+        if !was && is_now { came.push(i) }
+        if was && is_now && before.ids[i] != next.ids[i] { redrawn.push(i) }
+    }
+    if left.len() + came.len() == 0 { return .None }
+    if left.len() > 0 && !next.mostly_blank() { return .None }
+    if came.len() == 0 {
+        return if redrawn.len() <= left.len() { .Some(.Blank) } else { .None }
+    }
+    let (first, last) = (came[0], came[came.len() - 1])
+    if !before.mostly_blank() || (left.len() > 0 && last >= left[0]) { return .None }
+    let others: u64 = 0
+    for i in redrawn { if i > first { others += 1 } }
+    if others > left.len() + came.len() { return .None }
+    let from = if redrawn.len() > 0 && redrawn[0] < first { redrawn[0] } else { first }
+    .Some(.Beyond { from, to: last + 1, first })
+}
+
+/// What a finished read knows. The rows go from the bottom up, so older ones are added at the end.
+pub struct Capture {
+    rows: Vec<Row>,
+    screen: u64,
+    /// It holds everything there is.
+    top: bool,
+    /// How many rows are sure to have none missing between them.
+    exact: u64,
+    stopped: Option<str>,
+}
+
+pub struct Answer { text: str, complete: bool, why: Option<str> }
+
+pub fn Capture.covers(c: Capture, lines: u64) -> bool {
+    c.top || c.rows.len() - c.screen >= lines
+}
+
+/// The screen and up to `lines` rows above it.
+pub fn Capture.answer(c: Capture, lines: u64) -> Answer {
+    let keep = std.num.min(lines, c.rows.len() - c.screen) + c.screen
+    let text: Vec<str> = []
+    for i in 0..keep { text.push(c.rows[keep - 1 - i].text.clone()) }
+    let why: Option<str> = .None
+    if !c.covers(lines) { why = c.stopped.clone() } else if keep > c.exact {
+        why = .Some(GAP.clone())
+    } else if c.rows.len() == c.screen { why = .Some(UNMOVED.clone()) }
+    Answer {
+        text: std.text.trim_end(std.text.join(text, "\n")),
+        complete: c.covers(lines) && why is .None,
+        why,
+    }
+}
+
+@derive(Copy, Eq)
+priv enum Phase {
+    /// The screen still moves.
+    Settling,
+    /// One step down: a view that moves was scrolled by a person, and where it belongs is unknown.
+    Probing,
+    /// The same after a call off: it only finds out whether that step is to be undone.
+    Checking,
+    Climbing,
+    /// It looks like the top; a slow program may still have steps to draw.
+    Topping,
+    Returning,
+    /// It looks like the start again.
+    Resting,
+    /// The last steps are sent, and there will be no answer.
+    Leaving,
+}
+
+/// What to do for the read.
+pub enum Act {
+    Wait,
+    Wheel { up: bool, notches: u64 },
+    /// The program shows again what it showed before. Without a capture, only its screen can be read.
+    Done(Option<Capture>),
+}
+
+/// Reads what a full-screen program keeps above its screen: it scrolls up, joins the pages and scrolls back.
+/// It never blocks: tell it when output came, and call `look` when `due`.
+pub struct Reader {
+    lines: u64,
+    priv phase: Phase,
+    /// When the way up began.
+    priv began: u64,
+    /// When the last step began.
+    priv since: u64,
+    priv deadline: u64,
+    /// How long this program may take for a step.
+    priv pace: u64,
+    priv heard_at: u64,
+    /// The time of the steps up that no silence ended.
+    priv restless: u64,
+    /// It printed since the last look, or since the last step up.
+    priv printed: bool,
+    priv redrew: bool,
+    priv initial: Page,
+    priv previous: Page,
+    /// From the bottom up.
+    priv rows: Vec<Row>,
+    priv climbed: u64,
+    priv still: bool,
+    /// Steps made inside a blank stretch, where all pages look the same.
+    priv blank: Option<u64>,
+    priv exact: Option<u64>,
+    priv top: bool,
+    priv stopped: Option<str>,
+    /// Someone wants the terminal, so only the way back counts.
+    priv called_off: bool,
+    /// Its size changed, so no page can prove where it is.
+    priv lost: bool,
+}
+
+pub fn Reader.new(lines: u64, now: u64, heard_at: u64) -> Reader {
+    Reader {
+        lines,
+        phase: .Settling,
+        began: now,
+        since: now,
+        deadline: now + RESTLESS_NS,
+        pace: STEP_NS,
+        heard_at,
+        restless: 0,
+        printed: true,
+        redrew: false,
+        initial: Page.of([]),
+        previous: Page.of([]),
+        rows: [],
+        climbed: 0,
+        still: false,
+        blank: .None,
+        exact: .None,
+        top: false,
+        stopped: .None,
+        called_off: false,
+        lost: false,
+    }
+}
+
+/// The program printed something.
+pub fn Reader.heard(mut r: Reader, now: u64) {
+    if !r.printed && r.phase != .Settling {
+        r.pace = std.num.min(std.num.max(r.pace, 3 * (now - r.since)), SLOWEST_NS)
+    }
+    r.printed = true
+    r.redrew = true
+    r.heard_at = now
+}
+
+pub fn Reader.call_off(mut r: Reader) { r.called_off = true }
+
+pub fn Reader.resized(mut r: Reader) { r.lost = true }
+
+/// Whether it reads on, so that a call off would still change something.
+priv fn Reader.reading(r: Reader) -> bool {
+    match r.phase { .Settling | .Probing | .Climbing | .Topping => true, _ => false }
+}
+
+/// When to look at the screen next. `drawing` while the program holds back an unfinished frame.
+pub fn Reader.due(r: Reader, drawing: bool) -> u64 {
+    if r.lost && r.phase != .Leaving { return 0 }
+    if r.called_off && r.reading() { return 0 }
+    let at = match r.phase {
+        .Topping | .Resting | .Leaving => std.num.min(
+            std.num.max(r.since, r.heard_at) + SLOWEST_NS,
+            r.since + RESTLESS_NS,
+        ),
+        .Settling => if drawing { r.deadline } else { r.heard_at + SETTLE_NS },
+        _ => if !r.printed { r.since + r.pace } else if drawing { r.since + RESTLESS_NS } else {
+            std.num.min(r.heard_at + SETTLE_NS, r.since + 2 * r.pace)
+        },
+    }
+    std.num.min(at, r.deadline)
+}
+
+/// The next thing to do, now that it is `due` and the screen shows `page`.
+pub fn Reader.look(mut r: Reader, now: u64, move page: Page) -> Act {
+    let late = now >= r.deadline
+    if r.lost && r.phase != .Leaving { return r.leave(now, page.ids.len()) }
+    if late || (r.called_off && r.reading()) { return r.halt(now) }
+    let over = now >= r.since + r.pace
+    match r.phase {
+        .Settling => {
+            for i in 0..page.rows.len() {
+                r.rows.push(page.rows[page.rows.len() - 1 - i].clone())
+            }
+            r.previous = page.clone()
+            r.initial = page
+            r.phase = .Probing
+            r.wheel(now, false, 1)
+        },
+        .Probing | .Checking => {
+            if !over { return r.wait() }
+            if !page.similar(r.initial) {
+                r.phase = .Leaving
+                r.deadline = now + 2 * SLOWEST_NS
+                return r.wheel(now, true, 1)
+            }
+            if r.phase == .Checking { .Done(.None) } else { r.climb(now) }
+        },
+        .Climbing | .Topping => r.join(now, page, over),
+        .Returning => {
+            if page.similar(r.initial) {
+                r.phase = .Resting
+            } else if over { return r.wheel(now, false, std.num.max(page.ids.len() / 2, 1)) }
+            r.since = now
+            r.wait()
+        },
+        .Resting => {
+            if page.similar(r.initial) { return .Done(r.capture()) }
+            r.phase = .Returning
+            r.since = now
+            r.wait()
+        },
+        .Leaving => .Done(.None),
+    }
+}
+
+priv fn Reader.wait(mut r: Reader) -> Act {
+    r.printed = false
+    .Wait
+}
+
+priv fn Reader.wheel(mut r: Reader, now: u64, up: bool, notches: u64) -> Act {
+    r.since = now
+    r.printed = false
+    r.redrew = false
+    .Wheel { up, notches }
+}
+
+/// Time is up, or someone else wants the terminal.
+priv fn Reader.halt(mut r: Reader, now: u64) -> Act {
+    match r.phase {
+        .Probing => {
+            r.phase = .Checking
+            r.deadline = now + 2 * SLOWEST_NS
+            .Wait
+        },
+        .Climbing | .Topping => {
+            if r.called_off { r.rows.clear() }
+            r.turn_back(now, .Some(TIMEOUT))
+        },
+        _ => .Done(.None),
+    }
+}
+
+/// It was at its end when the read began, so scrolling down far enough is right for each size.
+priv fn Reader.leave(mut r: Reader, now: u64, rows: u64) -> Act {
+    if r.climbed == 0 { return .Done(.None) }
+    r.phase = .Leaving
+    r.deadline = now + 2 * SLOWEST_NS
+    r.wheel(now, false, r.climbed + rows)
+}
+
+priv fn Reader.climb(mut r: Reader, now: u64) -> Act {
+    if r.climbed == 0 {
+        r.began = now
+        r.deadline = now + READ_NS
+    } else if now >= r.since + 2 * r.pace { r.restless += now - r.since }
+    if r.restless > RESTLESS_NS { return r.turn_back(now, .Some(TIMEOUT)) }
+    if r.rows.len() >= r.lines + r.initial.ids.len() { return r.turn_back(now, .None) }
+    r.phase = .Climbing
+    r.climbed += NOTCHES
+    r.wheel(now, true, NOTCHES)
+}
+
+priv fn Reader.turn_back(mut r: Reader, now: u64, move why: Option<str>) -> Act {
+    r.stopped = why
+    r.phase = .Returning
+    r.deadline = now + std.num.max(RETURN_NS, now - r.began + SLOWEST_NS)
+    r.wheel(now, false, r.climbed)
+}
+
+/// Adds what the page shows above the last one. A page that comes before the step is `over` may be half
+/// drawn, so only a clear scroll counts then.
+priv fn Reader.join(mut r: Reader, now: u64, move page: Page, over: bool) -> Act {
+    let height = page.ids.len()
+    let how = merge(r.head(height), r.previous, page)
+    let topping = r.phase == .Topping
+    match how {
+        .Advanced { .. } => {},
+        _ if !over && !topping => return r.wait(),
+        .Blank | .Beyond { .. } => {},
+        .Unchanged if topping && !page.is_down() => {
+            r.top = true
+            return r.turn_back(now, .None)
+        },
+        .Unchanged | .Unaligned => {
+            if topping { return r.turn_back(now, .Some(UNALIGNED)) }
+            if r.blank is .Some(_) || (page.is_down() && page.mostly_blank()) {
+                let steps = (r.blank ?? 0) + 1
+                if !r.redrew || steps > height { return r.turn_back(now, .Some(GAP)) }
+                r.blank = .Some(steps)
+                return r.climb(now)
+            }
+            if how is .Unaligned { return r.turn_back(now, .Some(UNALIGNED)) }
+            if !r.still {
+                r.still = true
+                return r.climb(now)
+            }
+            r.phase = .Topping
+            r.since = now
+            return r.wait()
+        },
+    }
+    r.add(how, page)
+    r.still = false
+    r.previous = page
+    r.climb(now)
+}
+
+/// The oldest rows, as many as a page has.
+fn Reader.head(r: Reader, height: u64) -> Page {
+    let rows: Vec<Row> = []
+    for i in 0..std.num.min(height, r.rows.len()) {
+        rows.push(r.rows[r.rows.len() - 1 - i].clone())
+    }
+    Page.of(rows)
+}
+
+fn Reader.add(mut r: Reader, how: Merge, page: Page) {
+    r.blank = .None
+    match how {
+        .Advanced { at, to } => {
+            r.rows.truncate(r.rows.len() - at)
+            for i in 0..to { r.rows.push(page.rows[to - 1 - i].clone()) }
+        },
+        .Beyond { from, to, first } => {
+            let pinned = r.head(from)
+            r.rows.truncate(r.rows.len() - first)
+            r.exact = .Some(std.num.min(r.exact ?? r.rows.len(), r.rows.len()))
+            r.rows.push(Row { text: "", edge: .Plain })
+            for i in 0..to - from { r.rows.push(page.rows[to - 1 - i].clone()) }
+            for i in 0..from { r.rows.push(pinned.rows[from - 1 - i].clone()) }
+        },
+        .Blank => { r.blank = .Some(0) },
+        _ => {},
+    }
+}
+
+priv fn Reader.capture(mut r: Reader) -> Option<Capture> {
+    if r.rows.is_empty() { return .None }
+    let rows = std.mem.take(mut r.rows)
+    let exact = r.exact ?? rows.len()
+    .Some(
+        Capture {
+            rows,
+            screen: r.initial.ids.len(),
+            top: r.top,
+            exact,
+            stopped: r.stopped.clone(),
+        },
+    )
+}

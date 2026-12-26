@@ -1,0 +1,280 @@
+namespace bc.core
+
+/// How many broken files are kept beside each other. The first is the one worth most, so only the last is lost.
+const MAX_BROKEN: u64 = 9
+
+/// More output than any program prints; a larger count is a mistake and would overflow.
+const MAX_PRINTED: u64 = 1 << 62
+
+priv fn load(dir: str) -> Saved needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    recall<Saved>(state_path(dir), MAX_STATE)? ?? Saved { next: 1, terminals: [] }
+}
+
+/// What the last core left behind. It is read before anything starts, so that a folder that cannot be read
+/// leaves nothing behind that runs.
+pub linear struct Past {
+    dir: str,
+    resumes: bool,
+    next: u32,
+    terms: Vec<bc.term.Term>,
+    waits: Vec<Wait>,
+    docs: std.Map<str, Doc>,
+    links: Links,
+    holder: Option<Who>,
+    leftovers: Vec<str>,
+}
+
+pub fn Past.read(
+    dir: str,
+    run: str,
+) -> Past needs { std.sys.Fs, std.os.Libc, std.sys.Random, std.sys.Clock, std.sys.ProcSys, std.sys.Net, std.sys.Process } fails { std.sys.IoError, std.os.Errno } {
+    let system = system_id()
+    leave_copied(dir, system)?
+    let saved = load(dir)?
+    if bc.session.was_open(dir) { distrust(dir, mut saved)? }
+    let (next, terms) = repair(saved)
+    let waits = if bc.child.left_text() is .Some(text) { take_runs(mut terms, text) } else { [] }
+    sweep(dir, terms)?
+    let resumes = resumable(dir)
+    if !resumes { for t in mut terms { t.resume = .None } }
+    say_damaged(saved, terms)
+    sweep_launches(dir, terms)?
+    sweep_staged(dir)?
+    let docs = load_docs(dir)?
+    let leftovers = saved.leftovers.clone()
+    leftovers.retain { one => is_scope(one) }
+    Past {
+        dir: dir.clone(),
+        resumes,
+        next,
+        terms,
+        waits,
+        docs,
+        links: load_links(dir, run, system, terms, next, std.sys.Clock.now())?,
+        holder: saved.holder.clone(),
+        leftovers,
+    }
+}
+
+/// Removes the files that `std.sys.AtomicFile` had not finished when its process was killed; one may hold a key. Every
+/// writer has the locks that this core has now, so none is still at work.
+priv fn sweep_staged(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let folders: Vec<str> = [dir.clone()]
+    let all = spaces(dir)
+    if !is_link(all) && std.sys.Fs.exists(all)? {
+        for one in std.sys.Fs.list(all)? {
+            if one.kind == .Dir { folders.push("${all}/${one.name}") }
+        }
+    }
+    for folder in folders {
+        for one in std.sys.Fs.list(folder)? {
+            if one.kind == .File && one.name.starts_with(".") && std.text.contains(one.name, STAGED) {
+                std.sys.Fs.remove("${folder}/${one.name}") ?? ()
+            }
+        }
+    }
+}
+
+/// What the runs that go on had only in memory, for the next core.
+priv fn runs(terms: [bc.term.Term], waits: [Wait]) -> str {
+    let all: Vec<Run> = []
+    for t in terms {
+        let handed = hand_over(t, waits)
+        if !t.live() || t.env.len() == 0 && !t.person.typed() && handed.is_empty() { continue }
+        let person: Option<bc.term.Person> = if t.person.typed() { .Some(t.person.clone()) } else {
+            .None
+        }
+        all.push(Run { id: t.id, env: t.env.clone(), person, waits: handed })
+    }
+    std.json.encode(all)
+}
+
+priv fn take_runs(
+    mut terms: Vec<bc.term.Term>,
+    text: str,
+) -> Vec<Wait> needs { std.sys.Clock } {
+    let waits: Vec<Wait> = []
+    let all = std.json.decode<Vec<Run>>(text) catch { std.json.Bad { .. } => { return waits } }
+    for run in all {
+        for i in 0..terms.len() {
+            if terms[i].id != run.id || !terms[i].live() { continue }
+            terms[i].env = run.env.clone()
+            if run.person is .Some(person) { terms[i].person = person.clone() }
+            for one in run.waits { if one.parked(run.id) is .Some(w) { waits.push(w) } }
+        }
+    }
+    waits
+}
+
+/// Others could have read or written what programs asked for, so none of it is used. The folder is private by now, and
+/// what programs ask for from here on is safe in it.
+priv fn distrust(
+    dir: str,
+    mut saved: Saved,
+) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    for t in mut saved.terminals { t.resume = .None }
+    bc.session.replace_private(
+        state_path(dir),
+        std.bytes.of_str(std.json.encode(saved)).view_of(),
+        .None,
+    )?
+    std.sys.Fs.remove(bc.session.opened(dir)) ?? ()
+    std.os.eprint(
+        "bc: what programs asked for before is not started again (OSC 7577): others could use \"${dir}\"\n",
+    ) ?? ()
+}
+
+/// Tells of each terminal of `saved` that was kept but whose programs cannot be started again.
+priv fn say_damaged(saved: Saved, terms: [bc.term.Term]) needs { std.os.Libc } {
+    for k in saved.terminals {
+        let .Some(r) = k.resume else { continue }
+        for t in terms {
+            if bc.term.address(t.id) == k.info.address && t.live() && r.damaged() {
+                stays_ended(t.id, "its record is damaged")
+            }
+        }
+    }
+}
+
+pub fn Past.close(move p: Past) needs { std.sys.Net, std.sys.ProcSys } {
+    let Past { links, .. } = move p
+    Links.close(move links)
+}
+
+/// What a file of the state folder holds, or `.None` when it is missing or broken.
+priv fn recall<T: std.Json>(path: str, max: u64) -> Option<
+    T,
+> needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) catch {
+        e => {
+            if e.kind == .NotFound { return .None }
+            if !is_link(path) { fail e }
+            set_aside(path, "is a link")?
+            return .None
+        },
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    if distrusted(fd, max)? is .Some(why) {
+        set_aside(path, why)?
+        return .None
+    }
+    let bytes = std.sys.Fs.read_regular_bounded_fd(fd, max)?
+    try { Option<T>.Some(std.json.decode_bytes<T>(bytes.view_of())?) } catch {
+        std.json.Bad { .. } => {
+            set_aside(path, "is broken")?
+            Option<T>.None
+        },
+    }
+}
+
+/// Whether a program of the core that was here last still runs, as far as its record in `dir` tells. Nothing changes, so
+/// a command may ask.
+pub fn left_running(dir: str) -> bool needs { std.sys.Fs, std.sys.Net, std.os.Libc } {
+    let fd = std.sys.Fs.open(state_path(dir), .ReadNonBlockNoFollow) catch {
+        std.sys.IoError { .. } => { return false },
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let scopes: Vec<str> = []
+    try {
+        if distrusted(fd, MAX_STATE)? is .Some(_) { return false }
+        let bytes = std.sys.Fs.read_regular_bounded_fd(fd, MAX_STATE)?
+        let saved = std.json.decode_bytes<Saved>(bytes.view_of())?
+        for one in saved.leftovers { scopes.push(one.clone()) }
+        for one in saved.terminals { if one.scope is .Some(scope) { scopes.push(scope.clone()) } }
+    } catch {
+        std.sys.IoError { .. } => { return false },
+        std.json.Bad { .. } => { return false },
+    }
+    scopes.retain { one => is_scope(one) }
+    bc.child.runs(scopes)
+}
+
+priv fn is_link(path: str) -> bool needs { std.sys.Fs } {
+    let found = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => { return false } }
+    found.kind == .Symlink
+}
+
+/// Why a file may not be read as one that only this user can have written.
+priv fn distrusted(
+    fd: std.os.Fd,
+    max: u64,
+) -> Option<str> needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let found = std.sys.Fs.stat_fd(fd)?
+    let owner = fd.fstat() catch { std.os.Errno { code } => fail std.sys.io_of(code, "") }
+    if found.kind != .File { return .Some("is not a file") }
+    if std.os.current_euid() != .Some(std.sys.stat_uid(owner)) {
+        return .Some("belongs to another user")
+    }
+    if found.mode.to_u32() & bc.session.OTHERS != 0 { return .Some("was open to others") }
+    if found.len > max { return .Some("is too large") }
+    .None
+}
+
+/// A core that starts empty is of more use than one that does not start.
+priv fn set_aside(path: str, why: str) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let aside = "${path}.bad"
+    for n in 2..=MAX_BROKEN { if std.sys.Fs.exists(aside)? { aside = "${path}.bad${n}" } }
+    std.sys.Fs.rename(path, aside)?
+    std.os.eprint("bc: ${path} ${why}; it is now ${aside}\n") ?? ()
+}
+
+/// Makes a state safe to use whoever wrote it: every record gets its own number, below the next one.
+priv fn repair(saved: Saved) -> (u32, Vec<bc.term.Term>) {
+    let terms: Vec<bc.term.Term> = []
+    let next = std.num.clamp(saved.next, 1, MAX_ID)
+    for k in saved.terminals {
+        let .Some(id) = number(k.info.address) else { continue }
+        let taken = false
+        for t in terms { if t.id == id { taken = true } }
+        if taken { continue }
+        let info = k.info.clone()
+        info.address = bc.term.address(id)
+        info.rows = std.num.clamp(info.rows, 1, MAX_SIDE)
+        info.cols = std.num.clamp(info.cols, 1, MAX_SIDE)
+        info.turn = std.num.min(info.turn, MAX_PRINTED)
+        let t = bc.term.Term.new(id, info, std.num.min(k.seen, MAX_PRINTED))
+        t.follows = k.follows
+        t.unheard = k.unheard
+        t.news = std.num.min(k.news, MAX_PRINTED)
+        t.folder = k.folder.clone()
+        t.killed = k.killed
+        t.reporter = k.reporter
+        t.front = k.reporter
+        if k.scope is .Some(scope) && is_scope(scope) { t.scope = .Some(scope.clone()) }
+        t.sized = k.sized
+        for (who, turn) in k.owed.entries() {
+            if t.owed.len() < MAX_OWED { t.owed.push((who.clone(), turn)) }
+        }
+        t.losses = std.num.min(k.losses, PAUSES_MS.len())
+        if k.first is .Some(first) {
+            t.first = .Some(
+                First {
+                    text: first.text.clone(),
+                    quiet: first.quiet,
+                    by: NOT_MET,
+                    from: if first.member { .Some(LOST_ORIGIN) } else { .None },
+                },
+            )
+        }
+        t.started_ms = std.num.min(k.started_ms, MAX_PRINTED)
+        t.heard_ms = std.num.min(k.heard_ms, MAX_PRINTED)
+        if k.resume is .Some(r) && t.live() { t.resume = r.repaired() }
+        if k.display.good() {
+            let _ = t.fit(t.info.rows, t.info.cols, k.display, false)
+        }
+        terms.push(move t)
+        next = std.num.max(next, id + 1)
+    }
+    (next, terms)
+}
+
+priv fn number(address: str) -> Option<u32> {
+    if address.len() < 2 || address.len() > 10 || address.byte(0) != 't' { return .None }
+    let n: u32 = 0
+    for i in 1..address.len() {
+        let b = address.byte(i)
+        if b < '0' || b > '9' { return .None }
+        n = n * 10 + (b - '0').to_u32()
+    }
+    .Some(n)
+}

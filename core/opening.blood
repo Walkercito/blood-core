@@ -1,0 +1,197 @@
+namespace bc.core
+
+/// How long the program of a template has to show that it can take its first message.
+const READY_NS: u64 = 60000 * MS
+
+/// Output that stopped this long ago has settled.
+const SETTLE_NS: u64 = 800 * MS
+
+/// How long a message waits for the first output of a program to settle.
+const SETTLE_LIMIT_NS: u64 = 5000 * MS
+
+/// What a template says to its program as soon as that is ready.
+struct First {
+    text: str,
+    /// Ready when its output settles, not when it reports.
+    quiet: bool,
+    /// When to give up. A new core sets it when it has met the program.
+    by: u64,
+    /// Its delivery, once it is ready to be typed, or 0. It stays here until the first byte is typed, so that
+    /// the next core still has it.
+    ticket: u64 = 0,
+    /// The member of a space that asked for the run.
+    from: Option<Origin> = .None,
+}
+
+/// `First.by` while a new core has not met the program yet.
+const NOT_MET: u64 = std.u64.MAX
+
+/// The words for `task` beside those in `bc.term`: nobody typed it.
+const UNSENT: str = "unsent"
+
+/// The core died while it typed: it may be there whole, in part or not at all, so nobody types it again.
+const UNKNOWN_TASK: str = "unknown"
+
+/// The role, a blank line and the task.
+priv fn first_text(body: str, task: str) -> str {
+    if body.is_empty() || task.is_empty() { "${body}${task}" } else { "${body}\n\n${task}" }
+}
+
+/// When there is something to decide about the first message, which is nothing before the program has started.
+priv fn opens_at(t: bc.term.Term) -> Option<u64> {
+    let .Some(first) = t.first else { return .None }
+    if first.ticket != 0 || first.by == NOT_MET || t.info.pid is .None { return .None }
+    if !first.quiet && t.info.reported { return .Some(0) }
+    .Some(
+        if first.quiet && t.heard_at > 0 { std.num.min(first.by, t.heard_at + SETTLE_NS) } else {
+            first.by
+        },
+    )
+}
+
+priv fn open_due(mut c: Core, now: u64) needs { std.sys.Clock } {
+    for i in 0..c.terms.len() {
+        if !(opens_at(c.terms[i]) is .Some(at) && at <= now) { continue }
+        let .Some(first) = c.terms[i].first.clone() else { continue }
+        let t = c.terms[i].info.address.clone()
+        let ready = if first.quiet {
+            c.terms[i].heard_at > 0 && c.terms[i].heard_at + SETTLE_NS <= now
+        } else { c.terms[i].info.reported }
+        if !ready {
+            unsent(
+                mut c,
+                i,
+                if first.quiet && c.terms[i].heard_at == 0 {
+                    "$t printed nothing, so nobody knows if it is ready; read its screen, then send the message"
+                } else if first.quiet {
+                    "the output of $t never went quiet; read its screen, then send the message"
+                } else {
+                    "$t never reported its status, so it may be showing a dialog; read its screen, then send the message"
+                },
+            )
+            continue
+        }
+        let parent = (c.terms[i].info.parent ?? "").clone()
+        let by: Option<Author> = first.from.map(
+            { move from => Author { from, key: key_at(c, from), full: true } },
+        )
+        let said = try { said_by(c, i, by, first.text, parent)? } catch {
+            bc.api.Refusal { message, .. } => {
+                unsent(mut c, i, message)
+                continue
+            },
+        }
+        let steps = message(
+            c.terms[i],
+            said ?? tagged(c, sender(c, i, parent), first.text, parent),
+        )
+        let ticket = type_in(
+            mut c,
+            i,
+            move steps,
+            .Some(Hold { whole: true, force: false, only_if: .None, settle: .Some(first.by) }),
+            by,
+        )
+        first.ticket = ticket
+        c.terms[i].first = .Some(move first)
+        for n in 0..c.waits.len() {
+            if c.waits[n].term == c.terms[i].id && c.waits[n].goal is .Opening {
+                c.waits[n].goal = .Typed(ticket)
+            }
+        }
+    }
+}
+
+/// The first message of terminal `i` will not come, which is no error of the run.
+priv fn unsent(mut c: Core, i: u64, why: str) needs { std.sys.Clock } {
+    c.terms[i].first = .None
+    c.terms[i].info.first_message = .Some(
+        bc.api.FirstMessage {
+            sent: false,
+            reason: .Some(why.clone()),
+            started: .None,
+            turn: .None,
+        },
+    )
+    let id = c.terms[i].id
+    for n in 0..c.waits.len() {
+        if c.waits[n].term != id || !c.waits[n].opens
+            || !(c.waits[n].goal is .Opening || c.waits[n].goal is .Typed(_)) { continue }
+        c.waits[n].goal = .Unsent
+        c.waits[n].unsent = .Some(why.clone())
+    }
+    task_is(mut c, i, UNSENT)
+}
+
+/// Notes in the record what became of the first message. The parent hears of a lost one if nobody waits for
+/// the answer to the run.
+priv fn task_is(mut c: Core, i: u64, word: str) needs { std.sys.Clock } {
+    c.terms[i].info.task = .Some(word.clone())
+    c.shelf.dirty = true
+    emit(mut c, i, "task", "{\"task\":\"${word}\"}")
+    let id = c.terms[i].id
+    for w in c.waits { if w.term == id && w.opens { return } }
+    if c.terms[i].live() && word != bc.term.TASK_SENT { tell_parent(mut c, i) }
+}
+
+/// Before the first byte of the first message: from now on no core may type it again. `false` until that is on
+/// disk.
+priv fn begin_first(mut c: Core, i: u64) -> bool needs { std.sys.Clock } {
+    let id = c.terms[i].id
+    if c.terms[i].info.task != .Some(bc.term.TASK_TYPING) {
+        c.terms[i].info.task = .Some(bc.term.TASK_TYPING)
+        c.shelf.dirty = true
+        owe(mut c, Owed { term: id, then: .First })
+        return false
+    }
+    if (c.owed.any { o => o.term == id && o.then is .First }) { return false }
+    c.terms[i].first = .None
+    true
+}
+
+/// A core before this one has left the first message of terminal `i` in some state.
+priv fn resume_first(mut c: Core, i: u64) needs { std.sys.Clock } {
+    if c.terms[i].info.task == .Some(bc.term.TASK_TYPING) { return task_is(mut c, i, UNKNOWN_TASK) }
+    if c.terms[i].seen > 0 { c.terms[i].heard_at = std.sys.Clock.now() }
+    if c.terms[i].first.take() is .Some(first) {
+        c.terms[i].first = .Some(First { by: std.sys.Clock.now() + c.ready_ns, ..first })
+    }
+}
+
+/// Whether its task got lost and it has done nothing since.
+priv fn taskless(t: bc.api.Terminal) -> bool {
+    t.turn == 0 && (t.task == .Some(UNSENT) || t.task == .Some(UNKNOWN_TASK))
+}
+
+/// The answer to a run of a template, with what came of its first message.
+priv fn opened(
+    mut c: Core,
+    i: u64,
+    w: Wait,
+    result: Option<bc.api.SendResult>,
+) -> str needs { std.sys.Fs } {
+    let first = bc.api.FirstMessage {
+        sent: false,
+        reason: w.unsent.clone(),
+        started: .None,
+        turn: .None,
+    }
+    let wait: Option<bc.api.WaitResult> = .None
+    if result is .Some(r) {
+        first.sent = true
+        first.started = r.started
+        first.turn = .Some(r.turn)
+        wait = r.wait.clone()
+    }
+    let info = c.terms[i].info.clone()
+    if w.stay {
+        return std.json.encode(
+            bc.api.Finished {
+                terminal: bc.api.Terminal { first_message: .Some(first), ..info },
+                output: ending(c.shelf.dir, mut c.terms[i]),
+                wait,
+            },
+        )
+    }
+    std.json.encode(bc.api.Terminal { first_message: .Some(first), ..info })
+}

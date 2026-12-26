@@ -1,0 +1,103 @@
+/// `bc relay`: passes sealed packets between the members of one space. It needs no core and no session.
+namespace bc.relay
+
+const SIGNALS: std.sys.Token = std.sys.Token { raw: 0 }
+const SPACE: std.sys.Token = std.sys.Token { raw: 1 }
+
+/// More than any machine has.
+const MAX_OWN: u64 = 64
+
+const MIB: u64 = 1048576
+
+@derive(std.Json)
+struct Told { space: Option<str>, at: Option<str>, dir: Option<str>, rate: Option<u64> }
+
+@derive(std.Json)
+struct Up { url: str }
+
+/// Prints how the members call this relay, then runs until a signal.
+pub fn run(
+    args: [str],
+) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio, std.os.Libc, bc.native.Quic } fails { bc.args.Misuse, bc.api.Refusal, std.sys.IoError } {
+    let ask = bc.args.parse(args[1..args.len()], args[0])?
+    ask.only([])?
+    let told = std.json.decode<Told>(ask.params()) catch { _ => fail misused() }
+    if told.space is .None || told.at is .None || !ask.words.is_empty()
+        || ask.fields.len()
+            != 2 + (if told.dir is .Some(_) { 1 } else { 0 })
+                + (if told.rate is .Some(_) { 1 } else { 0 }) { fail misused() }
+    let space = space_of(told.space ?? "")?
+    let at = told.at ?? ""
+    let door = door_of(at)?
+    let dir = told.dir ?? "${bc.session.state_home()}/blood-core-relay/${std.enc.hex_str(space)[0..16]}"
+    std.sys.Fs.make_dir_all(std.path.parent(dir) ?? "/")?
+    let node = bc.net.Node.serve(dir, space, door, std.sys.Clock.now(), wall()) catch {
+        bc.space.Refusal { code, message } => fail bc.core.in_words(code, message),
+    }
+    defer node.shut(std.sys.Clock.now())
+    if told.rate is .Some(rate) { node.link.pass_rate = bytes_of(rate) }
+    let poller = std.sys.Poll.open()?
+    defer std.sys.Poll.close(mut poller) ?? ()
+    let signals = std.sys.Signals.open([.Int, .Term, .Hup, .Quit])?
+    defer std.sys.Signals.close(move signals) ?? ()
+    if std.sys.Signals.poll_fd(signals) is .Some(fd) {
+        std.sys.Poll.register_fd(mut poller, fd, SIGNALS, std.sys.Interest.of(.Readable))?
+    }
+    std.sys.Poll.register(mut poller, node.link.fd(), SPACE, std.sys.Interest.of(.Readable))?
+    let up = Up { url: "${std.enc.hex_str(node.me.raw)}@${at}" }
+    bc.cli.print(std.json.encode(up))?
+    let events: Vec<std.sys.PollEvent> = []
+    let trouble = ""
+    loop {
+        for one in node.step(std.sys.Clock.now(), wall()) {
+            if one is .Out { why } { std.os.eprint("bc relay: ${bc.api.clean(why)}\n") ?? () }
+        }
+        let now = std.sys.Clock.now()
+        let new = node.trouble.clone() ?? ""
+        if trouble != new {
+            trouble = new.clone()
+            if trouble != "" { std.os.eprint("bc relay: cannot save: ${trouble}\n") ?? () }
+        }
+        std.sys.Poll.wait(mut poller, mut events, bc.conn.left(.Some(node.deadline(now)), now))?
+        for i in 0..events.len() {
+            if events[i].token == SPACE { node.link.readable(std.sys.Clock.now()) }
+        }
+        if std.sys.Signals.try_recv(signals)? is .Some(_) { return 0 }
+    }
+}
+
+priv fn misused() -> bc.args.Misuse {
+    bc.args.misuse("usage: bc relay --space ID --at HOST:PORT [--dir D] [--rate N]")
+}
+
+/// No packet takes any time at the greatest rate, so that is no limit.
+fn bytes_of(rate: u64) -> u64 {
+    if rate == 0 || rate > std.u64.MAX / MIB { std.u64.MAX } else { rate * MIB }
+}
+
+priv fn space_of(id: str) -> [u8; 32] fails { bc.args.Misuse } {
+    let key = bc.core.key_of(id) catch {
+        bc.api.Refusal { .. } => fail bc.args.misuse(
+            "--space is the network_id that bc space ls --json prints",
+        ),
+    }
+    key.raw
+}
+
+/// Where to listen. A name, or an address that a router keeps for this machine, says nothing about its own addresses.
+fn door_of(at: str) -> std.sys.SocketAddr needs { bc.native.Quic } fails { bc.args.Misuse } {
+    let port = bc.net.port_of(at) ?? {
+        fail bc.args.misuse("--at is HOST:PORT, as the members of the space can call it")
+    }
+    let named = std.sys.SocketAddr.parse(at) catch {
+        std.Malformed { .. } => return std.sys.SocketAddr.unspecified_v6(port),
+    }
+    let want = bc.quic.to_native(named)
+    if bc.quic.is_loopback(want) || bc.quic.local_addrs(MAX_OWN).any(|a| a.ip == want.ip) {
+        named
+    } else {
+        std.sys.SocketAddr.unspecified_v6(port)
+    }
+}
+
+priv fn wall() -> u64 needs { std.sys.Clock } { std.time.wall_ns().to_u64() }

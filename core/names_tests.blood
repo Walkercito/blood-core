@@ -1,0 +1,139 @@
+namespace bc.core
+
+priv fn box() -> Names {
+    let rights = std.Map<str, u64>.new()
+    rights.insert("t5", 1)
+    Names { machine: "box", me: "home", rights, chain: false }
+}
+
+priv fn refused_address(far: str) -> bool {
+    try {
+        let _ = box().address(far)?
+        false
+    } catch { std.json.Bad { .. } => true }
+}
+
+priv fn refused_params(text: str) -> bool {
+    try {
+        let _ = members(text, ["on"])?
+        false
+    } catch { std.json.Bad { .. } => true }
+}
+
+priv fn members(text: str, drop: [str]) -> str fails { std.json.Bad } {
+    std.text.join(parts_of(std.json.Cursor.new(std.bytes.of_str(text).view_of()), drop)?, ",")
+}
+
+test "only an id of the other core becomes an address here" {
+    assert box().address("t7")? == "box/t7"
+    for far in ["", "t", "7", "box/t7", "t7/t8", "../t7", "t7\n", "t99999999999"] {
+        assert refused_address(far)
+    }
+}
+
+test "a parent over there is a terminal here only when it started something there" {
+    assert box().parent(.Some("t2")) == .Some("box/t2")
+    assert box().parent(.Some("home/t5")) == .Some("t5")
+    for far in ["home/t6", "other/t5", "home/", "home/t5/t5", "x"] {
+        assert box().parent(.Some(far.clone())) is .None
+    }
+    assert box().parent(.None) is .None
+}
+
+test "only the answer to a request for a chain names a terminal behind the other core" {
+    let far = Names { chain: true, ..box() }
+    assert far.address("end/t7")? == "box/end/t7"
+    assert far.address("t7")? == "box/t7"
+    let member = "a-name-of-a-member.in-a-space.0123456789abcdef"
+    assert far.address("${member}/t7")? == "box/${member}/t7"
+    assert far.parent(.Some("end/t2")) == .Some("box/end/t2")
+    assert far.parent(.Some("home/t6")) is .None
+    for bad in ["end/", "/t7", "End/t7", "../t7", "end/cat", "a/b/c/d/e/f/g/h/t7", "end/t7\n"] {
+        assert !far.knows(bad)
+    }
+}
+
+test "remote text loses what acts on a terminal, and keeps its lines" {
+    assert bc.api.printable("a\x1b[2Jb\r\nc\td") == "a[2Jb\nc\td"
+    assert bc.api.printable("ñ €") == "ñ €"
+}
+
+test "names of machines cannot be taken for ids, options or addresses" {
+    for name in ["box", "0", "a.b-c_d", "t"] { assert good_name(name) }
+    for name in [
+        "",
+        "t3",
+        "-box",
+        ".box",
+        "Box",
+        "a/b",
+        "a b",
+        "ñ",
+        "123456789012345678901234567890123",
+    ] { assert !good_name(name) }
+}
+
+test "params go on without what this core answers for" {
+    assert members(
+        "{\"on\":\"box\",\"a\":[1, 2],\"caller\":\"t1\",\"b\":{\"on\":1}}",
+        ["on", "caller"],
+    )?
+        == "\"a\":[1, 2],\"b\":{\"on\":1}"
+    assert members("{}", ["on"])? == ""
+    assert members("{\"\\u006fn\":1,\"call\\u0065r\":\"t1\",\"b\":2}", ["on", "caller"])?
+        == "\"b\":2"
+    assert members("{\"\\\"\":1}", [])? == "\"\\\"\":1"
+    for twice in ["{\"b\":1,\"b\":2}", "{\"on\":1,\"\\u006fn\":2}"] { assert refused_params(twice) }
+}
+
+test "the pause between two calls of a machine grows to its limit" {
+    assert pause(0) == FIRST_PAUSE_NS
+    assert pause(1) == FIRST_PAUSE_NS * 2
+    assert pause(4294967295) == MAX_PAUSE_NS
+}
+
+test "a transfer is named by hex digits" {
+    assert good_transfer("0123456789abcDEF")
+    for id in ["", "0123456789abcde", "0123456789abcdeg", "../../../../../../etc"] {
+        assert !good_transfer(id)
+    }
+}
+
+test "a kind of refusal from another core is a plain word" {
+    assert good_kind("not_found")
+    for kind in ["", "Not", "a b", "a\x1b"] { assert !good_kind(kind) }
+}
+
+priv fn translated(method: str, json: str) -> str fails { std.json.Bad } {
+    box().answer(method, std.json.Cursor.new(std.bytes.of_str(json).view_of()))?
+}
+
+test "no answer of another machine acts on the terminal of its reader" {
+    let steer = "\\u001b]0;evil\\u0007\\u009b2J"
+    for method in ["terminal.put", "file.write", "file.edit"] {
+        let said = translated(method, "{\"path\":\"/tmp/a${steer}\",\"bytes\":1}")?
+        assert said == "{\"path\":\"/tmp/a]0;evil2J\",\"bytes\":1}"
+    }
+    let said = translated("terminal.keys", "{\"status\":\"idle${steer}\",\"turn\":1}")?
+    assert !said.contains("u001b") && !said.contains("u0007") && !said.contains("\u{9b}")
+}
+
+test "a method that has no answer from elsewhere is refused" {
+    for method in ["network.status", "server.stop", "no.such"] {
+        let fine = try {
+            translated(method, "{\"path\":\"x\"}")?
+            true
+        } catch { std.json.Bad { .. } => false }
+        assert !fine
+    }
+}
+
+test "an answer that is too deep is refused, and not followed down" {
+    let head = "{\"terminal\":\"t1\",\"ended\":true,\"reason\":\"x\",\"turn\":0,\"status\":null,\"exit_code\":null,\"signal\":null,\"children\":["
+    let doc = "${std.text.repeat(head, 100_000)}${std.text.repeat("]}", 100_000)}"
+    let fine = try {
+        translated("terminal.wait", doc)?
+        true
+    } catch { std.json.Bad { .. } => false }
+    assert !fine
+}

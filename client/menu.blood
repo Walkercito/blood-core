@@ -1,0 +1,380 @@
+namespace bc.menu
+
+const STDIN: i32 = 0
+const KEYBOARD: std.sys.Token = std.sys.Token { raw: 0 }
+const SIGNALS: std.sys.Token = std.sys.Token { raw: 1 }
+const READ_KEYS: u64 = 4096
+
+/// shortcut: std has no SIGWINCH, so the size is looked at this often; use the signal once `std.sys.Signal` has it.
+const LOOK_NS: u64 = 250000000
+
+/// How long the rest of a key may take before a lone escape means what it says.
+const REST_NS: u64 = 50000000
+
+/// A sequence that is longer than this is no key.
+const LONGEST: u64 = 64
+
+/// More children than this fold until they are opened, and then this many stay.
+const FOLD: u64 = 3
+const KEPT: u64 = 2
+
+/// Another machine says what it likes about parents, so the guides stop here.
+const DEEPEST: u64 = 16
+
+/// The title, the query, the rule and the help.
+const AROUND: u64 = 4
+const HELP: str = "↑↓ move   enter choose   tab sort   esc quit"
+const ENTER_SCREEN: str = "\x1b[?1049h\x1b[?25l"
+const LEAVE_SCREEN: str = "\x1b[0m\x1b[?25h\x1b[?1049l"
+
+/// One thing to choose. The texts hold no control characters. `cells` line up, and `tail` stays on a narrow screen.
+pub struct Item {
+    value: str,
+    mark: str = " ",
+    /// The number of a color in the 16 colors of the terminal.
+    color: u8 = 39,
+    head: str,
+    cells: Vec<str>,
+    tail: str = "",
+    parent: Option<str> = .None,
+}
+
+pub struct Order { name: str, items: Vec<Item> }
+
+/// An item, or with `hidden` the children of it that are folded.
+struct Row { item: u64, hidden: u64 = 0, guide: str }
+
+/// `text` as wide as every other one, and what stands behind it.
+struct Line { text: str, tail: str }
+
+enum Key { Text(str), Enter, Cancel, Up, Down, Back, Tab, Other }
+
+struct Menu {
+    title: str,
+    orders: Vec<Order>,
+    order: u64 = 0,
+    query: str = "",
+    selected: u64 = 0,
+    top: u64 = 0,
+    /// The items whose children were opened, by value.
+    open: std.Map<str, bool>,
+}
+
+enum Step { On, Quit, Chosen(str) }
+
+/// The value of what the person chooses, and what they typed after that; `.None` when they choose nothing.
+pub fn choose(
+    title: str,
+    move orders: Vec<Order>,
+    mut after: std.bytes.Bytes,
+) -> Option<
+    str,
+> needs { std.sys.Tty, std.sys.Stdio, std.sys.Signals, std.sys.Poll, std.os.Libc } fails { std.sys.IoError } {
+    let m = Menu { title: title.clone(), orders, open: std.Map<str, bool>.new() }
+    let input = std.os.from_raw(STDIN)
+    defer {
+        let _ = std.os.into_raw(move input)
+    }
+    let poller = std.sys.Poll.open()?
+    defer std.sys.Poll.close(mut poller) ?? ()
+    let signals = std.sys.Signals.open([.Int, .Term, .Hup, .Quit])?
+    defer std.sys.Signals.close(move signals) ?? ()
+    std.sys.Poll.register_fd(mut poller, input.borrow(), KEYBOARD, std.sys.Interest.of(.Readable))?
+    if std.sys.Signals.poll_fd(signals) is .Some(fd) {
+        std.sys.Poll.register_fd(mut poller, fd, SIGNALS, std.sys.Interest.of(.Readable))?
+    }
+    let mode = bc.raw.enter(input)?
+    defer mode.hand_over(input)
+    write(ENTER_SCREEN)?
+    defer write(LEAVE_SCREEN) ?? ()
+    let events: Vec<std.sys.PollEvent> = []
+    let held = std.bytes.Bytes.new()
+    let shown = ""
+    loop {
+        let now = m.draw(bc.attach.window())
+        if now != shown {
+            write(now)?
+            shown = now
+        }
+        let pause = if held.is_empty() { LOOK_NS } else { REST_NS }
+        std.sys.Poll.wait(mut poller, mut events, .Some(pause))?
+        if events.is_empty() && held.is_empty() { continue }
+        for e in events { if e.token == SIGNALS { return .None } }
+        if !events.is_empty() && std.sys.Stdio.read_in_max(mut held, READ_KEYS)? == 0 {
+            return .None
+        }
+        let typed = std.mem.take(mut held)
+        let at: u64 = 0
+        while at < typed.len() {
+            let (key, len) = next_key(typed.view_range(at, typed.len()), events.is_empty())
+            if len == 0 { break }
+            at += len
+            match m.press(key) {
+                .On => {},
+                .Quit => return .None,
+                .Chosen(value) => {
+                    after.push_bytes(typed.view_range(at, typed.len()))
+                    return .Some(value)
+                },
+            }
+        }
+        held.push_bytes(typed.view_range(at, typed.len()))
+    }
+}
+
+priv fn write(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(std.bytes.of_str(s).view_of())?
+}
+
+/// The first key and its length, which is 0 when the rest is still on its way. `whole` means that nothing follows.
+priv fn next_key(input: [u8], whole: bool) -> (Key, u64) {
+    let first = input[0]
+    if first == '\r' || first == '\n' { return (.Enter, 1) }
+    if first == 0x03 { return (.Cancel, 1) }
+    if first == 0x10 { return (.Up, 1) }
+    if first == 0x0e { return (.Down, 1) }
+    if first == 0x7f || first == 0x08 { return (.Back, 1) }
+    if first == '\t' { return (.Tab, 1) }
+    if first == 0x1b { return escape(input, whole) }
+    if first < 0x20 { return (.Other, 1) }
+    let len: u64 = if first < 0x80 { 1 } else if first < 0xe0 { 2 } else if first < 0xf0 {
+        3
+    } else {
+        4
+    }
+    if input.len() < len { return (.Other, if whole { input.len() } else { 0 }) }
+    let text = bc.api.clean(std.text.from_utf8_lossy(input[0..len]))
+    (if text.is_empty() { .Other } else { .Text(text) }, len)
+}
+
+priv fn escape(input: [u8], whole: bool) -> (Key, u64) {
+    if input.len() == 1 { return (.Cancel, if whole { 1 } else { 0 }) }
+    if input[1] != '[' && input[1] != 'O' { return (.Other, 2) }
+    for i in 2..input.len() {
+        if input[i] >= 0x40 && input[i] <= 0x7e {
+            let key: Key = if input[i] == 'A' { .Up } else if input[i] == 'B' { .Down } else {
+                .Other
+            }
+            return (key, i + 1)
+        }
+    }
+    (.Other, if whole || input.len() > LONGEST { input.len() } else { 0 })
+}
+
+fn Menu.press(mut m: Menu, key: Key) -> Step {
+    match key {
+        .Cancel => return .Quit,
+        .Up => if m.selected > 0 { m.selected -= 1 },
+        .Down => if m.selected + 1 < m.rows().len() { m.selected += 1 },
+        .Back => if !m.query.is_empty() {
+            m.query = m.query[0..std.text.floor_char_boundary(m.query, m.query.len() - 1)].clone()
+            m.selected = 0
+        },
+        .Text(t) => {
+            m.query = "${m.query}${t}"
+            m.selected = 0
+        },
+        .Tab => {
+            m.order = (m.order + 1) % m.orders.len()
+            m.selected = 0
+            m.open.clear()
+        },
+        .Enter => {
+            let rows = m.rows()
+            if rows.is_empty() { return .Quit }
+            let row = rows[m.selected]
+            let value = m.orders[m.order].items[row.item].value.clone()
+            if row.hidden == 0 { return .Chosen(value) }
+            m.open.insert(value, true)
+        },
+        .Other => {},
+    }
+    .On
+}
+
+/// What is shown now. A search shows all that it finds, so nothing folds then.
+fn Menu.rows(m: Menu) -> Vec<Row> {
+    let items = m.orders[m.order].items
+    let found = family(items, matching(items, m.query))
+    let kids: Vec<u64> = []
+    let last: Vec<bool> = []
+    for _ in found {
+        kids.push(0)
+        last.push(true)
+    }
+    let above: Vec<u64> = []
+    for k in 0..found.len() {
+        let depth = found[k].1
+        above.truncate(depth)
+        if depth > 0 { kids[above[depth - 1]] += 1 }
+        above.push(k)
+        for n in k + 1..found.len() {
+            if found[n].1 <= depth {
+                last[k] = found[n].1 < depth
+                break
+            }
+        }
+    }
+    let out: Vec<Row> = []
+    let guides: Vec<str> = []
+    let nth: Vec<u64> = []
+    above.clear()
+    let k: u64 = 0
+    while k < found.len() {
+        let (item, depth) = found[k]
+        above.truncate(depth)
+        guides.truncate(depth)
+        nth.truncate(depth + 1)
+        if nth.len() <= depth { nth.push(0) }
+        nth[depth] += 1
+        let before = std.text.join(guides, "")
+        if depth > 0 {
+            let parent = above[depth - 1]
+            let value = items[found[parent].0].value
+            if m.query.is_empty() && kids[parent] > FOLD && nth[depth] > KEPT
+                && !m.open.contains(value) {
+                let from = k
+                while k < found.len() && found[k].1 >= depth { k += 1 }
+                out.push(Row { item: found[parent].0, hidden: k - from, guide: "${before}└─ " })
+                continue
+            }
+        }
+        out.push(
+            Row {
+                item,
+                guide: if depth == 0 { "" } else if last[k] { "${before}└─ " } else {
+                    "${before}├─ "
+                },
+            },
+        )
+        above.push(k)
+        guides.push(if depth == 0 { "" } else if last[k] { "   " } else { "│  " })
+        k += 1
+    }
+    out
+}
+
+/// The items below their parents, each with its depth.
+priv fn family(items: [Item], found: [u64]) -> Vec<(u64, u64)> {
+    let kin: Vec<bc.listing.Kin> = []
+    for i in found {
+        kin.push(
+            bc.listing.Kin { address: items[i].value.clone(), parent: items[i].parent.clone() },
+        )
+    }
+    let out: Vec<(u64, u64)> = []
+    for (n, depth) in bc.listing.family(kin) { out.push((found[n], std.num.min(depth, DEEPEST))) }
+    out
+}
+
+/// The items that hold every character of `query` in its order, with all their parents.
+priv fn matching(items: [Item], query: str) -> Vec<u64> {
+    let place = std.Map<str, u64>.new()
+    let keep: Vec<bool> = []
+    let want = std.text.ascii_lower_str(query)
+    for i in 0..items.len() {
+        let t = items[i]
+        place.insert(t.value.clone(), i)
+        keep.push(holds("${t.head} ${std.text.join(t.cells, " ")} ${t.tail}", want))
+    }
+    let out: Vec<u64> = []
+    for i in 0..items.len() {
+        if !keep[i] { continue }
+        let at = i
+        while items[at].parent is .Some(p) && place.lookup(p) is .Some(up) && !keep[up] {
+            keep[up] = true
+            at = up
+        }
+    }
+    for i in 0..items.len() { if keep[i] { out.push(i) } }
+    out
+}
+
+priv fn holds(text: str, want: str) -> bool {
+    let at: u64 = 0
+    for ch in std.text.ascii_lower_str(text).chars() {
+        if at == want.len() { return true }
+        let next = std.text.decode_char(want, at)
+        if next.c == ch { at += next.len }
+    }
+    at == want.len()
+}
+
+/// The whole screen, with the chosen row in view.
+fn Menu.draw(mut m: Menu, size: bc.holder.Size) -> str {
+    let cols = size.cols.to_u64()
+    let height = std.num.max(size.rows.to_u64(), AROUND + 1) - AROUND
+    let rows = m.rows()
+    let order = m.orders[m.order]
+    m.selected = std.num.min(m.selected, std.num.max(rows.len(), 1) - 1)
+    m.top = std.num.max(
+        std.num.min(m.top, m.selected),
+        std.num.max(m.selected + 1, height) - height,
+    )
+    let count = matching(order.items, m.query).len()
+    let tally = "${order.name}  ${count}/${order.items.len()}"
+    let used = std.text.char_count(m.query) + tally.len() + 6
+    let gap = std.text.repeat(" ", std.num.max(cols, used) - used)
+    let out = "\x1b[H\x1b[2J \x1b[1m${bc.listing.cut(m.title, cols)}\x1b[22m\r\n"
+    out = "${out} \x1b[36m›\x1b[39m ${m.query}▏${gap}\x1b[2m${tally}\x1b[22m\r\n"
+    out = "${out}\x1b[2m${std.text.repeat("─", cols)}\x1b[22m\r\n"
+    let lines = laid_out(order.items, rows, std.num.max(cols, 5) - 5)
+    for i in m.top..std.num.min(m.top + height, rows.len()) {
+        let row = rows[i]
+        let item = order.items[row.item]
+        let mark = if row.hidden > 0 { " " } else { "\x1b[${item.color}m${item.mark}\x1b[39m" }
+        let text = "${mark} ${lines[i].text}\x1b[2m${lines[i].tail}\x1b[22m"
+        out = if i == m.selected {
+            "${out}\x1b[48;5;237m\x1b[36m›\x1b[39m ${text}\x1b[K\x1b[0m\r\n"
+        } else { "${out}  ${text}\r\n" }
+    }
+    "${out}\x1b[${size.rows};1H \x1b[2m${bc.listing.cut(HELP, std.num.max(cols, 2) - 2)}\x1b[22m"
+}
+
+/// The cells in columns when each row has the room, else in one text that is cut before the tail.
+priv fn laid_out(items: [Item], rows: [Row], cols: u64) -> Vec<Line> {
+    let wide: Vec<Vec<str>> = []
+    let heads: u64 = 0
+    let tails: u64 = 0
+    for r in rows {
+        let t = items[r.item]
+        let head = "${r.guide}${if r.hidden > 0 { "${r.hidden} more" } else { t.head }}"
+        heads = std.num.max(heads, std.text.char_count(head))
+        if r.hidden == 0 { tails = std.num.max(tails, std.text.char_count(t.tail)) }
+        let cells: Vec<str> = [head]
+        if r.hidden == 0 { cells.append_cloned(t.cells) }
+        wide.push(cells)
+    }
+    let widths = std.text.column_widths(wide)
+    let full: u64 = 0
+    for w in widths { if w > 0 { full += w + 2 } }
+    let fits = full + tails <= cols
+    let room = std.num.max(cols, tails + 2) - tails - 2
+    let out: Vec<Line> = []
+    for i in 0..rows.len() {
+        let text = ""
+        if fits {
+            for c in 0..widths.len() {
+                if widths[c] == 0 { continue }
+                text = "${text}${padded(if c < wide[i].len() { wide[i][c] } else { "" }, widths[c] + 2)}"
+            }
+        } else {
+            let cells = wide[i][1..wide[i].len()].to_vec()
+            cells.retain { c => !c.is_empty() }
+            text = "${padded(wide[i][0], heads + 2)}${std.text.join(cells, " · ")}"
+            if std.text.char_count(text) > room {
+                text = "${bc.listing.cut(text, std.num.max(room, 1) - 1)}…"
+            }
+            text = padded(text, room + 2)
+        }
+        let tail = if rows[i].hidden > 0 { "" } else { items[rows[i].item].tail.clone() }
+        out.push(Line { text, tail })
+    }
+    out
+}
+
+priv fn padded(s: str, width: u64) -> str {
+    let have = std.text.char_count(s)
+    if have >= width { return s.clone() }
+    "${s}${std.text.repeat(" ", width - have)}"
+}

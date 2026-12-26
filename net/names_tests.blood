@@ -1,0 +1,21 @@
+namespace bc.net
+
+test "a lookup gives addresses, and only what is one is taken" {
+    provide { bc.native.Quic } {
+        let places = bc.quic.look_up("localhost", 7000, bc.space.MAX_PLACES)
+        assert !places.is_empty() && places.len() <= bc.space.MAX_PLACES
+        assert places.all(|a| bc.quic.is_loopback(a) && a.port == 7000)
+        assert bc.quic.look_up("no name", 7000, 8).is_empty()
+        assert bc.quic.look_up("local\0host", 7000, 8).is_empty()
+        assert bc.quic.look_up("", 7000, 8).is_empty()
+    }
+    let said = "10.0.0.1:7\nerror: 10.0.0.2:7\n\n10.0.0.1:7\n[fd00::1]:7\nhost:7\n"
+    assert read_places(said).len() == 2
+    let many = ""
+    for i in 1..20 { many = "${many}10.0.0.${i}:7\n" }
+    assert read_places(many).len() == bc.space.MAX_PLACES
+    assert port_of("relay.test:7000") == .Some(7000) && port_of("[fd00::1]:7") == .Some(7)
+    for bad in ["", "relay.test", "relay.test:", "relay.test:70000", "a b:7", "-a:7"] {
+        assert port_of(bad) is .None
+    }
+}

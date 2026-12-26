@@ -1,0 +1,536 @@
+namespace bc.quic
+
+const MS: u64 = 1000000
+
+@derive(Eq, Show)
+struct Lost { at: str }
+
+fn open_at(
+    seed: bc.key.Seed,
+    at: str,
+) -> Link needs { std.sys.Net, bc.native.Quic } fails { std.sys.IoError, NoTls, std.Malformed } {
+    Link.open(seed, std.sys.SocketAddr.parse(at)?)?
+}
+
+fn here(l: Link) -> bc.native.Addr needs { bc.native.Quic } fails { std.Malformed } {
+    address(l.port().to_u32())?
+}
+
+/// One turn of a loop, as the owner of a link runs it.
+fn turn(mut l: Link, now: u64) -> Vec<Event> needs { bc.native.Quic } {
+    let seen: Vec<Event> = []
+    l.readable(now)
+    l.tick(now)
+    while l.next(now) is .Some(e) { seen.push(e) }
+    l.flush(now)
+    seen
+}
+
+fn closed(events: Vec<Event>) -> Option<End> {
+    for e in events { if e is .Closed { end, .. } { return .Some(end.clone()) } }
+    .None
+}
+
+/// Runs both until the dialed connection is up and admitted.
+fn meet(mut a: Link, mut b: Link, to: bc.native.Addr, start: u64) -> Option<
+    (Id, Id),
+> needs { bc.native.Quic } {
+    let now = start
+    let near = a.dial(b.key, to, now)?
+    let far: Option<Id> = .None
+    let up = false
+    for _ in 0..2000 {
+        now += MS
+        for e in turn(mut a, now) { if e is .Connected { .. } { up = true } }
+        for e in turn(mut b, now) {
+            if e is .Arrived { id, .. } {
+                b.admit(id)
+                far = .Some(id)
+            }
+        }
+        if up && far is .Some(id) { return .Some((near, id)) }
+    }
+    .None
+}
+
+fn drop_links(move all: Vec<Link>) needs { std.sys.Net, bc.native.Quic } {
+    all.drain_with(|move l| { Link.shut(move l) })
+}
+
+/// Dials with a link that waits for `patience` ms, and says how the dialed side ended.
+fn fate(mut a: Link, mut b: Link, peer: bc.key.Key, start: u64, patience: u64) -> (
+    Option<End>,
+    bool,
+) needs { bc.native.Quic } fails { std.Malformed } {
+    let now = start
+    let _ = a.dial(peer, here(b)?, now)
+    let arrived = false
+    for _ in 0..patience {
+        now += MS
+        if closed(turn(mut a, now)) is .Some(e) { return (.Some(e), arrived) }
+        for e in turn(mut b, now) { if e is .Arrived { .. } { arrived = true } }
+    }
+    (.None, arrived)
+}
+
+/// Sends `total` bytes up one stream; the far side sends each byte back. `relays` run beside the two ends.
+fn echo(
+    mut a: Link,
+    mut b: Link,
+    mut tap: Tap,
+    mut relays: Vec<Link>,
+    to: bc.native.Addr,
+    total: u64,
+    seed: u64,
+    start: u64,
+) -> bool needs { bc.native.Quic } {
+    let dice = std.rand.seeded(seed)
+    let now = start
+    let .Some(near) = a.dial(b.key, to, now) else { return false }
+    let stream: Option<i64> = .None
+    let sent: u64 = 0
+    let back: u64 = 0
+    let right = true
+    let waiting = std.bytes.Bytes.new()
+    let over = false
+    let far: Option<(Id, i64)> = .None
+    for _ in 0..60000 {
+        now += MS
+        tap.pass(mut dice)
+        for i in 0..relays.len() {
+            let _ = turn(mut relays[i], now)
+        }
+        for e in turn(mut a, now) {
+            match e {
+                .Connected { .. } => { stream = a.start(near) },
+                .Stream { id, stream: s, read, .. } => {
+                    if !read { continue }
+                    let got = std.bytes.Bytes.new()
+                    let state = a.recv(id, s, mut got, 65536)
+                    for i in 0..got.len() {
+                        if got.byte(i).to_u64() != (back + i) % 251 { right = false }
+                    }
+                    back += got.len()
+                    if state == .End {
+                        a.drop(id, s, 0)
+                        return right && back == total
+                    }
+                },
+                .Closed { .. } => { return false },
+                _ => {},
+            }
+        }
+        if stream is .Some(s) {
+            if sent < total {
+                let piece = std.bytes.Bytes.new()
+                for i in 0..std.num.min(total - sent, 16384) {
+                    piece.push_byte(((sent + i) % 251).to_u8())
+                }
+                sent += a.send(near, s, piece.view_of()) ?? 0
+                if sent == total { a.finish(near, s) }
+            }
+        }
+        for e in turn(mut b, now) {
+            match e {
+                .Arrived { id, .. } => { b.admit(id) },
+                .Stream { id, stream: s, .. } => { far = .Some((id, s)) },
+                _ => {},
+            }
+        }
+        if far is .Some((id, s)) {
+            if !over && waiting.len() < 65536 && b.recv(id, s, mut waiting, 65536) == .End {
+                over = true
+            }
+            waiting.consume(b.send(id, s, waiting.view_of()) ?? 0)
+            if over && waiting.is_empty() { b.finish(id, s) }
+        }
+        a.flush(now)
+        b.flush(now)
+    }
+    false
+}
+
+test "bytes come back whole over a clean wire" {
+    provide { std.sys.Host, bc.native.Quic } {
+        let a = open_at(bc.key.Seed.new(), HOME)?
+        defer Link.shut(move a)
+        let b = open_at(bc.key.Seed.new(), HOME)?
+        defer Link.shut(move b)
+        let tap = Tap.new(here(b)?, 0)?
+        defer Tap.close(move tap)
+        let none = Vec.new_linear<Link>()
+        defer drop_links(move none)
+        let to = tap.at()?
+        assert echo(mut a, mut b, mut tap, mut none, to, 3000000, 1, 1000 * MS)
+    }
+}
+
+test "bytes come back whole when the wire loses, repeats and swaps packets"(seed: u64) {
+    provide { std.sys.Host, bc.native.Quic } {
+        let a = open_at(bc.key.Seed.new(), HOME)?
+        defer Link.shut(move a)
+        let b = open_at(bc.key.Seed.new(), HOME)?
+        defer Link.shut(move b)
+        let tap = Tap.new(here(b)?, 10)?
+        defer Tap.close(move tap)
+        let none = Vec.new_linear<Link>()
+        defer drop_links(move none)
+        let to = tap.at()?
+        assert echo(mut a, mut b, mut tap, mut none, to, 200000, seed, 1000 * MS)
+    }
+}
+
+test "a peer with another key is refused before anything is said" {
+    provide { std.sys.Host, bc.native.Quic } {
+        let a = open_at(bc.key.Seed.new(), HOME)?
+        defer Link.shut(move a)
+        let b = open_at(bc.key.Seed.new(), HOME)?
+        defer Link.shut(move b)
+        let (end, arrived) = fate(mut a, mut b, bc.key.Seed.new().key(), 1000 * MS, 2000)?
+        assert end is .Some(e) && e.by == .WrongKey
+        assert !arrived
+    }
+}
+
+test "a silent address ends the try" {
+    provide { std.sys.Host, bc.native.Quic } {
+        let a = open_at(bc.key.Seed.new(), HOME)?
+        defer Link.shut(move a)
+        let hole = Tap.new(NOWHERE, 0)?
+        defer Tap.close(move hole)
+        let now = 1000 * MS
+        let _ = a.dial(bc.key.Seed.new().key(), hole.at()?, now)
+        let end: Option<End> = .None
+        for _ in 0..12000 {
+            now += MS
+            if end is .None { end = closed(turn(mut a, now)) }
+        }
+        assert end is .Some(e) && e.by == .SlowHandshake
+    }
+}
+
+test "a stranger is not heard and does not stay" {
+    provide { std.sys.Host, bc.native.Quic } {
+        let a = open_at(bc.key.Seed.new(), HOME)?
+        defer Link.shut(move a)
+        let b = open_at(bc.key.Seed.new(), HOME)?
+        defer Link.shut(move b)
+        let now = 1000 * MS
+        let near = a.dial(b.key, here(b)?, now) ?? Id { slot: 0, tag: 0 }
+        let heard = false
+        let arrived = false
+        let end: Option<End> = .None
+        for _ in 0..16500 {
+            now += MS
+            for e in turn(mut a, now) {
+                match e {
+                    .Connected { .. } => {
+                        let _ = a.send(near, a.start(near) ?? 0, [1, 2, 3])
+                    },
+                    .Closed { end: why, .. } => { end = .Some(why.clone()) },
+                    _ => {},
+                }
+            }
+            for e in turn(mut b, now) {
+                match e {
+                    .Arrived { key, .. } => { arrived = key == a.key },
+                    .Stream { .. } => { heard = true },
+                    _ => {},
+                }
+            }
+        }
+        assert arrived && !heard
+        assert end is .Some(e) && e.by == .Peer && e.code == CODE_SLOW
+    }
+}
+
+test "a guest gets one stream and small windows, a member many" {
+    provide { std.sys.Host, bc.native.Quic } {
+        let a = open_at(bc.key.Seed.new(), HOME)?
+        defer Link.shut(move a)
+        let b = open_at(bc.key.Seed.new(), HOME)?
+        defer Link.shut(move b)
+        let now = 1000 * MS
+        let near = a.dial(b.key, here(b)?, now) ?? Id { slot: 0, tag: 0 }
+        let far = Id { slot: 0, tag: 0 }
+        let stream: i64 = -1
+        let taken: u64 = 0
+        let block = std.bytes.Bytes.zeroed(4096)
+        let second = true
+        for _ in 0..1000 {
+            now += MS
+            for e in turn(mut a, now) { if e is .Connected { .. } { stream = a.start(near) ?? -1 } }
+            for e in turn(mut b, now) {
+                if e is .Arrived { id, .. } {
+                    far = id
+                    assert b.host(id)
+                }
+            }
+            if stream >= 0 {
+                taken += a.send(near, stream, block.view_of()) ?? 0
+                second = a.start(near) is .Some(_)
+            }
+        }
+        assert !second
+        assert taken <= 65536 + 262144
+        let held = std.bytes.Bytes.new()
+        let _ = b.recv(far, stream, mut held, 1000000)
+        assert held.len() <= 65536 && held.len() > 0
+        b.admit(far)
+        for _ in 0..200 {
+            now += MS
+            let _ = turn(mut a, now)
+            let _ = turn(mut b, now)
+        }
+        let many: u64 = 0
+        while a.start(near) is .Some(_) { many += 1 }
+        assert many >= 32 && many <= 64
+    }
+}
+
+test "close tells the peer why" {
+    provide { std.sys.Host, bc.native.Quic } {
+        let a = open_at(bc.key.Seed.new(), HOME)?
+        defer Link.shut(move a)
+        let b = open_at(bc.key.Seed.new(), HOME)?
+        defer Link.shut(move b)
+        let to = here(b)?
+        let .Some((_, far)) = meet(mut a, mut b, to, 1000 * MS) else {
+            fail Lost { at: "no connection" }
+        }
+        let now = 5000 * MS
+        assert !b.redirect(far, to, now)
+        b.close(far, 7, "re\u{1b}voked", now)
+        let end: Option<End> = .None
+        for _ in 0..100 {
+            now += MS
+            let _ = turn(mut b, now)
+            if end is .None { end = closed(turn(mut a, now)) }
+        }
+        assert end is .Some(e) && e.by == .Peer && e.code == 7 && e.reason == "re?voked"
+        assert b.peer(far) is .Some(_)
+        now += 2000 * MS
+        let _ = turn(mut b, now)
+        assert b.peer(far) is .None
+    }
+}
+
+test "a peer that restarted ends its old connections at once" {
+    provide { std.sys.Host, bc.native.Quic } {
+        let a = open_at(bc.key.Seed.new(), HOME)?
+        defer Link.shut(move a)
+        let seed = bc.key.Seed.new()
+        let b = open_at(seed, HOME)?
+        defer Link.shut(move b)
+        let to = here(b)?
+        let met = meet(mut a, mut b, to, 1000 * MS)
+        let elsewhere = open_at(seed, HOME)?
+        Link.shut(move std.mem.replace(mut b, move elsewhere))
+        Link.shut(move std.mem.replace(mut b, open_at(seed, "127.0.0.1:${to.port}")?))
+        let .Some((near, _)) = met else { fail Lost { at: "no connection" } }
+        let now = 4000 * MS
+        let _ = a.send(near, a.start(near) ?? 0, [1])
+        let end: Option<End> = .None
+        for _ in 0..500 {
+            now += MS
+            let _ = turn(mut b, now)
+            if end is .None { end = closed(turn(mut a, now)) }
+        }
+        assert end is .Some(e) && e.by == .Reset
+    }
+}
+
+test "a connection without words lives, one without a peer ends" {
+    provide { std.sys.Host, bc.native.Quic } {
+        let a = open_at(bc.key.Seed.new(), HOME)?
+        defer Link.shut(move a)
+        let b = open_at(bc.key.Seed.new(), HOME)?
+        defer Link.shut(move b)
+        let to = here(b)?
+        let .Some((near, _)) = meet(mut a, mut b, to, 1000 * MS) else {
+            fail Lost { at: "no connection" }
+        }
+        let now = 4000 * MS
+        for _ in 0..1200 {
+            now += 100 * MS
+            assert closed(turn(mut a, now)) is .None
+            assert closed(turn(mut b, now)) is .None
+        }
+        let _ = a.send(near, a.start(near) ?? 0, [1])
+        let end: Option<End> = .None
+        for _ in 0..400 {
+            now += 100 * MS
+            if end is .None { end = closed(turn(mut a, now)) }
+        }
+        assert end is .Some(e) && e.by == .Silence
+    }
+}
+
+test "a timer that fires while the socket is full does not spin the loop" {
+    provide { std.sys.Host, bc.native.Quic } {
+        let a = open_at(bc.key.Seed.new(), HOME)?
+        defer Link.shut(move a)
+        let b = open_at(bc.key.Seed.new(), HOME)?
+        defer Link.shut(move b)
+        let to = here(b)?
+        let start = 1000 * MS
+        let .Some(_) = meet(mut a, mut b, to, start) else { fail Lost { at: "no connection" } }
+        let .Some(due) = a.deadline(start) else { fail Lost { at: "no timer" } }
+        a.held = .Some(Held { len: 1, to })
+        a.tick(due)
+        assert (a.deadline(due) ?? NEVER) > due
+    }
+}
+
+test "a client behind a NAT that forgets keeps its connection" {
+    provide { std.sys.Host, bc.native.Quic } {
+        let a = open_at(bc.key.Seed.new(), HOME)?
+        defer Link.shut(move a)
+        let b = open_at(bc.key.Seed.new(), HOME)?
+        defer Link.shut(move b)
+        let tap = Tap.new(here(b)?, 0)?
+        defer Tap.close(move tap)
+        let dice = std.rand.seeded(1)
+        let now = 1000 * MS
+        let near = a.dial(b.key, tap.at()?, now) ?? Id { slot: 0, tag: 0 }
+        let far = Id { slot: 0, tag: 0 }
+        let stream: i64 = -1
+        let heard = std.bytes.Bytes.new()
+        let before = NOWHERE
+        for step in 0..3000 {
+            now += MS
+            tap.pass(mut dice)
+            for e in turn(mut a, now) { if e is .Connected { .. } { stream = a.start(near) ?? -1 } }
+            for e in turn(mut b, now) {
+                match e {
+                    .Arrived { id, .. } => {
+                        far = id
+                        b.admit(id)
+                    },
+                    .Stream { id, stream: s, .. } => {
+                        let _ = b.recv(id, s, mut heard, 1000)
+                    },
+                    .Closed { .. } => { fail Lost { at: "closed" } },
+                    _ => {},
+                }
+            }
+            if step == 1000 {
+                let _ = a.send(near, stream, [1])
+            }
+            if step == 1500 {
+                assert b.peer(far) is .Some((_, at))
+                    && at == address(bc.native.Quic.udp_port(tap.out.borrow().raw_fd()))?
+                tap.rebind()?
+            }
+            if step == 1600 {
+                let _ = a.send(near, stream, [2])
+            }
+            if step == 1601 {
+                tap.rebind()?
+                let _ = a.send(near, stream, [3])
+            }
+        }
+        assert heard.len() == 3
+        assert b.peer(far) is .Some((_, at))
+            && at == address(bc.native.Quic.udp_port(tap.out.borrow().raw_fd()))?
+        before = here(b)?
+        assert a.redirect(near, before, now)
+        for _ in 0..500 {
+            now += MS
+            tap.pass(mut dice)
+            let _ = turn(mut a, now)
+            let _ = turn(mut b, now)
+        }
+        assert a.peer(near) is .Some((_, at)) && at == before
+        let passed = tap.passed
+        let _ = a.send(near, stream, [4])
+        for _ in 0..100 {
+            now += MS
+            tap.pass(mut dice)
+            let _ = turn(mut a, now)
+            for e in turn(mut b, now) {
+                if e is .Stream { id, stream: s, .. } {
+                    let _ = b.recv(id, s, mut heard, 1000)
+                }
+            }
+        }
+        assert heard.len() == 4 && tap.passed == passed
+    }
+}
+
+test "streams that nobody reads do not hold back the others" {
+    provide { std.sys.Host, bc.native.Quic } {
+        let a = open_at(bc.key.Seed.new(), HOME)?
+        defer Link.shut(move a)
+        let b = open_at(bc.key.Seed.new(), HOME)?
+        defer Link.shut(move b)
+        let to = here(b)?
+        let .Some((near, far)) = meet(mut a, mut b, to, 1000 * MS) else {
+            fail Lost { at: "no connection" }
+        }
+        let now = 4000 * MS
+        let block = std.bytes.Bytes.zeroed(65536)
+        for _ in 0..200 {
+            let s = a.start(near) ?? -1
+            assert s >= 0
+            let took = 0u64
+            for _ in 0..20 {
+                now += MS
+                took += a.send(near, s, block.view_of()) ?? 0
+                let _ = turn(mut a, now)
+                let _ = turn(mut b, now)
+            }
+            assert took >= 65536
+            b.drop(far, s, 0)
+            for _ in 0..5 {
+                now += MS
+                let _ = turn(mut b, now)
+                let _ = turn(mut a, now)
+            }
+            a.drop(near, s, 0)
+            for _ in 0..5 {
+                now += MS
+                let _ = turn(mut a, now)
+                let _ = turn(mut b, now)
+            }
+        }
+    }
+}
+
+test "noise and floods of handshakes cost bounded memory, and members still get in"(seed: u64) {
+    provide { std.sys.Host, bc.native.Quic } {
+        let a = open_at(bc.key.Seed.new(), HOME)?
+        defer Link.shut(move a)
+        let b = open_at(bc.key.Seed.new(), HOME)?
+        defer Link.shut(move b)
+        let to = here(b)?
+        let noise = socket()?
+        defer std.sys.Net.close_quiet(move noise)
+        let dice = std.rand.seeded(seed)
+        let now = 1000 * MS
+        for _ in 0..2000 {
+            let junk = std.bytes.Bytes.new()
+            for _ in 0..dice.range_u64(1, 1300) { junk.push_byte((dice.below(256)).to_u8()) }
+            if dice.below(2) == 0 {
+                junk.resize(1200, 0)
+                let head = [0xc3u8, 0, 0, 0, 1, 16]
+                for i in 0..6 { junk.set(i, head[i]) }
+            }
+            let _ = bc.native.Quic.udp_send(noise.borrow().raw_fd(), junk.view_of(), to)
+            now += MS / 10
+            let _ = turn(mut b, now)
+        }
+        assert b.slots.is_empty()
+        for _ in 0..40 {
+            let _ = a.dial(b.key, to, now)
+            let _ = turn(mut a, now)
+            let _ = turn(mut b, now)
+        }
+        assert b.slots.len() <= MAX_FROM_ONE
+        now += 15000 * MS
+        let _ = turn(mut a, now)
+        now += 15000 * MS
+        let _ = turn(mut b, now)
+        assert meet(mut a, mut b, to, now) is .Some(_)
+    }
+}

@@ -1,0 +1,310 @@
+namespace bc.core
+
+test "a wait for text goes on when its line breaks, and hears what came meanwhile" {
+    provide {
+        bc.group.Sys,
+        std.sys.Host,
+        bc.native.Quic,
+        std.os.Libc,
+        pty.PtySys,
+        std.sys.ProcSys,
+        bc.pidfd.Sys,
+        bc.child.Linux,
+    } {
+        let s = Sites.two(bc.space.FULL)?
+        defer Sites.close(move s)
+        let met = s.meet()?
+        assert has(met, "connected")
+        assert has(s.ask(0, "terminal.run", "{\"line\":\"cat\"}")?, "t1")
+        s.all[1].me.tx.push_str(
+            "{\"id\":7,\"method\":\"terminal.wait\",\"params\":{\"terminal\":\"one/t1\",\"output\":\"finally\"}}\n",
+        )
+        assert s.until(0, |c| c.waits.any({ w => !w.mark.is_empty() }))?
+        let mark = s.all[0].core.waits[0].mark.clone()
+        s.cut()
+        settle_clients(mut s.all[0].core)?
+        assert s.all[0].core.waits.len() == 1 && s.all[0].core.waits[0].is_parked()
+        s.all[0].core.waits[0].found = true
+        let end = std.sys.Clock.now() + LONG_NS
+        while s.all[1].me.rx.len() == 0 && std.sys.Clock.now() < end { s.turn()? }
+        let said = std.text.from_utf8_lossy(s.all[1].me.rx.view_of())
+        assert has(said, "\"id\":7") && has(said, "\"reason\":\"output\"")
+        s.all[1].me.rx.clear()
+        let from = s.heard_from()
+        let again = s.press(
+            from,
+            "terminal.wait",
+            "{\"terminal\":\"t1\",\"output\":\"finally\",\"mark\":\"${mark}\",\"again\":true}",
+        )
+        assert s.pressed(again) == "" && s.all[0].core.waits.len() == 1
+    }
+}
+
+priv fn wait_params(mark: str) -> str {
+    "{\"terminal\":\"t1\",\"output\":\"never\",\"mark\":\"${mark}\"}"
+}
+
+test "waits that nobody comes back for end, and leave room for new ones" {
+    provide {
+        bc.group.Sys,
+        std.sys.Host,
+        bc.native.Quic,
+        std.os.Libc,
+        pty.PtySys,
+        std.sys.ProcSys,
+        bc.pidfd.Sys,
+        bc.child.Linux,
+    } {
+        let s = Sites.two(bc.space.FULL)?
+        defer Sites.close(move s)
+        let met = s.meet()?
+        assert has(met, "connected")
+        assert has(s.ask(0, "terminal.run", "{\"line\":\"cat\"}")?, "t1")
+        let from = s.heard_from()
+        let id = s.press(from, "terminal.wait", wait_params("m0"))
+        for n in 1..MEMBER_SEARCHES { s.press_more(id, "terminal.wait", wait_params("m$n")) }
+        s.press_more(id, "terminal.wait", wait_params("more"))
+        assert has(s.pressed(id), "\"kind\":\"busy\"")
+        assert s.all[0].core.waits.len() == MEMBER_SEARCHES
+        s.cut()
+        settle_clients(mut s.all[0].core)?
+        assert s.all[0].core.waits.len() == MEMBER_SEARCHES
+        let again = "{\"terminal\":\"t1\",\"output\":\"never\",\"mark\":\"m5\",\"again\":true}"
+        let owner = s.all[0].core.waits[5].owner
+        s.all[0].core.waits[5].owner = .Some(s.all[0].core.rooms[0].node.me)
+        let stolen = s.press(from, "terminal.wait", again)
+        assert has(s.pressed(stolen), "\"kind\":\"lost\"")
+        s.all[0].core.waits[5].owner = owner
+        let next = s.press(from, "terminal.wait", wait_params("next"))
+        assert s.pressed(next) == "" && s.all[0].core.waits.len() == MEMBER_SEARCHES
+        assert s.all[0].core.waits.all({ w => w.mark != "m0" })
+        for n in 0..s.all[0].core.waits.len() {
+            if s.all[0].core.waits[n].is_parked() { s.all[0].core.waits[n].deadline = .Some(0) }
+        }
+        answer(mut s.all[0].core)
+        assert s.all[0].core.waits.len() == 1
+    }
+}
+
+test "a call that changes nothing goes out once more after a cut, and one that changes something does not" {
+    provide {
+        bc.group.Sys,
+        std.sys.Host,
+        bc.native.Quic,
+        std.os.Libc,
+        pty.PtySys,
+        std.sys.ProcSys,
+        bc.pidfd.Sys,
+        bc.child.Linux,
+    } {
+        let s = Sites.two(bc.space.FULL)?
+        defer Sites.close(move s)
+        let met = s.meet()?
+        assert has(met, "connected")
+        let .Some(m) = s.all[1].core.links.at("one") else { fail Late { what: "one" } }
+        let n = s.all[1].core.links.machines[m].n
+        let why = bc.api.refuse("unavailable", "lost the line")
+        s.all[1].core.links.calls.clear()
+        for method in ["terminal.get", "terminal.send"] {
+            s.all[1].core.links.calls.push(
+                Call {
+                    machine: n,
+                    client: 99,
+                    method: method.clone(),
+                    sent: true,
+                    deadline: .Some(5),
+                },
+            )
+        }
+        lose_calls(mut s.all[1].core, m, why)
+        assert s.all[1].core.links.calls.len() == 1
+        let one = s.all[1].core.links.calls[0].clone()
+        assert one.method == "terminal.get" && one.again && !one.sent && one.ends() == .Some(5)
+        s.all[1].core.links.calls[0].sent = true
+        lose_calls(mut s.all[1].core, m, why)
+        assert s.all[1].core.links.calls.is_empty()
+        for again in [false, true] {
+            s.all[1].core.links.machines[m].known.blocked = again
+            s.all[1].core.links.calls.push(
+                Call { machine: n, client: 99, method: "terminal.wait", again: true },
+            )
+            refuse_unsent(mut s.all[1].core, m)
+            assert s.all[1].core.links.calls.is_empty() == again
+        }
+    }
+}
+
+const CAT: str = "{\"kind\":\"exec\",\"argv\":[\"cat\"]}"
+
+test "a stream needs the right full, and says exactly what it is for" {
+    provide {
+        bc.group.Sys,
+        std.sys.Host,
+        bc.native.Quic,
+        std.os.Libc,
+        pty.PtySys,
+        std.sys.ProcSys,
+        bc.pidfd.Sys,
+        bc.child.Linux,
+    } {
+        let s = Sites.two(rights(.Talk, .Full))?
+        defer Sites.close(move s)
+        assert s.meet()? == "connected"
+        let from = s.heard_from()
+        let talks = s.wire(from)
+        assert has(s.open(talks, CAT), "\"kind\":\"denied\"") && s.all[0].core.flows.is_empty()
+        s.allow(.Full, .Full)?
+        let id = s.wire(from)
+        for bad in [
+            "{\"kind\":\"exec\"}",
+            "{\"kind\":\"exec\",\"argv\":[\"cat\"],\"line\":\"cat\"}",
+            "{\"kind\":\"exec\",\"argv\":[\"cat\"],\"port\":80}",
+            "{\"kind\":\"tcp\"}",
+            "{\"kind\":\"tcp\",\"port\":0}",
+            "{\"kind\":\"tcp\",\"port\":80,\"cwd\":\"/\"}",
+            "{\"kind\":\"tcp\",\"port\":80,\"host\":\"10.0.0.1\"}",
+            "{\"kind\":\"udp\",\"port\":80}",
+            "{\"kind\":\"exec\",\"argv\":[\"cat\"],\"on\":\"third\"}",
+        ] {
+            assert has(s.open(id, bad), "\"error\"") && s.all[0].core.flows.is_empty()
+        }
+        assert has(s.open(id, CAT), "\"channel\":") && s.all[0].core.flows.len() == 1
+        assert s.push(
+            id,
+            0,
+            bc.wire.DATA,
+            std.bytes.of_str(
+                "{\"id\":2,\"method\":\"stream.check\",\"params\":{\"on\":\"x\"}}\n",
+            ).view_of(),
+        )
+        assert s.reads_until(id, "\"error\"")?
+    }
+}
+
+test "streams of a line have a limit, and frames for one that has ended harm nobody" {
+    provide {
+        bc.group.Sys,
+        std.sys.Host,
+        bc.native.Quic,
+        std.os.Libc,
+        pty.PtySys,
+        std.sys.ProcSys,
+        bc.pidfd.Sys,
+        bc.child.Linux,
+    } {
+        let s = Sites.two(bc.space.FULL)?
+        defer Sites.close(move s)
+        assert s.meet()? == "connected"
+        let from = s.heard_from()
+        let id = s.wire(from)
+        let port = "{\"kind\":\"tcp\",\"port\":9}"
+        for _ in 0..MAX_FLOWS { assert has(s.open(id, port), "\"channel\":") }
+        assert has(s.open(id, port), "\"unavailable\"")
+        let channel = s.all[0].core.flows[0].channel
+        assert s.push(id, channel, bc.wire.CLOSE, [])
+        assert s.until(0, |c| flows_of(c, id) == 0)?
+        for kind in [bc.wire.DATA, bc.wire.CLOSE, bc.wire.END] {
+            assert s.push(id, channel, kind, [])
+        }
+        assert s.push(id, channel, bc.wire.CREDIT, [1, 0, 0, 0])
+    }
+}
+
+test "a line that sends more than its credit is cut, and so is one that gives too much" {
+    provide {
+        bc.group.Sys,
+        std.sys.Host,
+        bc.native.Quic,
+        std.os.Libc,
+        pty.PtySys,
+        std.sys.ProcSys,
+        bc.pidfd.Sys,
+        bc.child.Linux,
+    } {
+        let s = Sites.two(bc.space.FULL)?
+        defer Sites.close(move s)
+        assert s.meet()? == "connected"
+        let from = s.heard_from()
+        let port = "{\"kind\":\"tcp\",\"port\":9}"
+        let id = s.wire(from)
+        assert has(s.open(id, port), "\"channel\":")
+        let piece: Vec<u8> = Vec.filled(bc.wire.MAX_PIECE, 0)
+        let channel = s.all[0].core.flows[0].channel
+        for _ in 0..bc.wire.FIRST_CREDIT / bc.wire.MAX_PIECE {
+            assert s.push(id, channel, bc.wire.DATA, piece.view_of())
+        }
+        assert !s.push(id, channel, bc.wire.DATA, [0])
+        let other = s.wire(from)
+        assert has(s.open(other, port), "\"channel\":")
+        let next = s.all[0].core.flows[s.all[0].core.flows.len() - 1].channel
+        assert !s.push(other, next, bc.wire.CREDIT, [1, 0, 0, 0])
+        let third = s.wire(from)
+        assert has(s.open(third, port), "\"channel\":")
+        let last = s.all[0].core.flows[s.all[0].core.flows.len() - 1].channel
+        assert s.push(third, last, bc.wire.END, [])
+        assert !s.push(third, last, bc.wire.DATA, [0])
+    }
+}
+
+test "a stream ends with the right that it needs, and says why" {
+    provide {
+        bc.group.Sys,
+        std.sys.Host,
+        bc.native.Quic,
+        std.os.Libc,
+        pty.PtySys,
+        std.sys.ProcSys,
+        bc.pidfd.Sys,
+        bc.child.Linux,
+    } {
+        let s = Sites.two(bc.space.FULL)?
+        defer Sites.close(move s)
+        assert s.meet()? == "connected"
+        let from = s.heard_from()
+        let id = s.wire(from)
+        assert has(s.open(id, "{\"kind\":\"tcp\",\"port\":9}"), "\"channel\":")
+        s.allow(.Talk, .Full)?
+        assert s.reads_until(id, "ran until now")? && flows_of(s.all[0].core, id) == 0
+        s.allow(.Full, .Full)?
+        let next = s.wire(from)
+        assert has(s.open(next, "{\"kind\":\"tcp\",\"port\":9}"), "\"channel\":")
+        let channel = s.all[0].core.flows[s.all[0].core.flows.len() - 1].channel
+        for m in 0..s.all[0].core.links.machines.len() {
+            s.all[0].core.links.machines[m].known.blocked = true
+        }
+        assert s.push(next, channel, bc.wire.DATA, [0]) && flows_of(s.all[0].core, next) == 0
+    }
+}
+
+test "a machine without room for a file does not keep its sender for ever" {
+    provide {
+        bc.group.Sys,
+        std.sys.Host,
+        bc.native.Quic,
+        std.os.Libc,
+        pty.PtySys,
+        std.sys.ProcSys,
+        bc.pidfd.Sys,
+        bc.child.Linux,
+    } {
+        let s = Sites.two(bc.space.FULL)?
+        defer Sites.close(move s)
+        assert s.meet()? == "connected"
+        assert has(s.ask(0, "terminal.run", "{\"line\":\"cat\"}")?, "t1")
+        let own = s.enter(.Local)
+        assert s.fill_places(own) == MAX_ALL_TRANSFERS
+        let data = "AAAA".repeat(LAST_WHOLE / 2)
+        s.all[1].me.tx.push_str(
+            "{\"id\":1,\"method\":\"terminal.put\",\"params\":{\"terminal\":\"one/t1\",\"name\":\"big\",\"data\":\"$data\"}}\n",
+        )
+        assert s.until(1, |c| c.links.calls.any(|one| one.begun is .Some(_)))?
+        assert s.all[1].me.rx.len() == 0
+        for k in 0..s.all[1].core.links.calls.len() {
+            let begun = s.all[1].core.links.calls[k].begun
+            if begun is .Some(t) { s.all[1].core.links.calls[k].begun = .Some(t - ROOM_LIMIT_NS) }
+        }
+        let end = std.sys.Clock.now() + LONG_NS
+        while std.sys.Clock.now() < end && s.all[1].me.rx.len() == 0 { s.turn()? }
+        assert has(std.text.from_utf8_lossy(s.all[1].me.rx.view_of()), NO_ROOM)
+    }
+}

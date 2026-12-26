@@ -1,0 +1,364 @@
+namespace bc.core
+
+/// Raw bytes of a file in its first piece: the line may be slow. A file that is not larger always goes in one call. All
+/// of these are divisible by 3, so that a piece of the base64 text is base64 text too.
+const FIRST_PIECE: u64 = 4098
+
+/// The largest file that goes in one call. Pieces cost a round trip each, and until this size that is most of the time.
+const LAST_WHOLE: u64 = 65535
+const LAST_PIECE: u64 = 1048575
+
+/// Other calls on a slow line wait about this long for a piece.
+const CARRY_NS: u64 = 350 * MS
+
+/// When a core has no room for one more file, it is asked again after this time.
+const ROOM_NS: u64 = 100 * MS
+
+/// Then the caller hears that there is no room. A file that stands still there has lost its place before.
+const ROOM_LIMIT_NS: u64 = PIECE_NS
+
+/// What a piece of another core may have.
+const MAX_CHUNK: u64 = 1048576
+
+/// Files on their way at the same time, from all clients.
+const MAX_ALL_TRANSFERS: u64 = 16
+
+/// The core that sends knows by these words that it can wait for room.
+const NO_ROOM: str = "too many files are on their way already"
+
+/// How long the next piece may take. The slowest link that still works sends one in less.
+const PIECE_NS: u64 = 120000 * MS
+
+/// A file that comes in pieces. They go into `part`, a hidden file, so that its size costs no memory here.
+struct Transfer {
+    client: u64,
+    id: str,
+    terminal: u32,
+    name: str,
+    size: u64,
+    got: u64,
+    part: str,
+    until: u64,
+}
+
+priv fn put_begin(
+    mut c: Core,
+    client: u64,
+    a: bc.ask.PutBegin,
+    now: u64,
+) -> str needs { std.sys.Fs } fails { bc.api.Refusal } {
+    let id = a.transfer
+    let i = named(c, a.terminal)?
+    let name = put_name(a.name)?
+    let size = a.bytes
+    if !good_transfer(id) {
+        fail bc.api.refuse("invalid_params", "a transfer is named by 16 to 64 hex digits")
+    }
+    if size > MAX_PIECE {
+        fail bc.api.refuse("invalid_params", "a file has at most ${MAX_PIECE} bytes")
+    }
+    if transfer(c, client, id) is .Some(_) {
+        fail bc.api.refuse("invalid_params", "this transfer has begun already")
+    }
+    let holders: Vec<u64> = []
+    for t in c.transfers { holders.push(t.client) }
+    if holders.len() >= MAX_ALL_TRANSFERS || is_out_of_places(c, client, holders) {
+        fail bc.api.advise("unavailable", NO_ROOM, "try again in a moment")
+    }
+    let part = new_part(c, i, "$client-$id")?
+    c.transfers.push(
+        Transfer {
+            client,
+            id: id.clone(),
+            terminal: c.terms[i].id,
+            name,
+            size,
+            got: 0,
+            part,
+            until: now + PIECE_NS,
+        },
+    )
+    "{\"transfer\":${std.json.encode(id)}}"
+}
+
+/// A piece that does not fit is refused, and the transfer waits for the right one.
+priv fn put_chunk(
+    mut c: Core,
+    client: u64,
+    a: bc.ask.PutChunk,
+    now: u64,
+) -> str needs { std.sys.Fs } fails { bc.api.Refusal } {
+    let bytes = decoded(a.data, MAX_CHUNK)?
+    let .Some(k) = transfer(c, client, a.transfer) else { fail no_transfer() }
+    let have = c.transfers[k].got
+    if a.offset != have || bytes.len() > c.transfers[k].size - have {
+        fail bc.api.refuse("invalid_params", "this piece does not follow the first ${have} bytes")
+    }
+    try {
+        let _ = receiver(c, c.transfers[k])?
+        write_part(c.transfers[k].part, have, bytes.view_of())?
+    } catch {
+        why => {
+            end_transfer(mut c, k)
+            fail why
+        },
+    }
+    c.transfers[k].got = have + bytes.len()
+    if !bytes.is_empty() { c.transfers[k].until = now + PIECE_NS }
+    "{\"bytes\":${c.transfers[k].got}}"
+}
+
+/// It ends the transfer in any case.
+priv fn put_finish(
+    mut c: Core,
+    client: u64,
+    a: bc.ask.PutEnd,
+) -> bc.api.FileDone needs { std.sys.Fs } fails { bc.api.Refusal } {
+    let .Some(k) = transfer(c, client, a.transfer) else { fail no_transfer() }
+    let one = c.transfers[k].clone()
+    defer end_transfer(mut c, k)
+    if one.got != one.size {
+        fail bc.api.refuse("invalid_params", "${one.got} of ${one.size} bytes came")
+    }
+    land(c, receiver(c, one)?, one.name, one.part, one.size)?
+}
+
+priv fn put_abort(
+    mut c: Core,
+    client: u64,
+    a: bc.ask.PutEnd,
+) needs { std.sys.Fs } fails { bc.api.Refusal } {
+    if !good_transfer(a.transfer) { fail bc.api.refuse("invalid_params", "that is no transfer") }
+    let .Some(k) = transfer(c, client, a.transfer) else { fail no_transfer() }
+    end_transfer(mut c, k)
+}
+
+/// The index of the terminal that gets the file.
+priv fn receiver(c: Core, one: Transfer) -> u64 fails { bc.api.Refusal } {
+    let .Some(i) = find(c, one.terminal) else {
+        fail bc.api.refuse("not_found", "its terminal is gone")
+    }
+    if !c.terms[i].live() {
+        fail bc.api.refuse("finished", "${c.terms[i].info.address} has finished")
+    }
+    i
+}
+
+priv fn no_transfer() -> bc.api.Refusal {
+    bc.api.refuse(
+        "not_found",
+        "no such transfer, or its next piece took more than ${PIECE_NS / 1000000000} s",
+    )
+}
+
+priv fn transfer(c: Core, client: u64, id: str) -> Option<u64> {
+    for k in 0..c.transfers.len() {
+        if c.transfers[k].client == client && c.transfers[k].id == id { return .Some(k) }
+    }
+    .None
+}
+
+priv fn end_transfer(mut c: Core, k: u64) needs { std.sys.Fs } {
+    if c.transfers.try_remove(k) is .Some(one) { std.sys.Fs.remove(one.part) ?? () }
+}
+
+priv fn end_transfers_of(mut c: Core, client: u64) needs { std.sys.Fs } {
+    let k: u64 = 0
+    while k < c.transfers.len() {
+        if c.transfers[k].client == client { end_transfer(mut c, k) } else { k += 1 }
+    }
+}
+
+priv fn transfers_due(mut c: Core, now: u64) needs { std.sys.Fs } {
+    let k: u64 = 0
+    while k < c.transfers.len() {
+        if c.transfers[k].until <= now { end_transfer(mut c, k) } else { k += 1 }
+    }
+}
+
+priv fn good_transfer(id: str) -> bool {
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        if !(b >= '0' && b <= '9' || b >= 'a' && b <= 'f' || b >= 'A' && b <= 'F') { return false }
+    }
+    id.len() >= 16 && id.len() <= 64
+}
+
+/// How far a put in pieces is.
+struct Parcel {
+    id: str,
+    /// How much of `Call.cargo` went out.
+    at: u64 = 0,
+    /// Raw bytes of the next piece, or of the one that is out.
+    size: u64 = FIRST_PIECE,
+}
+
+/// Whether a file of `size` raw bytes goes to machine `m` in one call. Behind another large file it takes turns with that
+/// one, so that no queue of files holds up the other calls.
+priv fn goes_whole(c: Core, m: u64, size: u64) -> bool {
+    if size <= FIRST_PIECE { return true }
+    if size > c.links.machines[m].carries { return false }
+    for one in c.links.calls {
+        if one.machine != c.links.machines[m].n { continue }
+        if one.kind is .Piece(_) || one.kind is .Put(n) && n > FIRST_PIECE { return false }
+    }
+    true
+}
+
+/// `size` raw bytes were on the line to machine `m` for `took` ns, with the way there and back. Gives the time without
+/// that way.
+priv fn measured(mut c: Core, m: u64, size: u64, took: u64) -> u64 {
+    let quickest = std.num.min(c.links.machines[m].quickest, took)
+    c.links.machines[m].quickest = quickest
+    if size > 0 {
+        c.links.machines[m].carries = std.num.min(carried(size, took - quickest), LAST_WHOLE)
+    }
+    took - quickest
+}
+
+/// Changes a put of `size` raw bytes into the first of its steps. The transfer is `there` for the other core.
+priv fn in_pieces(
+    mut c: Core,
+    mut one: Call,
+    p: std.json.Cursor,
+    size: u64,
+) fails { std.json.Bad } {
+    let cargo = p.field("data")?.as_str()?.clone()
+    c.links.next_call += 1
+    let digits = "${c.links.next_call}"
+    let id = "${"0000000000000000"[0..16 - std.num.min(digits.len(), 16)]}${digits}"
+    one.method = "terminal.put_begin"
+    one.kind = .Piece(Parcel { id: id.clone() })
+    one.cargo = cargo
+    one.parts.push("\"bytes\":${size}")
+    one.parts.push(part("transfer", id))
+}
+
+/// One step of a put was done there: the next one, or the answer after the last.
+priv fn next_piece(
+    mut c: Core,
+    m: u64,
+    mut one: Call,
+    done: Parcel,
+    result: std.json.Cursor,
+) -> Option<
+    str,
+> needs { std.sys.Clock, std.sys.Fs, std.os.Libc } fails { bc.api.Refusal, std.json.Bad } {
+    if one.method == "terminal.put_finish" {
+        return .Some(
+            result_line(
+                one.request,
+                c.links.machines[m].names(one.there).answer("terminal.put", result)?,
+            ),
+        )
+    }
+    let whole = done.at >= one.cargo.len()
+    let took = measured(
+        mut c,
+        m,
+        if one.is_chunk() && !whole { done.size } else { 0 },
+        std.sys.Clock.now() - one.sent_at,
+    )
+    let next = Call {
+        machine: one.machine,
+        client: one.client,
+        request: one.request.clone(),
+        method: if whole { "terminal.put_finish" } else { "terminal.put_chunk" },
+        kind: .Piece(
+            Parcel {
+                size: if one.is_chunk() { fitting(done.size, took) } else { done.size },
+                ..done.clone(),
+            },
+        ),
+        parts: [part("transfer", done.id)],
+        cargo: if whole { "" } else { std.mem.replace(mut one.cargo, "") },
+    }
+    submit(mut c, m, move next)?
+    .None
+}
+
+/// The size of the next piece, after one of `size` bytes was on the line for `took` ns.
+priv fn fitting(size: u64, took: u64) -> u64 {
+    let most = std.num.min(size * 2, LAST_PIECE)
+    std.num.max(std.num.min(carried(size, took), most), FIRST_PIECE) / 3 * 3
+}
+
+/// How much a line that needed `took` ns for `size` bytes carries while other calls wait.
+priv fn carried(size: u64, took: u64) -> u64 { size * CARRY_NS / std.num.max(took, 1) }
+
+fn Call.is_chunk(one: Call) -> bool { one.method == "terminal.put_chunk" }
+
+/// Whether the piece on the line to machine `m` is late. Its bytes can still be on their way, and another piece behind
+/// them would only wait too.
+priv fn stuck(c: Core, m: u64) -> bool {
+    for one in c.links.calls { if one.machine == c.links.machines[m].n && one.late { return true } }
+    false
+}
+
+priv fn piece_late(c: Core, m: u64, which: str) -> bc.api.Refusal {
+    bc.api.advise(
+        "unavailable",
+        "${c.links.machines[m].known.name} didn't answer $which piece within ${machine_s(c)} s",
+        "try again in a moment",
+    )
+}
+
+/// One piece at a time is on a line, and the files take turns.
+priv fn send_piece_to(mut c: Core, m: u64) needs { std.sys.Clock } {
+    if c.links.machines[m].state != "connected" { return }
+    let first: Option<u64> = .None
+    for k in 0..c.links.calls.len() {
+        let one = c.links.calls[k]
+        if one.machine != c.links.machines[m].n || !one.is_chunk() { continue }
+        if one.sent { return }
+        if first is .None { first = .Some(k) }
+    }
+    if first is .Some(k) { transmit(mut c, m, k) }
+}
+
+/// The piece `k` is late. Its caller hears of it, and so does everyone who waits behind it. It stays in the list, without
+/// a caller, until its answer comes or its line is given up.
+priv fn piece_due(mut c: Core, m: u64, k: u64, now: u64) {
+    if c.links.calls[k].late {
+        let _ = c.links.calls.try_remove(k)
+        give_up(
+            mut c,
+            m,
+            bc.api.refuse("unreachable", piece_late(c, m, "a").message),
+        )
+        return
+    }
+    c.links.calls[k].late = true
+    c.links.calls[k].deadline = .Some(now + 2 * c.config.last.machine_ns)
+    let why = piece_late(c, m, "a")
+    disappoint(mut c, forsaken(mut c, k), why)
+    let behind = piece_late(c, m, "an earlier")
+    let n = c.links.machines[m].n
+    let all: Vec<Call> = std.mem.replace(mut c.links.calls, [])
+    for one in move all {
+        if one.machine == n && one.kind is .Piece(_) && !one.sent {
+            disappoint(mut c, one, behind)
+        } else { c.links.calls.push(one) }
+    }
+}
+
+/// Takes the caller away from piece `k`, which keeps its place on the line.
+priv fn forsaken(mut c: Core, k: u64) -> Call {
+    c.links.calls[k].cargo = ""
+    let one = c.links.calls[k].clone()
+    c.links.calls[k].client = NOBODY
+    one
+}
+
+/// Nobody waits for this call any more, so the other core may forget what it got.
+priv fn abandon(mut c: Core, one: Call) {
+    let .Piece(p) = one.kind else { return }
+    if one.client == NOBODY || one.method == "terminal.put_begin" && !one.sent { return }
+    if c.links.by_number(one.machine) is .Some(m) {
+        tell_machine(
+            mut c,
+            m,
+            "{\"jsonrpc\":\"2.0\",\"method\":\"terminal.put_abort\",\"params\":{\"transfer\":\"${p.id}\"}}",
+        )
+    }
+}

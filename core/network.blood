@@ -1,0 +1,592 @@
+namespace bc.core
+
+/// Enough of a key or an id to name one thing, and too little to do it by accident.
+const MIN_PREFIX: u64 = 8
+
+/// Past this a deadline is a typing mistake.
+const MAX_LIFE_S: u64 = 3153600000
+
+/// How long a space stays open after its last word, so that the others get it.
+const LAST_WORD_NS: u64 = 2000000000
+
+const ONLY_LEVELS: str = "use one of: none, see, talk, full"
+
+priv fn no_space() -> bc.api.Refusal {
+    bc.api.advise(
+        "unavailable",
+        "this core is in no space",
+        "bc space new NAME, or bc space join INVITE",
+    )
+}
+
+/// The space that a caller means. One that is still joining has no name yet and is known by its id.
+priv fn room_for(c: Core, space: Option<str>) -> u64 fails { bc.api.Refusal } {
+    if c.rooms.is_empty() { fail no_space() }
+    let .Some(asked) = space else {
+        if c.rooms.len() == 1 { return 0 }
+        let names: Vec<str> = []
+        for r in 0..c.rooms.len() { names.push(c.rooms[r].called()) }
+        fail bc.api.advise(
+            "invalid_params",
+            "this core is in more than one space: ${std.text.join(names, ", ")}",
+            "name one with --space",
+        )
+    }
+    let found: Vec<u64> = []
+    for r in 0..c.rooms.len() {
+        let id = std.enc.hex_str(c.rooms[r].node.id())
+        if c.rooms[r].called() == asked || asked.len() >= MIN_PREFIX && id.starts_with(asked) {
+            found.push(r)
+        }
+    }
+    if found.len() == 1 { return found[0] }
+    let shown = bc.api.clip(bc.api.clean(asked), MAX_NAME)
+    if found.len() > 1 {
+        fail bc.api.advise(
+            "invalid_params",
+            "$shown means more than one space",
+            "use its id: bc space ls",
+        )
+    }
+    fail bc.api.advise("not_found", "this core is in no space $shown", "names: bc space ls")
+}
+
+fn Room.called(r: Room) -> str {
+    if r.node.home() is .Some(home) { home.name } else { std.enc.hex_str(r.node.id()) }
+}
+
+priv fn home_of(c: Core, r: u64) -> bc.space.State fails { bc.api.Refusal } {
+    let .Some(home) = c.rooms[r].node.home() else {
+        fail bc.api.advise("unavailable", "this core is still joining the space", "bc space ls")
+    }
+    home
+}
+
+priv fn level(word: str) -> bc.space.Level fails { bc.api.Refusal } {
+    match word {
+        "none" => .Nothing,
+        "see" => .See,
+        "talk" => .Talk,
+        "full" => .Full,
+        _ => fail bc.api.advise(
+            "invalid_params",
+            "${bc.api.clip(bc.api.clean(word), MAX_NAME)} is no level of access",
+            ONLY_LEVELS,
+        ),
+    }
+}
+
+/// Rights that let nobody do anything in either direction would only leave a dead line in every list.
+priv fn some_use(rights: bc.space.Rights) fails { bc.api.Refusal } {
+    if rights.gets == .Nothing && rights.gives == .Nothing {
+        fail bc.api.advise(
+            "invalid_params",
+            "none in both directions: no machine could use the other",
+            "give see, talk or full in one direction; to put a machine out: bc space revoke NAME",
+        )
+    }
+}
+
+/// `7d` in seconds.
+priv fn seconds(text: str) -> u64 fails { bc.api.Refusal } {
+    let wrong = bc.api.advise(
+        "invalid_params",
+        "${bc.api.clip(bc.api.clean(text), MAX_NAME)} is no duration",
+        "use a number and s, m, h or d, for example 7d; at most 100 years",
+    )
+    if text.len() < 2 { fail wrong }
+    let unit: u64 = match text.byte(text.len() - 1) {
+        's' => 1,
+        'm' => 60,
+        'h' => 3600,
+        'd' => 86400,
+        _ => fail wrong,
+    }
+    let whole = std.num.parse_u64(text[0..text.len() - 1]) ?? 0
+    if whole == 0 || whole > MAX_LIFE_S / unit { fail wrong }
+    whole * unit
+}
+
+priv fn number_of_port(port: Option<u64>) -> u16 fails { bc.api.Refusal } {
+    let n = port ?? 0
+    if n > 65535 { fail bc.api.refuse("invalid_params", "a port is at most 65535") }
+    n.to_u16()
+}
+
+/// Seconds since 1970, or nothing when it never ends.
+priv fn end_of(until: u64) -> Option<u64> {
+    if until == bc.space.NEVER { .None } else { .Some(until) }
+}
+
+/// The first eight bytes, in pairs that two people can read to each other.
+priv fn fingerprint(key: bc.key.Key) -> str {
+    let hex = std.enc.hex_str(key.raw)
+    "${hex[0..4]} ${hex[4..8]} ${hex[8..12]} ${hex[12..16]}"
+}
+
+/// The own name of a new member: as asked, or what the computer is called, made to fit.
+priv fn own_name(asked: Option<str>) -> str needs { std.sys.Fs } {
+    if asked is .Some(name) { return name.clone() }
+    let out = named_after(proc_line("sys/kernel/hostname"))
+    if bc.space.is_name(out) { out } else { "core" }
+}
+
+priv fn spaces(dir: str) -> str { "${dir}/spaces" }
+
+/// A folder of its own for each space, private to this user. Its name says nothing.
+priv fn new_folder(
+    c: Core,
+) -> str needs { std.sys.Fs, bc.native.Quic } fails { bc.api.Refusal } {
+    let all = spaces(c.shelf.dir)
+    std.sys.Fs.make_dir_all(all) catch { e => fail trouble(all, e) }
+    let raw = bc.key.random32()
+    "${all}/${std.enc.hex_str(raw)[0..16]}"
+}
+
+/// Forgets a space on the disk: its key and its log.
+priv fn drop_folder(dir: str) needs { std.sys.Fs, std.os.Libc } {
+    std.sys.Fs.remove_tree(dir) catch {
+        e => std.os.eprint("bc: ${dir} stays on the disk: $e\n") ?? (),
+    }
+}
+
+/// Takes a new space in. Its port is written down, because the other members call this core there after a restart.
+priv fn take_room(
+    mut c: Core,
+    dir: str,
+    move node: bc.net.Node,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.os.Libc, bc.native.Quic, std.sys.Env } fails { bc.api.Refusal } {
+    let at = std.sys.SocketAddr.unspecified_v6(node.link.port())
+    bc.session.replace_private(
+        "${dir}/${BIND}",
+        std.bytes.of_str(at.text()).view_of(),
+        .Some(.Stable),
+    ) catch {
+        e => {
+            bc.net.Node.shut(move node, std.sys.Clock.now())
+            drop_folder(dir)
+            fail trouble("${dir}/${BIND}", e)
+        },
+    }
+    c.rooms.push_linear(fresh_room(c.next_client, dir, move node))
+    c.next_client += 1
+    note_members(mut c)
+}
+
+priv fn network_new(
+    mut c: Core,
+    a: bc.ask.NetworkNew,
+) -> str needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.os.Libc, bc.native.Quic, std.sys.Env } fails { bc.api.Refusal } {
+    let port = number_of_port(a.port)?
+    let recovery = key_of(a.recovery)?
+    for r in 0..c.rooms.len() {
+        if c.rooms[r].called() == a.name {
+            fail bc.api.refuse("conflict", "this core is already in a space ${a.name}")
+        }
+    }
+    let name = own_name(a.own_name)
+    let dir = new_folder(c)?
+    let node = bc.net.Node.found(
+        dir,
+        a.name,
+        name,
+        recovery,
+        std.sys.SocketAddr.unspecified_v6(port),
+        std.sys.Clock.now(),
+        wall_ns(),
+    ) catch {
+        why => {
+            drop_folder(dir)
+            fail in_words(why.code, why.message)
+        },
+    }
+    let out = bc.api.NetworkNew {
+        id: std.enc.hex_str(node.id()),
+        name: a.name.clone(),
+        own_name: name,
+        own_key: std.enc.hex_str(node.me.raw),
+    }
+    take_room(mut c, dir, move node)?
+    std.json.encode(out)
+}
+
+priv fn half_joined(c: Core, space: [u8; 32]) -> Option<str> needs { std.sys.Fs } {
+    let all = spaces(c.shelf.dir)
+    for entry in std.sys.Fs.list(all) ?? [] {
+        let dir = "${all}/${entry.name}"
+        if bc.net.is_half_joined(dir, space) { return .Some(dir) }
+    }
+    .None
+}
+
+priv fn network_join(
+    mut c: Core,
+    a: bc.ask.NetworkJoin,
+) -> str needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.os.Libc, bc.native.Quic, std.sys.Env } fails { bc.api.Refusal } {
+    let port = number_of_port(a.port)?
+    let card = bc.space.read_card(a.invite) catch { why => fail in_words(why.code, why.message) }
+    for r in 0..c.rooms.len() {
+        if c.rooms[r].node.id() == card.space {
+            fail bc.api.advise(
+                "conflict",
+                "this core is already in the space ${c.rooms[r].called()}, or is joining it",
+                "bc space ls; to join again, first: bc space leave",
+            )
+        }
+    }
+    let name = own_name(a.own_name)
+    let before = half_joined(c, card.space)
+    let dir = if before is .Some(d) { d.clone() } else { new_folder(c)? }
+    let node = bc.net.Node.join(
+        dir,
+        a.invite,
+        name,
+        std.sys.SocketAddr.unspecified_v6(port),
+        std.sys.Clock.now(),
+        wall_ns(),
+    ) catch {
+        why => {
+            if before is .None { drop_folder(dir) }
+            fail in_words(why.code, why.message)
+        },
+    }
+    let out = bc.api.NetworkJoin {
+        id: std.enc.hex_str(node.id()),
+        own_name: name,
+        own_key: std.enc.hex_str(node.me.raw),
+        state: "joining",
+    }
+    take_room(mut c, dir, move node)?
+    std.json.encode(out)
+}
+
+fn Room.state(r: Room) -> str {
+    if r.leaving is .Some(_) { return "leaving" }
+    if r.node.why_out() is .Some(_) { return "removed" }
+    if r.node.refused() is .Some(_) { return "refused" }
+    if r.node.home() is .None { return "joining" }
+    if r.node.is_connected() { "connected" } else { "offline" }
+}
+
+fn Room.row(r: Room) -> bc.api.Space {
+    let views = r.node.spaces()
+    bc.api.Space {
+        name: r.called(),
+        id: std.enc.hex_str(r.node.id()),
+        members: if views.is_empty() { 0 } else { views[0].state.members.len() },
+        state: r.state(),
+        synced_ms: if views.is_empty() || views[0].synced == 0 { .None } else {
+            .Some(views[0].synced * 1000)
+        },
+    }
+}
+
+/// Why this core has no line in its space. A removed core reads it here: it does not believe the word of one member
+/// or relay that it is out.
+priv fn Core.no_line_in(c: Core, r: u64) -> Option<str> {
+    if c.rooms[r].state() == "joining" { return c.rooms[r].not_in.clone() }
+    if c.rooms[r].state() != "offline" { return .None }
+    if c.rooms[r].node.turned_away() is .Some(why) {
+        return .Some(unreached("the relay", why).message)
+    }
+    let space = std.enc.hex_str(c.rooms[r].node.id())
+    for m in c.links.machines {
+        if m.known.member is .Some(place) && place.space == space && m.why is .Some(why) {
+            return .Some(why.message.clone())
+        }
+    }
+    .None
+}
+
+priv fn network_status(
+    c: Core,
+    a: bc.ask.NetworkOf,
+) -> str needs { std.sys.Clock, bc.native.Quic } fails { bc.api.Refusal } {
+    let out = bc.api.NetworkStatus { joined: !c.rooms.is_empty() }
+    for r in 0..c.rooms.len() { out.spaces.push(c.rooms[r].row()) }
+    if a.space is .None && c.rooms.len() != 1 { return std.json.encode(out) }
+    let r = room_for(c, a.space)?
+    let own = c.rooms[r].node.me
+    out.network_id = .Some(std.enc.hex_str(c.rooms[r].node.id()))
+    out.name = .Some(c.rooms[r].called())
+    out.own_key = .Some(std.enc.hex_str(own.raw))
+    out.fingerprint = .Some(fingerprint(own))
+    out.sync_state = .Some(c.rooms[r].state())
+    out.sync_error = c.rooms[r].node.why_out()
+    if out.sync_error is .None { out.sync_error = c.rooms[r].node.refused() }
+    if out.sync_error is .None { out.sync_error = c.rooms[r].node.trouble.clone() }
+    if out.sync_error is .None { out.sync_error = c.no_line_in(r) }
+    out.clock_behind = c.rooms[r].node.is_clock_behind(wall_ns())
+    out.rev = .Some(c.rooms[r].node.rev())
+    for one in c.links.machines {
+        if one.known.blocked && one.known.member is .Some(p) {
+            out.blocked.push(
+                bc.api.NetworkBlocked { key: p.key.clone(), name: one.known.name.clone() },
+            )
+        }
+    }
+    let .Some(home) = c.rooms[r].node.home() else { return std.json.encode(out) }
+    for m in home.members {
+        if m.key == own {
+            out.admin = m.admin
+            out.own_name = .Some(m.name.clone())
+        }
+        let key = std.enc.hex_str(m.key.raw)
+        out.members.push(
+            bc.api.NetworkMember {
+                fingerprint: fingerprint(m.key),
+                name: m.name.clone(),
+                admin: m.admin,
+                is_self: m.key == own,
+                blocked: c.links.blocks(key),
+                inbound: m.rights.gives.word(),
+                outbound: m.rights.gets.word(),
+                expires_at: end_of(m.until),
+                key,
+            },
+        )
+    }
+    for one in home.relays { out.relays.push(relay_url(one)) }
+    let views = c.rooms[r].node.spaces()
+    for one in home.links {
+        let there = views.find(|v| v.state.id == one.space)
+        let back: Option<bc.space.Link> = if there is .Some(v) {
+            v.state.links.find(|l| l.space == home.id)
+        } else { .None }
+        let waits = back is .None
+        out.links.push(
+            bc.api.NetworkLink {
+                space: std.enc.hex_str(one.space),
+                name: there.map({ move v => v.state.name }),
+                gets: one.gets.word(),
+                gives: back.map({ move l => l.gets.word() }),
+                waits_for_them: waits,
+            },
+        )
+    }
+    std.json.encode(out)
+}
+
+/// One change to the log of the space in room `r`.
+priv fn change(
+    mut c: Core,
+    r: u64,
+    act: bc.space.Act,
+) needs { std.sys.Fs, std.sys.Clock, bc.native.Quic } fails { bc.api.Refusal } {
+    c.rooms[r].node.act(act, std.sys.Clock.now()) catch {
+        why => fail in_words(why.code, why.message),
+    }
+}
+
+/// Writes all of `acts` or none, unless the disk fails between two.
+priv fn change_all(
+    mut c: Core,
+    r: u64,
+    acts: [bc.space.Act],
+) needs { std.sys.Fs, std.sys.Clock, bc.native.Quic } fails { bc.api.Refusal } {
+    let _ = home_of(c, r)?
+    for one in acts {
+        c.rooms[r].node.may_act(one) catch { why => fail in_words(why.code, why.message) }
+    }
+    for one in acts { change(mut c, r, one)? }
+}
+
+priv fn network_card(
+    c: Core,
+    a: bc.ask.NetworkOf,
+) -> str needs { bc.native.Quic } fails { bc.api.Refusal } {
+    let r = room_for(c, a.space)?
+    let home = home_of(c, r)?
+    let card = c.rooms[r].node.card() catch { why => fail in_words(why.code, why.message) }
+    std.json.encode(
+        bc.api.SpaceCard {
+            space: std.enc.hex_str(home.id),
+            name: home.name.clone(),
+            card: card.text(),
+        },
+    )
+}
+
+priv fn network_link(
+    mut c: Core,
+    a: bc.ask.NetworkLink,
+) -> str needs { std.sys.Fs, std.sys.Clock, bc.native.Quic } fails { bc.api.Refusal } {
+    let r = room_for(c, a.space)?
+    let gets = level(a.gets)?
+    let card = bc.space.read_card(a.card) catch { why => fail in_words(why.code, why.message) }
+    c.rooms[r].node.link_with(a.card, gets, std.sys.Clock.now()) catch {
+        why => fail in_words(why.code, why.message),
+    }
+    let home = home_of(c, r)?
+    let there = c.rooms[r].node.spaces().find(|v| v.state.id == card.space)
+    let back: Option<bc.space.Link> = if there is .Some(v) {
+        v.state.links.find(|l| l.space == home.id)
+    } else { .None }
+    let waits = back is .None
+    std.json.encode(
+        bc.api.NetworkLink {
+            space: std.enc.hex_str(card.space),
+            name: there.map({ move v => v.state.name }),
+            gets: gets.word(),
+            gives: back.map({ move l => l.gets.word() }),
+            waits_for_them: waits,
+        },
+    )
+}
+
+priv fn network_unlink(
+    mut c: Core,
+    a: bc.ask.NetworkUnlink,
+) -> str needs { std.sys.Fs, std.sys.Clock, bc.native.Quic } fails { bc.api.Refusal } {
+    let r = room_for(c, a.space)?
+    let home = home_of(c, r)?
+    let views = c.rooms[r].node.spaces()
+    let found: Vec<[u8; 32]> = []
+    for one in home.links {
+        let named = views.any(|v| v.state.id == one.space && v.state.name == a.link)
+        let id = std.enc.hex_str(one.space)
+        if named || a.link.len() >= MIN_PREFIX && id.starts_with(a.link) { found.push(one.space) }
+    }
+    let shown = bc.api.clip(bc.api.clean(a.link), MAX_NAME)
+    if found.is_empty() {
+        fail bc.api.advise("not_found", "no link to a space $shown", "bc space ls ${home.name}")
+    }
+    if found.len() > 1 {
+        fail bc.api.advise(
+            "invalid_params",
+            "$shown means more than one space",
+            "use its id: bc space ls ${home.name}",
+        )
+    }
+    change_all(mut c, r, [.Unlink { space: found[0] }])?
+    std.json.encode(bc.api.Removed { removed: std.enc.hex_str(found[0]) })
+}
+
+/// Leaves a space. `left` is false while an admin still has to write it down.
+priv fn network_leave(
+    mut c: Core,
+    a: bc.ask.NetworkOf,
+) -> str needs { std.sys.Fs, std.sys.Net, std.sys.ProcSys, std.sys.Clock, std.os.Libc, bc.native.Quic } fails { bc.api.Refusal } {
+    if c.rooms.is_empty() { return std.json.encode(bc.api.NetworkLeave { left: false }) }
+    let r = room_for(c, a.space)?
+    let now = std.sys.Clock.now()
+    let out = bc.api.NetworkLeave {
+        left: true,
+        network_id: .Some(std.enc.hex_str(c.rooms[r].node.id())),
+        own_key: .Some(std.enc.hex_str(c.rooms[r].node.me.raw)),
+    }
+    let alone = if c.rooms[r].node.home() is .Some(home) {
+        home.member(c.rooms[r].node.me) is .None || home.members.len() < 2
+    } else { true }
+    if alone {
+        end_room(mut c, r)
+        return std.json.encode(out)
+    }
+    c.rooms[r].node.leave(now) catch { why => fail in_words(why.code, why.message) }
+    let done = c.rooms[r].node.home().map(
+        { move h => h.member(c.rooms[r].node.me) is .None },
+    ) ?? true
+    c.rooms[r].leaving = .Some(if done { now + LAST_WORD_NS } else { 0 })
+    if !done {
+        out.left = false
+        out.note = .Some(
+            "an admin was asked; it is done when bc space ls no longer shows the space",
+        )
+    }
+    std.json.encode(out)
+}
+
+/// Takes a space away with its folder and its machines.
+priv fn end_room(
+    mut c: Core,
+    r: u64,
+) needs { std.sys.Fs, std.sys.Net, std.sys.ProcSys, std.sys.Clock, std.os.Libc, bc.native.Quic } {
+    let n = c.rooms[r].n
+    for i in 0..c.clients.len() {
+        if c.clients[i].wire is .Some(w) {
+            if w.from.room == n {
+                cut_member(mut c, w.from)
+                lose_wires(mut c, w.from, "left")
+            }
+        }
+    }
+    let Room { node, dir, .. } = c.rooms.swap_remove(r) catch { std.NotFound { .. } => return }
+    bc.net.Node.shut(move node, std.sys.Clock.now())
+    drop_folder(dir)
+    let seen = members_seen(c)
+    let m = c.links.machines.len()
+    while m > 0 {
+        m -= 1
+        let .Some(place) = c.links.machines[m].known.member.clone() else { continue }
+        if seen.any(|p| p.is(place)) || !place.there { continue }
+        let gone = bc.api.refuse("unavailable", "this core left the space ${place.within}")
+        give_up(mut c, m, gone)
+        forget_machine(mut c, m)
+    }
+    note_links(mut c)
+}
+
+/// Ends the spaces whose last word is out. A space that this core was taken out of without asking stays, because a
+/// recovery can bring it back.
+priv fn end_left(
+    mut c: Core,
+    now: u64,
+) needs { std.sys.Fs, std.sys.Net, std.sys.ProcSys, std.sys.Clock, std.os.Libc, bc.native.Quic } {
+    let r = c.rooms.len()
+    while r > 0 {
+        r -= 1
+        let .Some(at) = c.rooms[r].leaving else { continue }
+        if at == 0 {
+            if c.rooms[r].node.why_out() is .Some(_) {
+                c.rooms[r].leaving = .Some(now + LAST_WORD_NS)
+            }
+        } else if now >= at { end_room(mut c, r) }
+    }
+}
+
+/// What a member may do and is, for `bc machine ls`.
+struct Seat { place: Place, admin: bool, rights: bc.space.Rights, until: u64 }
+
+/// Collected once for a whole list, because each look copies the state of the spaces.
+priv fn seats(c: Core) -> Vec<Seat> {
+    let out: Vec<Seat> = []
+    for r in 0..c.rooms.len() {
+        let .Some(home) = c.rooms[r].node.home() else { continue }
+        for view in c.rooms[r].node.spaces() {
+            for m in view.state.members {
+                out.push(
+                    Seat {
+                        place: Place {
+                            space: std.enc.hex_str(view.state.id),
+                            key: std.enc.hex_str(m.key.raw),
+                            name: m.name.clone(),
+                            within: view.state.name.clone(),
+                            open: false,
+                            there: true,
+                        },
+                        admin: m.admin && view.state.id == home.id,
+                        rights: home.across(view.state, m.rights),
+                        until: m.until,
+                    },
+                )
+            }
+        }
+    }
+    out
+}
+
+/// Something happened to a space. Never with a token, a key half or the password of a proxy.
+priv fn publish_network(mut c: Core, news: bc.api.NetworkNews) needs { std.sys.Clock } {
+    c.seq += 1
+    let line = note(
+        "event",
+        "{\"seq\":${c.seq},\"type\":\"network\",\"data\":${std.json.encode(news)}}",
+    )
+    let beat_at = std.sys.Clock.now() + c.beat_ns
+    for n in 0..c.subs.len() {
+        if !c.subs[n].missed && !c.subs[n].near && !c.subs[n].member
+            && c.subs[n].filter.wants_network() {
+            c.subs[n].hear(line, beat_at)
+        }
+    }
+}

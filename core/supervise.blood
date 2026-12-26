@@ -1,0 +1,85 @@
+namespace bc.server
+
+/// The word that has a core started as after a login.
+pub const LOGIN: str = "login"
+
+/// How long programs may go without a core before the holder starts one, or goes when it has none.
+const GRACE_VAR: str = "BC_HOLDER_GRACE_MS"
+const GRACE_NS: u64 = 3000000000
+
+/// Each start of the last five minutes doubles the time to the next.
+const COUNTED_NS: u64 = 300000000000
+const MAX_DOUBLED: u64 = 6
+const MAX_PAUSE_NS: u64 = 60000000000
+const STDIN: i32 = 0
+const F_SETFD: i32 = 2
+
+/// A helper that starts a core ends just after that core connects, and nothing tells the holder of it.
+const REAP_NS: u64 = 1000000000
+
+/// Runs a holder on `socket` until it is told to go or nobody needs it; then its socket goes too, unless another
+/// holder has put its own there. `core`: where its core listens, if not at the usual place. `linked`: its first core is
+/// on the standard input. Only the holder of the session in the environment starts cores: another one was started by
+/// hand.
+pub fn hold(
+    socket: str,
+    core: Option<str>,
+    linked: bool,
+) needs { std.sys.Poll, std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, pty.PtySys, std.os.Libc, bc.pidfd.Sys, bc.group.Sys, bc.child.Linux, std.sys.ProcSys, bc.native.Quic } fails { std.sys.IoError } {
+    bc.child.raise_files()
+    bc.child.use_own_pages()
+    let own: Option<bc.session.Session> = try {
+        let usual = bc.session.Session.open()?
+        .Some(if core is .Some(at) { usual.at(at)? } else { usual })
+    } catch {
+        std.sys.IoError { .. } => .None,
+        bc.session.BadSession { .. } => .None,
+    }
+    let h = bc.holder.Holder.open(bc.local.listen(socket)?)?
+    defer bc.holder.Holder.close(move h)
+    if linked {
+        std.os.Libc.fcntl(STDIN, F_SETFD, std.os.FD_CLOEXEC) ?? 0
+        h.greet(bc.conn.Conn.new(std.os.from_raw(STDIN)))
+    }
+    let grace = bc.core.setting(GRACE_VAR, GRACE_NS)
+    let alone: Option<u64> = .None
+    let starts: Vec<u64> = []
+    let helpers: Vec<i32> = []
+    let running = true
+    while running {
+        let wait: Option<u64> = .None
+        if own is .Some(s) && s.holder == socket && h.alone() {
+            let now = std.sys.Clock.now()
+            starts.retain { at => at + COUNTED_NS > now }
+            let since = alone ?? now
+            let doubled = std.num.min(starts.len(), MAX_DOUBLED)
+            let due = since + std.num.min(grace << doubled, MAX_PAUSE_NS)
+            if now >= due {
+                if h.idle() { break }
+                starts.push(now)
+                since = now
+                if bring_core(s) is .Some(pid) { helpers.push(pid) }
+            }
+            alone = .Some(since)
+            wait = .Some(std.num.max(due, now) - now)
+        } else { alone = .None }
+        if !helpers.is_empty() { wait = bc.conn.sooner(wait, REAP_NS) }
+        running = h.step(wait)?
+        helpers.retain { pid => !bc.child.reaped(pid) }
+    }
+}
+
+/// It asks a login shell for the environment first, which takes time, so another process does all of it.
+priv fn bring_core(
+    s: bc.session.Session,
+) -> Option<i32> needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.os.Libc } {
+    std.os.eprint("bc: the programs have no core; starting one\n") ?? ()
+    let child = launch(["core", LOGIN, s.core.clone()], s.log, inherited(), .Null) catch {
+        std.sys.IoError { kind, .. } => {
+            std.os.eprint("bc: cannot start a core: ${kind}\n") ?? ()
+            return .None
+        },
+    }
+    let pid = leave(move child)
+    if pid == 0 { .None } else { .Some(pid.to_i32()) }
+}

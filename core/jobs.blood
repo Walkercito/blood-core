@@ -1,0 +1,503 @@
+namespace bc.core
+
+/// At the same time; each can hold `MAX_OUT` and `MAX_ERR` bytes.
+const MAX_JOBS: u64 = 16
+const MAX_OUT: u64 = 8388608
+const MAX_ERR: u64 = 1048576
+const MAX_IN: u64 = 8388608
+const JOB_TIMEOUT_S: f64 = 60.0
+const MAX_JOB_TIMEOUT_S: f64 = 600.0
+
+/// The most that a pipe holds when its program ends. Without a limit, a program that left the group and
+/// writes without end would hold the answer back.
+const PIPE_MAX: u64 = 1048576
+const READ_SIZE: u64 = 65536
+
+/// Whole groups of four, or a slice would not be base64.
+const SLICE: u64 = 65536
+
+/// The client of a job whose client has left. Clients have higher numbers.
+const NOBODY: u64 = 0
+
+/// A wait status that is neither an exit nor a signal.
+const UNKNOWN: i32 = 127
+
+/// A checked program without a terminal, and where it starts.
+struct Own { argv: Vec<str>, cwd: str, env: Vec<str> }
+
+/// A checked `machine.exec` that the next step starts.
+struct Ask {
+    client: u64,
+    request: str,
+    own: Own,
+    input: Option<Vec<u8>>,
+    timeout_ns: u64,
+}
+
+/// One output of a job. What comes after `max` bytes is read and dropped, so the program can go on.
+struct Sink {
+    bytes: std.bytes.Bytes,
+    max: u64,
+    cut: bool,
+    watch: bc.conn.Watch,
+    open: bool,
+    /// It did not end, it failed; only a connection does that.
+    broken: bool = false,
+}
+
+linear struct Job {
+    client: u64,
+    request: str,
+    program: str,
+    child: bc.child.Child,
+    /// The first of three tokens: output, errors, exit.
+    token: u64,
+    out: Sink,
+    err: Sink,
+    began: u64,
+    deadline: u64,
+    timed_out: bool,
+    /// The core itself asked, and no client.
+    question: Option<Question>,
+}
+
+/// Takes in one `machine.exec`.
+priv fn exec(
+    mut c: Core,
+    client: u64,
+    request: str,
+    a: bc.ask.Exec,
+) needs { std.sys.Env, std.sys.Fs, std.os.Libc } fails { bc.api.Refusal } {
+    let own = planned(c.desktop.known, a.argv, a.line, a.cwd, a.env)?
+    let input: Option<Vec<u8>> = if a.input is .Some(data) { .Some(decoded(data, MAX_IN)?) } else {
+        .None
+    }
+    let s = a.timeout ?? JOB_TIMEOUT_S
+    if !(s > 0.0 && s <= MAX_JOB_TIMEOUT_S) {
+        fail bc.api.refuse(
+            "invalid_params",
+            "timeout must be more than 0 and at most ${MAX_JOB_TIMEOUT_S} s",
+        )
+    }
+    check_jobs(c, client)?
+    c.asks.push(
+        Ask {
+            client,
+            request: request.clone(),
+            own,
+            input,
+            timeout_ns: std.num.max((s * 1000.0).to_u64(), 1) * MS,
+        },
+    )
+}
+
+/// Refuses one more program without a terminal when too many run.
+priv fn check_jobs(c: Core, client: u64) fails { bc.api.Refusal } {
+    let holders: Vec<u64> = []
+    for a in c.asks { if a.client != OWN { holders.push(a.client) } }
+    for j in c.jobs { if j.client != OWN && j.question is .None { holders.push(j.client) } }
+    for f in c.flows { if f.target is .Program(_) { holders.push(f.client) } }
+    if holders.len() >= MAX_JOBS {
+        fail bc.api.refuse(
+            "unavailable",
+            "${MAX_JOBS} programs already run without a terminal; try again when one ends",
+        )
+    }
+    if is_out_of_places(c, client, holders) {
+        fail bc.api.refuse(
+            "unavailable",
+            "at most ${MEMBER_PLACES} programs of one member, and ${MEMBERS_PLACES} of all members, run without a terminal; try again when one ends",
+        )
+    }
+}
+
+/// Checks what a request says about a program without a terminal.
+priv fn planned(
+    desktop: std.Map<str, str>,
+    words: Vec<str>,
+    line: Option<str>,
+    cwd: Option<str>,
+    more: std.Map<str, str>,
+) -> Own needs { std.sys.Env, std.sys.Fs, std.os.Libc } fails { bc.api.Refusal } {
+    let argv = words.clone()
+    if line is .Some(text) {
+        if !argv.is_empty() { fail bc.api.refuse("invalid_params", "give either argv or line") }
+        argv = ["/bin/sh", "-c", text.clone()]
+    }
+    if argv.is_empty() || argv[0].is_empty() {
+        fail bc.api.refuse("invalid_params", "give either argv or line")
+    }
+    let cwd = from_home(cwd)
+    no_nul(cwd)?
+    if no_way_in(cwd) is .Some(kind) { fail bad_start(argv[0], cwd, kind) }
+    let env: Vec<str> = if more.contains("PWD") { [] } else { ["PWD=${cwd}"] }
+    for (k, v) in inherited(desktop).entries() { if !more.contains(k) { env.push("${k}=${v}") } }
+    for (k, v) in more.entries() {
+        if k.is_empty() || k.contains("=") {
+            fail bc.api.refuse(
+                "invalid_params",
+                "${bc.api.clip(k, MAX_NAME)} is not a name for a variable",
+            )
+        }
+        if ![TOKEN, bc.login.SELF, bc.child.RUNTIME, bc.child.SCOPE].to_vec().contains(k) {
+            env.push("${k}=${v}")
+        }
+    }
+    for word in argv { no_nul(word)? }
+    for pair in env { no_nul(pair)? }
+    Own { argv, cwd, env }
+}
+
+/// The system would cut the text there, and run something else.
+priv fn no_nul(text: str) fails { bc.api.Refusal } {
+    if text.contains("\0") {
+        fail bc.api.refuse(
+            "invalid_params",
+            "a command and its environment cannot hold a zero byte",
+        )
+    }
+}
+
+/// Where a request without `cwd` starts, also one from another machine.
+priv fn home() -> str needs { std.sys.Env } { std.sys.Env.var_non_empty("HOME") ?? "/" }
+
+priv fn from_home(cwd: Option<str>) -> str needs { std.sys.Env } {
+    let cwd = cwd ?? home()
+    if cwd.starts_with("/") { cwd.clone() } else { "${home()}/${cwd}" }
+}
+
+priv fn folder(cwd: Option<str>) -> str needs { std.sys.Fs, std.sys.Env } fails { bc.api.Refusal } {
+    let cwd = from_home(cwd)
+    no_nul(cwd)?
+    if !is_folder(cwd) {
+        fail bc.api.refuse("invalid_params", "${bc.api.clip(cwd, MAX_NAME)} is not a folder")
+    }
+    cwd.clone()
+}
+
+priv fn decoded(data: str, max: u64) -> Vec<u8> fails { bc.api.Refusal } {
+    if data.len() / 4 * 3 > max + 2 { fail too_large(max) }
+    let bytes = from_base64(std.bytes.of_str(data).view_of())?
+    if bytes.len() > max { fail too_large(max) }
+    bytes
+}
+
+/// The size of what `decoded` would give, for data that only passes through: a large file is not in memory once more.
+priv fn decoded_size(data: str, max: u64) -> u64 fails { bc.api.Refusal } {
+    let size = 0
+    let at = 0
+    while at < data.len() {
+        let count = std.num.min(data.len() - at, SLICE)
+        let slice = std.bytes.Bytes.new()
+        slice.push_str_range(data, at, count)
+        size += from_base64(slice.view_of())?.len()
+        if size > max { fail too_large(max) }
+        at += count
+    }
+    size
+}
+
+priv fn from_base64(data: [u8]) -> Vec<u8> fails { bc.api.Refusal } {
+    std.enc.base64_decode_vec(data, .Standard) catch {
+        std.Malformed { .. } => {
+            fail bc.api.refuse("invalid_params", "the bytes are not base64")
+        },
+    }
+}
+
+priv fn too_large(max: u64) -> bc.api.Refusal {
+    bc.api.refuse("invalid_params", "at most ${max / 1048576} MB at a time")
+}
+
+/// Starts what was asked for since the last step.
+priv fn start_jobs(
+    mut c: Core,
+) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Fs, std.os.Libc, std.sys.ProcSys, bc.pidfd.Sys, bc.child.Linux, std.sys.Unix } fails { std.sys.IoError } {
+    let asks: Vec<Ask> = []
+    std.mem.swap(mut asks, mut c.asks)
+    for ask in asks {
+        if ask.client != OWN {
+            let .Some(at) = seat(c, ask.client) else { continue }
+            if member_barred(c, at) is .Some(why) {
+                reply_to(mut c, ask.client, ask.request, refusal_line(ask.request, why))
+                continue
+            }
+        }
+        let started = try {
+            Option.Some(
+                bc.child.start(
+                    bc.child.NOTHING,
+                    ask.own.argv,
+                    ask.own.cwd,
+                    ask.own.env,
+                    ask.input,
+                )?,
+            )
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                no_start(mut c, ask.client, ask.request, ask.own.argv[0], kind)
+                Option<bc.child.Child>.None
+            },
+            std.os.Errno { code } => {
+                no_start(
+                    mut c,
+                    ask.client,
+                    ask.request,
+                    ask.own.argv[0],
+                    std.sys.io_of(code, "").kind,
+                )
+                Option<bc.child.Child>.None
+            },
+        }
+        let .Some(child) = move started else { continue }
+        take_job(
+            mut c,
+            move child,
+            ask.client,
+            ask.request,
+            ask.own.argv[0],
+            ask.timeout_ns,
+            .None,
+        )?
+    }
+}
+
+priv fn take_job(
+    mut c: Core,
+    move child: bc.child.Child,
+    client: u64,
+    request: str,
+    program: str,
+    timeout_ns: u64,
+    question: Option<Question>,
+) needs { std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let now = std.sys.Clock.now()
+    let token = c.next_client
+    c.next_client += 3
+    c.jobs.push(
+        Job {
+            client,
+            request: request.clone(),
+            program: program.clone(),
+            child,
+            token,
+            out: sink(MAX_OUT),
+            err: sink(MAX_ERR),
+            began: now,
+            deadline: now + timeout_ns,
+            timed_out: false,
+            question: question.clone(),
+        },
+    )
+    let i = c.jobs.len() - 1
+    std.sys.Poll.register_fd(
+        mut c.poller,
+        c.jobs[i].child.exit.borrow(),
+        std.sys.Token { raw: token + 2 },
+        std.sys.Interest.of(.Readable),
+    )?
+    watch_job(mut c, i)?
+}
+
+priv fn no_start(
+    mut c: Core,
+    client: u64,
+    request: str,
+    program: str,
+    kind: std.sys.IoKind,
+) needs { std.os.Libc, std.sys.Clock, std.sys.Fs } {
+    if client == OWN {
+        own_done(mut c, request, .None)
+        return
+    }
+    reply_to(
+        mut c,
+        client,
+        request,
+        refusal_line(request, not_started(program, kind)),
+    )
+}
+
+priv fn not_started(program: str, kind: std.sys.IoKind) -> bc.api.Refusal {
+    bc.api.refuse("spawn_failed", "cannot start ${bc.api.clip(program, MAX_NAME)}: ${kind}")
+}
+
+priv fn sink(max: u64) -> Sink {
+    Sink { bytes: std.bytes.Bytes.new(), max, cut: false, watch: bc.conn.IDLE, open: true }
+}
+
+/// A pipe whose other end is closed stays ready, so the loop must stop watching it.
+priv fn watch_job(mut c: Core, i: u64) needs { std.sys.Poll } fails { std.sys.IoError } {
+    let token = c.jobs[i].token
+    let out = bc.conn.Watch { read: c.jobs[i].out.open, write: false, hangup: c.jobs[i].out.open }
+    bc.conn.watch(
+        mut c.poller,
+        c.jobs[i].child.out.borrow().raw_fd(),
+        std.sys.Token { raw: token },
+        mut c.jobs[i].out.watch,
+        out,
+    )?
+    let err = bc.conn.Watch { read: c.jobs[i].err.open, write: false, hangup: c.jobs[i].err.open }
+    bc.conn.watch(
+        mut c.poller,
+        c.jobs[i].child.err.borrow().raw_fd(),
+        std.sys.Token { raw: token + 1 },
+        mut c.jobs[i].err.watch,
+        err,
+    )?
+}
+
+/// How many bytes came: 0 once nothing is there to read now.
+fn Sink.fill(mut s: Sink, fd: std.os.Fd) -> u64 needs { std.sys.Fs } {
+    if !s.open { return 0 }
+    let more = std.bytes.Bytes.with_capacity(READ_SIZE)
+    let n = std.sys.Fs.read_some(fd, mut more) catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => { return 0 },
+        std.sys.IoError { .. } => {
+            s.broken = true
+            0
+        },
+    }
+    if n == 0 {
+        s.open = false
+        return 0
+    }
+    let room = s.max - s.bytes.len()
+    if more.len() > room { s.cut = true }
+    s.bytes.push_bytes(more.view_range(0, std.num.min(more.len(), room)))
+    n
+}
+
+/// Takes what is still in the pipe.
+fn Sink.drain(mut s: Sink, fd: std.os.Fd) needs { std.sys.Fs } {
+    let got: u64 = 0
+    while got < PIPE_MAX {
+        let n = s.fill(fd)
+        if n == 0 { return }
+        got += n
+    }
+}
+
+/// An event for a job. A token without one is of a job or client that is gone.
+priv fn attend_job(
+    mut c: Core,
+    token: u64,
+) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.ProcSys, std.os.Libc } fails { std.sys.IoError } {
+    for i in 0..c.jobs.len() {
+        if token < c.jobs[i].token || token > c.jobs[i].token + 2 { continue }
+        match token - c.jobs[i].token {
+            0 => {
+                let _ = c.jobs[i].out.fill(c.jobs[i].child.out)
+                watch_job(mut c, i)?
+            },
+            1 => {
+                let _ = c.jobs[i].err.fill(c.jobs[i].child.err)
+                watch_job(mut c, i)?
+            },
+            _ => conclude(mut c, i)?,
+        }
+        return
+    }
+}
+
+/// The program has exited, and what it left behind too.
+priv fn conclude(
+    mut c: Core,
+    i: u64,
+) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.ProcSys, std.os.Libc } fails { std.sys.IoError } {
+    c.jobs[i].out.drain(c.jobs[i].child.out)
+    c.jobs[i].err.drain(c.jobs[i].child.err)
+    if c.jobs[i].question.clone() is .Some(question) {
+        let said = std.text.from_utf8_lossy(c.jobs[i].out.bytes.view_of())
+        let _ = forget_job(mut c, i)?
+        hear_lookup(mut c, question, said)
+        return
+    }
+    let ms = (std.sys.Clock.now() - c.jobs[i].began) / MS
+    let client = c.jobs[i].client
+    let request = c.jobs[i].request.clone()
+    let result = bc.api.Exec {
+        stdout: std.enc.base64_str(c.jobs[i].out.bytes.view_of(), .Standard),
+        stderr: std.enc.base64_str(c.jobs[i].err.bytes.view_of(), .Standard),
+        truncated: c.jobs[i].out.cut || c.jobs[i].err.cut,
+        timed_out: c.jobs[i].timed_out,
+        ms,
+        code: .None,
+        signal: .None,
+    }
+    let said = c.jobs[i].out.bytes.view_of().to_vec()
+    let program = c.jobs[i].program.clone()
+    let ending = forget_job(mut c, i)?
+    if ending.errno is .Some(code) {
+        no_start(mut c, client, request, program, std.sys.io_of(code, "").kind)
+        return
+    }
+    if ending.stopped && c.stopping && !result.timed_out {
+        cut_short(mut c, client, request)
+        return
+    }
+    result.timed_out = result.timed_out && ending.stopped
+    match std.sys.wait_exit(ending.status ?? UNKNOWN) {
+        .Code { code } => { result.code = .Some(code.to_i32()) },
+        .Signal { number } => { result.signal = .Some(number.to_i32()) },
+        .Unknown => {},
+    }
+    if client == OWN {
+        let good = result.code == .Some(0) && !result.timed_out
+        own_done(mut c, request, if good { .Some(std.text.from_utf8_lossy(said)) } else { .None })
+        return
+    }
+    reply_to(mut c, client, request, result_line(request, std.json.encode(result)))
+}
+
+priv fn forget_job(
+    mut c: Core,
+    i: u64,
+) -> bc.child.Ending needs { std.sys.Poll, std.sys.Net, std.sys.ProcSys, std.sys.Fs } fails { std.sys.IoError } {
+    c.jobs[i].out.open = false
+    c.jobs[i].err.open = false
+    watch_job(mut c, i)?
+    std.sys.Poll.deregister_fd(mut c.poller, c.jobs[i].child.exit.borrow())?
+    let ending = c.jobs[i].child.ending()
+    if c.jobs.try_remove(i) is .Some(job) { close_job(move job) }
+    ending
+}
+
+priv fn close_job(move job: Job) needs { std.sys.Net } {
+    let Job { child, .. } = move job
+    bc.child.Child.close(move child)
+}
+
+/// Ends jobs that are out of time. The exit of each then comes as an event, and with it the answer.
+priv fn jobs_due(mut c: Core, now: u64) needs { std.sys.ProcSys, std.sys.Net } {
+    for i in 0..c.jobs.len() {
+        if c.jobs[i].timed_out || c.jobs[i].deadline > now { continue }
+        c.jobs[i].timed_out = true
+        c.jobs[i].child.stop()
+    }
+}
+
+/// A client that left takes its programs with it, or that of one `request`. Each stays in the list until it has ended, because a wait
+/// for a program that the system holds would hold the core.
+priv fn drop_jobs(
+    mut c: Core,
+    client: u64,
+    request: Option<str>,
+) needs { std.sys.ProcSys, std.sys.Net } {
+    c.asks.retain { a =>
+        a.client != client || !(request is .None || request == .Some(a.request.clone()))
+    }
+    for i in 0..c.jobs.len() {
+        if c.jobs[i].client != client
+            || !(request is .None || request == .Some(c.jobs[i].request.clone())) { continue }
+        c.jobs[i].client = NOBODY
+        c.jobs[i].child.stop()
+    }
+}
+
+priv fn jobs_of(c: Core, client: u64) -> u64 {
+    let n: u64 = 0
+    for a in c.asks { if a.client == client { n += 1 } }
+    for j in c.jobs { if j.client == client { n += 1 } }
+    n
+}

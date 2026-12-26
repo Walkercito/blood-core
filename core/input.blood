@@ -1,0 +1,331 @@
+namespace bc.core
+
+/// Programs read a paste and the Enter after it as one block when they arrive together.
+const PASTE_GAP_MS: u64 = 150
+
+/// Keys are no paste, but the paste behind an Enter must not arrive with it either.
+const KEY_GAP_MS: u64 = 30
+const SUBMIT: str = "enter"
+const MAX_TYPING: u64 = 256
+
+/// The markers around a paste, and more than any one key takes.
+const INPUT_EXTRA: u64 = 64
+
+/// What to type. It becomes bytes only when it is due, because the program may have changed modes by then.
+enum Input {
+    Paste(str),
+    Keys(Vec<vt.KeyEvent>),
+    /// From a viewer, whose terminal has encoded it.
+    Raw(std.bytes.Bytes),
+}
+
+/// One step of a delivery. All steps of a delivery have the same ticket; a viewer's keys have 0.
+struct Typing {
+    ticket: u64,
+    what: Input,
+    hold: Option<Hold>,
+    /// The member of a space that it comes from.
+    by: Option<Author>,
+}
+
+/// On the first step of a delivery that waits for the person at the terminal. The rest is looked at when the
+/// wait is over, because the program may have asked something meanwhile.
+struct Hold {
+    /// Whether to let the person finish a draft too.
+    whole: bool,
+    force: bool,
+    only_if: Option<str>,
+    /// Until when it also waits for the first output of the program to settle, or `.None` when that is over. A
+    /// program that still starts can lose what is typed.
+    settle: Option<u64> = .None,
+}
+
+priv fn weight_of(what: Input) -> u64 {
+    match what {
+        .Paste(text) => text.len() + INPUT_EXTRA,
+        .Keys(keys) => keys.len() * INPUT_EXTRA,
+        .Raw(bytes) => bytes.len(),
+    }
+}
+
+priv fn weight_of_all(steps: [Input]) -> u64 {
+    let sum: u64 = 0
+    for s in steps { sum += weight_of(s) }
+    sum
+}
+
+/// Pastes the text and then submits it.
+priv fn message(t: bc.term.Term, text: str) -> Vec<Input> {
+    let steps: Vec<Input> = [.Paste(text.clone())]
+    steps.append_move(
+        presses(std.text.split_whitespace(t.info.submit ?? SUBMIT)) catch {
+            bc.api.Refusal { .. } => [.Keys([vt.KeyEvent { key: .Enter }])],
+        },
+    )
+    steps
+}
+
+/// Bytes on their way to a program, typed or not.
+priv fn load_of(t: bc.term.Term) -> u64 {
+    let sum = t.unread
+    for one in t.queue { sum += weight_of(one.what) }
+    sum
+}
+
+/// Refuses `extra` bytes that the program has no room for, before anything is typed. What members queue takes no
+/// place from the person here, and one member takes none from another.
+priv fn check_room(c: Core, i: u64, extra: u64, by: Option<Author>) fails { bc.api.Refusal } {
+    let load = load_of(c.terms[i]) + extra
+    let (ours, theirs, mine, bytes) = (0u64, 0u64, 0u64, extra)
+    for queued in c.terms[i].queue {
+        let .Some(who) = queued.by else {
+            ours += 1
+            continue
+        }
+        theirs += 1
+        if by is .Some(one) && who.key == one.key {
+            mine += 1
+            bytes += weight_of(queued.what)
+        }
+    }
+    let full = if by is .Some(_) {
+        theirs >= MAX_TYPING || mine >= MEMBER_TYPING || bytes > MEMBER_TYPING_BYTES
+            || load > MEMBERS_LOAD
+    } else { ours >= MAX_TYPING || load > bc.holder.INPUT_BACKLOG }
+    if full { fail bc.api.refuse("busy", "${c.terms[i].info.address} does not read its input") }
+}
+
+/// Behind the delivery that has begun, and before those that still wait for the person at the terminal.
+priv fn next_place(t: bc.term.Term) -> u64 { place_for(t, false, true) }
+
+/// Where a new delivery goes. One that `holds` waits behind the others, and the person here never waits for what a
+/// `member` queued.
+priv fn place_for(t: bc.term.Term, holds: bool, member: bool) -> u64 {
+    let begun = true
+    for k in 0..t.queue.len() {
+        begun = begun && t.queue[0].hold is .None && t.queue[k].ticket == t.queue[0].ticket
+        if begun { continue }
+        if !holds && t.queue[k].hold is .Some(_) || !member && t.queue[k].by is .Some(_) {
+            return k
+        }
+    }
+    t.queue.len()
+}
+
+/// Types `steps` one after the other and returns their ticket. With a `hold` they queue behind everything,
+/// without one they pass those that wait.
+priv fn type_in(
+    mut c: Core,
+    i: u64,
+    move steps: Vec<Input>,
+    move hold: Option<Hold>,
+    by: Option<Author>,
+) -> u64 {
+    c.next_ticket += 1
+    let at = place_for(c.terms[i], hold is .Some(_), by is .Some(_))
+    for what in move steps {
+        c.terms[i].queue.insert(
+            at,
+            Typing { ticket: c.next_ticket, what, hold: hold.take(), by },
+        ) ?? ()
+        at += 1
+    }
+    c.next_ticket
+}
+
+/// Passes on what a viewer typed: at once, or behind what is just being typed for someone else.
+priv fn type_raw(mut c: Core, i: u64, bytes: [u8], by: Option<Author>) {
+    let at = place_for(c.terms[i], false, by is .Some(_))
+    if at == 0 && c.terms[i].reader is .None { return put(mut c, i, bytes) }
+    let raw = std.bytes.Bytes.new()
+    raw.push_bytes(bytes)
+    c.terms[i].queue.insert(at, Typing { ticket: 0, what: .Raw(raw), hold: .None, by }) ?? ()
+}
+
+/// When the next step for this terminal can be typed.
+priv fn types_at(c: Core, i: u64) -> Option<u64> {
+    if c.terms[i].queue.is_empty() || c.terms[i].reader is .Some(_) { return .None }
+    if c.terms[i].queue[0].what is .Raw(_) { return .Some(0) }
+    if c.terms[i].queue[0].hold is .Some(hold) {
+        if hold.settle is .Some(by) {
+            return .Some(std.num.min(by, c.terms[i].settles_at(c.settle_ns)))
+        }
+        return .Some(
+            std.num.max(
+                c.terms[i].typed_until,
+                c.terms[i].person.quiet_at(
+                    hold.whole,
+                    c.config.last.draft_ns ?? c.draft_ns,
+                    c.quiet_ns,
+                ),
+            ),
+        )
+    }
+    .Some(c.terms[i].typed_until)
+}
+
+priv fn type_due(mut c: Core, now: u64) needs { std.sys.Clock, std.sys.Fs } {
+    for i in 0..c.terms.len() {
+        while types_at(c, i) is .Some(at) && at <= now {
+            let settling = c.terms[i].queue[0].hold is .Some(hold) && hold.settle is .Some(_)
+            if settling { settled_down(mut c, i, now) } else if expires(
+                c,
+                c.terms[i].queue[0].ticket,
+            )
+                < at {
+                too_late(mut c, i, c.terms[i].queue[0].ticket)
+            } else { type_next(mut c, i, now) }
+        }
+    }
+    let late: Vec<(u32, u64)> = []
+    for w in c.waits {
+        if w.deadline is .Some(d) && d <= now && w.ticket() != 0 { late.push((w.term, w.ticket())) }
+    }
+    for (term, ticket) in late { if find(c, term) is .Some(i) { too_late(mut c, i, ticket) } }
+}
+
+/// The first delivery for terminal `i` waited for the output of the program, which has settled or never does.
+priv fn settled_down(mut c: Core, i: u64, now: u64) needs { std.sys.Clock } {
+    if c.terms[i].settles_at(c.settle_ns) <= now {
+        if c.terms[i].queue[0].hold.take() is .Some(hold) {
+            c.terms[i].queue[0].hold = .Some(Hold { settle: .None, ..hold })
+        }
+        return
+    }
+    call_off(mut c, i, c.terms[i].queue[0].ticket, starting("unavailable", c.terms[i]))
+}
+
+priv fn starting(kind: str, t: bc.term.Term) -> bc.api.Refusal {
+    bc.api.advise(
+        kind,
+        "${t.info.address} is still starting: its output has not settled",
+        "nothing was typed; read its screen, then try again",
+    )
+}
+
+/// Until when the delivery `ticket` may begin.
+priv fn expires(c: Core, ticket: u64) -> u64 {
+    for w in c.waits {
+        if ticket != 0 && w.ticket() == ticket && w.deadline is .Some(d) { return d }
+    }
+    std.u64.MAX
+}
+
+/// Whether the delivery `ticket` still waits. One that has begun is always typed whole.
+priv fn held(t: bc.term.Term, ticket: u64) -> bool {
+    for one in t.queue { if one.ticket == ticket && one.hold is .Some(_) { return true } }
+    false
+}
+
+priv fn too_late(mut c: Core, i: u64, ticket: u64) needs { std.sys.Clock } {
+    if !held(c.terms[i], ticket) { return }
+    for one in c.terms[i].queue {
+        if one.ticket == ticket && one.hold is .Some(hold) && hold.settle is .Some(_) {
+            return call_off(mut c, i, ticket, starting("timeout", c.terms[i]))
+        }
+    }
+    call_off(
+        mut c,
+        i,
+        ticket,
+        bc.api.refuse(
+            "timeout",
+            "someone is typing in ${c.terms[i].info.address}; nothing was typed",
+        ),
+    )
+}
+
+/// Takes back what a client that left, or one of its requests, has asked to type. The first message of a run belongs to the terminal.
+priv fn take_back(mut c: Core, client: u64, request: Option<str>) {
+    let sent: Vec<(u32, u64)> = []
+    for w in c.waits {
+        if w.client == client && w.ticket() != 0 && !w.opens
+            && (request is .None || request == .Some(w.request.clone())) {
+            sent.push((w.term, w.ticket()))
+        }
+    }
+    for (term, ticket) in sent {
+        if find(c, term) is .Some(i) && held(c.terms[i], ticket) {
+            c.terms[i].queue.retain { one => one.ticket != ticket }
+        }
+    }
+}
+
+priv fn type_next(mut c: Core, i: u64, now: u64) needs { std.sys.Clock, std.sys.Fs } {
+    let ticket = c.terms[i].queue[0].ticket
+    if c.terms[i].queue[0].by is .Some(by) && bar(c, i, by) is .Some(why) {
+        let left = if held(c.terms[i], ticket) { "nothing was typed" } else {
+            "a part of it may be there, without its Enter"
+        }
+        if ticket == 0 { c.terms[i].queue.try_remove(0) }
+        return call_off(
+            mut c,
+            i,
+            ticket,
+            bc.api.Refusal { message: "${why.message}; $left", ..why },
+        )
+    }
+    if c.terms[i].queue[0].hold is .Some(hold) && objection(c.terms[i], hold) is .Some(why) {
+        return call_off(mut c, i, ticket, why)
+    }
+    let opens = ticket != 0 && c.terms[i].first is .Some(first) && first.ticket == ticket
+    if opens && !begin_first(mut c, i) {
+        c.terms[i].typed_until = now + RETRY_NS
+        return
+    }
+    let .Some(step) = c.terms[i].queue.try_remove(0) else { return }
+    let bytes = c.terms[i].encode(step.what)
+    put(mut c, i, bytes.view_of())
+    if ticket == 0 { return }
+    c.terms[i].person.others(bytes.view_of())
+    let gap = std.num.min(c.terms[i].info.paste_gap_ms ?? PASTE_GAP_MS, MAX_GAP_MS)
+    c.terms[i].typed_until = now
+        + (if needs_pause(step.what) { gap } else { std.num.min(gap, KEY_GAP_MS) }) * MS
+    let last = c.terms[i].queue.is_empty() || c.terms[i].queue[0].ticket != ticket
+    if last && c.terms[i].info.task == .Some(bc.term.TASK_TYPING) {
+        c.terms[i].info.task = .Some(bc.term.TASK_SENT)
+        c.shelf.dirty = true
+    }
+    let (word, turn) = (c.terms[i].info.word(), c.terms[i].info.turn)
+    for n in 0..c.waits.len() {
+        if c.waits[n].ticket() != ticket { continue }
+        if c.waits[n].goal is .Keyed(_) { c.waits[n].goal = .Pressed } else if last
+            && word == .Some("working") {
+            c.terms[i].mail = .Some((turn, c.waits[n].caller.clone()))
+        }
+        if last && c.waits[n].goal is .Typed(_) {
+            c.waits[n].goal = .Sent(turn, now + c.start_ns)
+            c.waits[n].said = word.clone()
+        }
+    }
+}
+
+/// A program takes Escape and a key right behind it for that key with Alt.
+priv fn needs_pause(what: Input) -> bool {
+    match what {
+        .Keys(keys) => keys.is_empty() || keys[keys.len() - 1].key == .Escape,
+        _ => true,
+    }
+}
+
+/// Drops what is left of a delivery, and says why to whoever waits for it.
+priv fn call_off(mut c: Core, i: u64, ticket: u64, why: bc.api.Refusal) needs { std.sys.Clock } {
+    if ticket == 0 { return }
+    c.terms[i].queue.retain { one => one.ticket != ticket }
+    if c.terms[i].first is .Some(first) && first.ticket == ticket {
+        return unsent(mut c, i, "${why.message}; ${why.hint}")
+    }
+    refuse_waits(mut c, c.terms[i].id, ticket, why)
+}
+
+/// Answers from the emulator to a program that does not read them are dropped, as a full tty would.
+priv fn answer_program(mut c: Core, i: u64, bytes: [u8]) {
+    if bytes.len() > 0 && load_of(c.terms[i]) + bytes.len() <= bc.holder.INPUT_BACKLOG {
+        put(mut c, i, bytes)
+    }
+}
+
+priv fn put(mut c: Core, i: u64, bytes: [u8]) {
+    c.terms[i].unread += bytes.len()
+    send_holder(mut c, c.terms[i].id, bc.holder.INPUT, bytes)
+}

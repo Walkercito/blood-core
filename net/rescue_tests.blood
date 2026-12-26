@@ -1,0 +1,376 @@
+/// What the recovery key does among cores that run.
+namespace bc.net
+
+/// `b` is an admin whose key is stolen: it brings `thief` and removes `c`, then `a`, who does not hear that any more.
+/// Gives what `a` heard.
+fn World.robbed(mut w: World) -> Vec<
+    [u8; 32],
+> needs { std.sys.Host, bc.native.Quic } fails { bc.space.Refusal, Lost } {
+    w.gather(["b", "c"])?
+    w.act(0, .Admin { key: w.key(1) })?
+    if !w.until(40, |w| w.up(1, 2) && w.cores[1].node[0].history().len() == 4) {
+        fail Lost { at: "admin" }
+    }
+    w.act(
+        1,
+        .Add {
+            key: bc.key.Seed.new().key(),
+            name: "thief",
+            rights: bc.space.FULL,
+            until: bc.space.NEVER,
+        },
+    )?
+    w.act(1, .Revoke { key: w.key(2) })?
+    if !w.until(10, |w| w.names(0) == "a b thief") {
+        fail Lost { at: "${w.heard(0)} / ${w.heard(2)}" }
+    }
+    w.act(1, .Revoke { key: w.key(0) })?
+    w.pass(5)
+    let undo: Vec<[u8; 32]> = []
+    for x in w.cores[0].node[0].history()[4..] { undo.push(x.id) }
+    undo
+}
+
+fn World.recover(
+    mut w: World,
+    i: u64,
+    undo: Vec<[u8; 32]>,
+    out: Vec<bc.key.Key>,
+) needs { std.sys.Host, bc.native.Quic } fails { bc.space.Refusal } {
+    let plan = w.cores[i].node[0].preview(undo, out)?
+    w.sign(0, i, plan)?
+}
+
+/// `i` recovers with the key that the maker of the space, `owner`, was given.
+fn World.sign(
+    mut w: World,
+    owner: u64,
+    i: u64,
+    plan: bc.space.Plan,
+) needs { std.sys.Host, bc.native.Quic } fails { bc.space.Refusal } {
+    w.cores[i].node[0].recover(
+        plan,
+        plan.sign(bc.space.read_recovery(w.cores[owner].recovery)?)?,
+        w.now,
+    )?
+}
+
+test "the recovery key brings back a space from a stolen admin, on every core and for good" {
+    provide { std.sys.Host, bc.native.Quic } {
+        let w = World.new()?
+        defer w.close()
+        let undo = w.robbed()?
+        let plan = w.cores[0].node[0].preview(undo, [w.key(1)])?
+        assert plan.change.changed.is_empty()
+        assert plan.change.back.map(|m| m.name.clone()) == ["c"]
+        let gone = plan.change.gone.map(|m| m.name.clone())
+        gone.sort()
+        assert gone == ["b", "thief"]
+        w.recover(0, undo, [w.key(1)])?
+        w.crash(0)?
+        w.start(0)?
+        assert w.names(0) == "a c"
+        assert w.until(700, |w| w.up(0, 2))
+        assert w.names(2) == "a c" && w.told(2, "recovered 1")
+        for n in w.cores[2].news {
+            if n is .Recovered { change, .. } {
+                assert change.gone.map(|m| m.name.clone()) == ["b"]
+            }
+        }
+        w.crash(2)?
+        w.start(2)?
+        assert w.names(2) == "a c" && w.until(40, |w| w.up(0, 2))
+        w.pass(60)
+        assert !w.one_way(0, 1) && !w.one_way(2, 1) && w.names(0) == "a c"
+    }
+}
+
+test "a recovery opens a sealed space again for members that know that they are out" {
+    provide { std.sys.Host, bc.native.Quic } {
+        let w = World.new()?
+        defer w.close()
+        w.reopen([1])?
+        assert w.told(0, "ready") || w.until(1, |w| w.told(0, "ready"))
+        assert w.until(700, |w| w.up(0, 2) && w.told(2, "ready"))
+        assert w.names(0) == "a c" && w.names(2) == "a c"
+    }
+}
+
+test "a recovery reaches a member that was away, and a stolen key cannot hide it or write behind it" {
+    provide { std.sys.Host, bc.native.Quic } {
+        let w = World.new()?
+        defer w.close()
+        w.gather(["b", "c"])?
+        w.act(0, .Admin { key: w.key(1) })?
+        assert w.until(40, |w| w.up(1, 2) && w.cores[1].node[0].history().len() == 4)
+        let old = w.cores[1].node[0].logs[0].log[0].clone()
+        let thief = w.cores[1].node[0].seed
+        w.stop(2)?
+        w.crash(1)?
+        w.act(0, .Rename { key: w.key(0), name: "d" })?
+        let undo: Vec<[u8; 32]> = [w.cores[0].node[0].history()[4].id]
+        w.recover(0, undo, [thief.key()])?
+        w.start(2)?
+        assert w.until(60, |w| w.told(2, "recovered 1") && w.names(2) == "a c")
+        let _ = old.append(thief, .Revoke { key: w.key(0) })?
+        let space = w.space(0)
+        let late = hello(space, false)
+        push_entry(mut late, space, old.raw(old.len() - 1))
+        push_frame(mut late, .Done { space })
+        assert w.provoke(thief, 2, late.view_of())? == "key_revoked"
+        assert w.names(2) == "a c" && w.up(0, 2)
+    }
+}
+
+test "whoever announces a recovery and keeps its past back stops nobody" {
+    provide { std.sys.Host, bc.native.Quic } {
+        let w = World.new()?
+        defer w.close()
+        w.gather(["b"])?
+        let space = w.space(0)
+        w.stop(1)?
+        for name in ["one", "two"] { w.act(0, .Rename { key: w.key(0), name: name.clone() })? }
+        let plan = w.cores[0].node[0].preview([], [])?
+        let next = w.cores[0].node[0].logs[0].log[0].recovered(
+            plan,
+            plan.sign(bc.space.read_recovery(w.cores[0].recovery)?)?,
+        )?
+        w.crash(0)?
+        w.start(1)?
+        let half = hello(space, false)
+        push_entry(mut half, space, next.raw(next.floor ?? 0))
+        assert w.provoke(bc.key.Seed.new(), 1, half.view_of())? == ""
+        assert w.cores[1].node[0].logs[0].waiting.len() == 1 && w.names(1) == "a b"
+        w.start(0)?
+        w.sign(0, 0, plan)?
+        assert w.until(60, |w| w.told(1, "recovered 1") && w.up(0, 1))
+        assert w.cores[1].node[0].logs[0].waiting.is_empty() && w.names(1) == "b two"
+    }
+}
+
+test "a copy that nobody completes is forgotten" {
+    provide { std.sys.Host, bc.native.Quic } {
+        let w = World.new()?
+        defer w.close()
+        w.gather(["b"])?
+        let space = w.space(0)
+        let secret = bc.space.read_recovery(w.cores[0].recovery)?
+        let log = w.cores[0].node[0].logs[0].log[0].clone()
+        let admin = w.cores[0].node[0].seed
+        w.crash(0)?
+        let half = hello(space, false)
+        for name in ["one", "two", "three", "four", "five", "six"] {
+            let side = log.clone()
+            let _ = side.append(admin, .Rename { key: w.key(1), name: name.clone() })?
+            let out: Vec<bc.key.Key> = if name.len() > 3 { [w.key(1)] } else { [] }
+            let plan = side.plan(side.head_ids(), out)?
+            let next = side.recovered(plan, plan.sign(secret)?)?
+            push_entry(mut half, space, next.raw(next.floor ?? 0))
+        }
+        let _ = w.provoke(bc.key.Seed.new(), 1, half.view_of())?
+        let n = w.cores[1].node[0].logs[0].waiting.len()
+        assert n > 0 && n <= MAX_WAITING
+        w.pass(PAST_TIME / SECOND + 5)
+        assert w.cores[1].node[0].logs[0].waiting.is_empty() && w.names(1) == "a b"
+    }
+}
+
+test "a spent invite does not bring back whom a recovery dropped" {
+    provide { std.sys.Host, bc.native.Quic } {
+        let w = World.new()?
+        defer w.close()
+        w.gather([])?
+        let card = bc.space.read_card(w.invite(0)?)?
+        let b = w.join(card.text(), "b")?
+        assert w.until(10, |w| w.up(0, b) && w.told(b, "ready"))
+        let seed = w.cores[b].node[0].seed
+        w.crash(b)?
+        w.recover(0, [w.cores[0].node[0].history()[1].id], [])?
+        w.crash(0)?
+        w.start(0)?
+        let again = hello(w.space(0), true)
+        push_frame(mut again, .Join { secret: card.secret ?? [0u8; 16], name: "b" })
+        assert w.provoke(seed, 0, again.view_of())? == "invite_unknown"
+        assert w.names(0) == "a"
+    }
+}
+
+test "the preview must still be true when the recovery is signed, and only the right key signs" {
+    provide { std.sys.Host, bc.native.Quic } {
+        let w = World.new()?
+        defer w.close()
+        w.gather(["b"])?
+        let undo: Vec<[u8; 32]> = [w.cores[0].node[0].history()[1].id]
+        let plan = w.cores[0].node[0].preview(undo, [])?
+        w.act(0, .Rights { key: w.key(1), rights: bc.space.Rights { gets: .See, gives: .See } })?
+        let why = try {
+            w.sign(0, 0, plan)?
+            ""
+        } catch { bc.space.Refusal { code, .. } => code }
+        assert why == "space_changed" && w.names(0) == "a b"
+        let bad = try {
+            let _ = bc.space.read_recovery("nonsense")?
+            ""
+        } catch { bc.space.Refusal { code, message } => "$code $message" }
+        assert bad.starts_with("damaged_key") && !bad.contains("nonsense")
+    }
+}
+
+test "a linked space hears of a recovery, and an old log of it is refused after a new link" {
+    provide { std.sys.Host, bc.native.Quic } {
+        let w = World.new()?
+        defer w.close()
+        let p = w.pair()?
+        let old = w.cores[p.x].node[0].logs[0].log[0].clone()
+        let plan = w.cores[p.x].node[0].preview([old.entries[1].id], [])?
+        assert plan.change.gone.map(|m| m.name.clone()) == ["y"] && plan.change.links.len() == 1
+        w.sign(p.x, p.x, plan)?
+        w.link(p.x, p.a, .See)?
+        assert w.until(60, |w| w.told(p.a, "recovered 1") && w.told(p.b, "recovered 1"))
+        assert w.until(60, |w| w.up(p.a, p.x) && !w.one_way(p.b, p.y) && !w.one_way(p.a, p.y))
+        let c = w.found("shop", "c")?
+        w.link(c, p.x, .Talk)?
+        let space = w.space(p.x)
+        let stale = hello(space, false)
+        for i in 0..old.len() { push_entry(mut stale, space, old.raw(i)) }
+        push_frame(mut stale, .Done { space })
+        assert w.provoke(w.cores[p.y].node[0].seed, c, stale.view_of())? == "log_too_old"
+    }
+}
+
+/// The space of `x` grows to `size` entries, unseen by `a`, and is then recovered without `y`.
+fn World.outgrow(
+    mut w: World,
+    p: Pair,
+    size: u64,
+) needs { std.sys.Host, bc.native.Quic } fails { bc.space.Refusal, bc.space.BadEntry, std.NotFound } {
+    w.stop(p.a)?
+    w.stop(p.b)?
+    let seed = w.cores[p.x].node[0].seed
+    assert !w.cores[p.x].node[0].preview([], [w.key(p.y)])?.too_long
+    while w.cores[p.x].node[0].logs[0].log[0].len() < size {
+        let _ = w.cores[p.x].node[0].logs[0].log[0].append(
+            seed,
+            .Relay { key: w.key(p.x), at: "r.example:1" },
+        )?
+    }
+    w.cores[p.x].node[0].logs[0].stale = true
+    w.cores[p.x].node[0].logs[0].unsaved = true
+    w.pass(1)
+    let plan = w.cores[p.x].node[0].preview([], [w.key(p.y)])?
+    assert plan.too_long
+    w.sign(p.x, p.x, plan)?
+}
+
+/// What the core with `seed` hears when it calls `i` and brings `log`.
+fn World.knock(
+    mut w: World,
+    seed: bc.key.Seed,
+    i: u64,
+    log: bc.space.Log,
+) -> str needs { std.sys.Host, bc.native.Quic } fails { std.sys.IoError, bc.quic.NoTls } {
+    let space = log.id
+    let call = hello(space, false)
+    for k in 0..log.len() { push_entry(mut call, space, log.raw(k)) }
+    push_frame(mut call, .Done { space })
+    w.provoke(seed, i, call.view_of())?
+}
+
+test "a linked space whose recovery does not fit here grants nothing until one fits" {
+    provide { std.sys.Host, bc.native.Quic } {
+        let w = World.new()?
+        defer w.close()
+        let p = w.pair()?
+        let (x, y) = (w.cores[p.x].node[0].seed, w.cores[p.y].node[0].seed)
+        let old = w.cores[p.a].node[0].logs[1].log[0].clone()
+        let point = old.len()
+        w.outgrow(p, bc.space.LINKED_LIMITS.ordinary + bc.space.LINKED_LIMITS.removals + 2)?
+        let long = w.cores[p.x].node[0].logs[0].log[0].clone()
+        w.stop(p.x)?
+        w.start(p.a)?
+        let bare = hello(old.id, false)
+        push_entry(mut bare, old.id, long.raw(long.floor ?? 0))
+        push_frame(mut bare, .Done { space: old.id })
+        let _ = w.provoke(y, p.a, bare.view_of())?
+        assert w.cores[p.a].node[0].logs[1].waiting.len() == 1
+            && w.cores[p.a].node[0].logs[1].passed == bc.space.UNBROKEN
+        w.start(p.x)?
+        assert w.until(60, |w| w.told(p.a, "outgrown recovery_too_long"))
+        assert w.knock(y, p.a, old)? == "recovery_too_long"
+            && w.knock(x, p.a, old)? == "recovery_too_long"
+        assert w.cores[p.a].node[0].spaces().len() == 1
+        w.crash(p.a)?
+        w.cores[p.a].news = []
+        w.stop(p.x)?
+        w.start(p.a)?
+        assert w.until(1, |w| w.told(p.a, "outgrown recovery_too_long"))
+        assert w.knock(y, p.a, old)? == "recovery_too_long"
+        w.start(p.x)?
+        let plan = w.cores[p.x].node[0].preview(
+            [w.cores[p.x].node[0].history()[point].id],
+            [w.key(p.y)],
+        )?
+        assert !plan.too_long
+        w.sign(p.x, p.x, plan)?
+        assert w.until(700, |w| w.up(p.a, p.x))
+        assert w.cores[p.a].node[0].spaces().len() == 2 && w.knock(y, p.a, old)? == "key_revoked"
+        w.crash(p.a)?
+        w.cores[p.a].news = []
+        w.start(p.a)?
+        assert w.until(60, |w| w.up(p.a, p.x)) && !w.told(p.a, "outgrown recovery_too_long")
+    }
+}
+
+test "one entry too many is told too, also to a core that lost its copy of the log" {
+    provide { std.sys.Host, bc.native.Quic } {
+        let w = World.new()?
+        defer w.close()
+        let p = w.pair()?
+        let y = w.cores[p.y].node[0].seed
+        let old = w.cores[p.a].node[0].logs[1].log[0].clone()
+        w.outgrow(p, bc.space.LINKED_LIMITS.ordinary + 1)?
+        w.stop(p.y)?
+        w.start(p.a)?
+        assert w.until(60, |w| w.told(p.a, "outgrown recovery_too_long"))
+        w.cores[p.a].node[0].logs[1] = Held.empty(old.id, bc.space.LINKED_LIMITS)
+        w.cores[p.a].news = []
+        assert w.until(700, |w| w.told(p.a, "outgrown recovery_too_long"))
+        assert w.knock(y, p.a, old)? == "recovery_too_long"
+            && w.cores[p.a].node[0].logs[1].log.is_empty()
+    }
+}
+
+/// `a` recovers a space that `b` filled up, while `a` and `c` know that they are out.
+fn World.reopen(
+    mut w: World,
+    out: Vec<u64>,
+) needs { std.sys.Host, bc.native.Quic } fails { bc.space.Refusal, bc.space.BadEntry, Lost } {
+    w.gather(["b", "c"])?
+    w.act(0, .Admin { key: w.key(1) })?
+    if !w.until(40, |w| w.up(1, 2) && w.cores[1].node[0].history().len() == 4) {
+        fail Lost { at: "admin" }
+    }
+    let seed = w.cores[1].node[0].seed
+    while !w.cores[1].node[0].logs[0].log[0].is_sealed() {
+        let _ = w.cores[1].node[0].logs[0].log[0].append(seed, .Unlink { space: [9; 32] })?
+    }
+    w.cores[1].node[0].logs[0].stale = true
+    w.cores[1].node[0].pass_on(0, 4, .None, w.now)
+    if !w.until(60, |w| w.told(0, "out space_sealed") && w.told(2, "out space_sealed")) {
+        fail Lost { at: "sealed" }
+    }
+    w.cores[0].news = []
+    w.cores[2].news = []
+    w.recover(0, [w.cores[0].node[0].history()[4].id], out.map(|i| w.key(i)))?
+}
+
+/// The stolen key can be the one of the core where the owner types the recovery key.
+test "a core that leaves itself out of a recovery does not hear that it is back" {
+    provide { std.sys.Host, bc.native.Quic } {
+        let w = World.new()?
+        defer w.close()
+        w.reopen([0])?
+        w.pass(5)
+        assert w.heard(0) == "recovered 1, out key_revoked"
+    }
+}

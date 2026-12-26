@@ -1,0 +1,11 @@
+namespace bc.core
+
+test "a shell that keeps dying waits longer each time, and then no more" {
+    let pauses: Vec<u64> = []
+    let losses: u64 = 0
+    while losses < 100 && pause_ns(losses) is .Some(ns) {
+        pauses.push(ns / 1000000)
+        losses += 1
+    }
+    assert pauses == [1500, 3000, 6000, 12000, 30000, 60000]
+}

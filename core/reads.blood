@@ -1,0 +1,138 @@
+namespace bc.core
+
+/// How a text was read that a program scrolled to.
+const STITCHED: str = "stitched"
+
+/// The answer to `terminal.read`, or `.None` when a full-screen program is to scroll for it first.
+priv fn read_or_scroll(
+    mut c: Core,
+    client: u64,
+    id: str,
+    a: bc.ask.Read,
+) -> Option<str> needs { std.sys.Clock, std.sys.Fs } fails { bc.api.Refusal } {
+    let i = named(c, a.terminal)?
+    seen_by(mut c, i, a.caller ?? "")
+    c.terms[i].draw()
+    if a.lines == 0 || !scrolls(c, i) || !may_type(c, client) {
+        return .Some(std.json.encode(read(c.shelf.dir, mut c.terms[i], a.lines)))
+    }
+    c.waits.push(Wait.new(client, id, c.terms[i].id, .Read(a.lines), .None))
+    .None
+}
+
+/// Whether its history can be read with the wheel.
+priv fn scrolls(c: Core, i: u64) -> bool {
+    c.terms[i].up() && c.terms[i].wheels() && c.terms[i].occupied() is .None && !c.stopping
+        && c.leave_by is .None
+}
+
+/// The most lines that someone waits for.
+priv fn lines_asked(c: Core, term: u32) -> Option<u64> {
+    let most: Option<u64> = .None
+    for w in c.waits {
+        if w.term == term && w.goal is .Read(lines) {
+            most = .Some(std.num.max(most ?? 0, lines))
+        }
+    }
+    most
+}
+
+priv fn reads_due(mut c: Core, now: u64) needs { std.sys.Fs } {
+    for i in 0..c.terms.len() {
+        let asked = lines_asked(c, c.terms[i].id)
+        if c.terms[i].reader is .Some(_) { go_on_reading(mut c, i, asked is .Some(_), now) }
+        if asked is .None || c.terms[i].reader is .Some(_) || next_place(c.terms[i]) > 0 {
+            continue
+        }
+        if !scrolls(c, i) {
+            answer_reads(mut c, i, .None)
+            continue
+        }
+        if c.terms[i].capture.take() is .Some(known) {
+            answer_reads(mut c, i, .Some((known.clone(), 0)))
+            c.terms[i].capture = .Some(known)
+        }
+        if lines_asked(c, c.terms[i].id) is .Some(lines) {
+            c.terms[i].reader = .Some(
+                bc.stitch.Reader.new(std.num.min(lines, TEXT_LINES), now, c.terms[i].heard_at),
+            )
+        }
+    }
+}
+
+priv fn go_on_reading(mut c: Core, i: u64, wanted: bool, now: u64) needs { std.sys.Fs } {
+    if !c.terms[i].wheels() { return stop_reading(mut c, i) }
+    let .Some(reader) = c.terms[i].reader.take() else { return }
+    if !wanted || !scrolls(c, i) { reader.call_off() }
+    if reader.due(c.terms[i].drawing()) > now {
+        c.terms[i].reader = .Some(reader)
+        return
+    }
+    match reader.look(now, c.terms[i].page()) {
+        .Wait => { c.terms[i].reader = .Some(reader) },
+        .Wheel { up, notches } => {
+            c.terms[i].reader = .Some(reader)
+            put(mut c, i, c.terms[i].turn_wheel(up, notches).view_of())
+        },
+        .Done(.None) => stop_reading(mut c, i),
+        .Done(.Some(capture)) => {
+            show_again(mut c, i)
+            answer_reads(mut c, i, .Some((capture.clone(), reader.lines)))
+            if c.terms[i].queue.is_empty() { c.terms[i].capture = .Some(capture) }
+        },
+    }
+}
+
+/// Answers with the screen alone: the program ended, cannot be scrolled, or is needed for something else.
+priv fn stop_reading(mut c: Core, i: u64) needs { std.sys.Fs } {
+    if c.terms[i].reader.take() is .Some(_) { show_again(mut c, i) }
+    answer_reads(mut c, i, .None)
+}
+
+/// Someone wants the terminal, so it is scrolled back at once.
+priv fn interrupt_reading(mut c: Core, i: u64) {
+    if c.terms[i].reader.take() is .Some(reader) {
+        reader.call_off()
+        c.terms[i].reader = .Some(reader)
+    }
+}
+
+/// Viewers saw nothing of the scrolling.
+priv fn show_again(mut c: Core, i: u64) {
+    for n in 0..c.viewers.len() {
+        if c.viewers[n].term == c.terms[i].id { repaint(mut c.viewers[n]) }
+    }
+}
+
+/// Answers the reads that `found` is enough for, which was scrolled for so many lines; without it, all.
+priv fn answer_reads(
+    mut c: Core,
+    i: u64,
+    found: Option<(bc.stitch.Capture, u64)>,
+) needs { std.sys.Fs } {
+    let n: u64 = 0
+    while n < c.waits.len() {
+        let result: Option<bc.api.ReadResult> = .None
+        if c.waits[n].term == c.terms[i].id && c.waits[n].goal is .Read(lines) {
+            if found is .Some((capture, scrolled)) {
+                if capture.covers(lines) || std.num.min(lines, TEXT_LINES) <= scrolled {
+                    let a = capture.answer(lines)
+                    result = .Some(
+                        bc.api.ReadResult {
+                            text: a.text,
+                            how: STITCHED,
+                            complete: a.complete,
+                            why: a.why,
+                        },
+                    )
+                }
+            } else { result = .Some(read(c.shelf.dir, mut c.terms[i], lines)) }
+        }
+        let .Some(answer) = result else {
+            n += 1
+            continue
+        }
+        let .Some(w) = c.waits.try_remove(n) else { return }
+        reply_to(mut c, w.client, w.request, result_line(w.request, std.json.encode(answer)))
+    }
+}

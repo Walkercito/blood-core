@@ -1,0 +1,151 @@
+/// Packets that go through a relay: the sealed packet of the inner connection behind a short head that names a channel.
+///
+/// The two ends treat a channel as one more address of the peer, so everything above works the same on both kinds of
+/// path. The head starts with a byte that no QUIC packet starts with.
+namespace bc.quic
+
+const WRAPPED: u8 = 1
+const PUNCH: [u8; 1] = [2]
+const HEAD: u64 = 9
+const MAX_PIPES: u64 = 4096
+
+/// Pipes that one client can open.
+const MAX_PIPES_OF_ONE: u64 = 32
+
+/// Longer than the silence that ends a connection.
+const PIPE_IDLE: u64 = 60 * SECOND_NS
+
+/// A client that is at its rate waits ten times longer for a key, so this is above what most lines carry. It only keeps
+/// one client from taking the whole relay: at this rate it uses about half of a processor.
+const DEFAULT_RATE: u64 = 67108864
+
+/// How far a client can be ahead of its rate. A client that is over it loses each packet, keys of a person too, so this
+/// stays far below what a person feels as a stop.
+const AHEAD_NS: u64 = SECOND_NS / 10
+
+@derive(Copy)
+priv struct Pipe { from: Id, to: Id, used: u64 }
+
+/// The address of a channel is in a range that no network routes; its port names the connection to the relay.
+pub fn is_relayed(a: bc.native.Addr) -> bool { a.ip[0] == 1 && a.ip[1] == 0 }
+
+/// `via` is a connection to a relay: what comes from its address may carry packets of others. Call it once for each
+/// relay, before `through`.
+pub fn Link.trust_relay(mut l: Link, via: Id) {
+    if at(l, via) is .Some(i) { l.slots[i].relay = true }
+}
+
+/// The address for `dial` and `redirect` of the core at the other end of a channel.
+pub fn through(via: Id, channel: u64) -> bc.native.Addr {
+    let raw = std.bytes.Bytes.new()
+    raw.push_u64_be(channel)
+    let ip = [0u8; 16]
+    ip[0] = 1
+    for i in 0..8 { ip[8 + i] = raw.byte(i) }
+    bc.native.Addr { ip, scope: 0, port: via.slot + 1, near: ANY }
+}
+
+/// The connections that go through this relay now.
+pub fn Link.riders(l: Link, via: Id) -> Vec<Id> needs { bc.native.Quic } {
+    let out: Vec<Id> = []
+    for i in 0..l.slots.len() {
+        let s = l.slots[i]
+        let .Some(c) = s.conn else { continue }
+        if s.phase == .Ended { continue }
+        let (_, to) = peer_of(c)
+        if is_relayed(to) && to.port == via.slot + 1 {
+            out.push(Id { slot: i.to_u32(), tag: s.tag })
+        }
+    }
+    out
+}
+
+/// Opens the way through a router for packets from `to`. The other side ignores this one.
+pub fn Link.punch(l: Link, to: bc.native.Addr) needs { bc.native.Quic } {
+    if !is_made_up(to) {
+        let _ = bc.native.Quic.udp_send(l.fd.borrow().raw_fd(), PUNCH, to)
+    }
+}
+
+/// The relay side: joins two of its connections. `None`: this client, or the relay, has too many.
+pub fn Link.pipe(mut l: Link, from: Id, to: Id, now: u64) -> Option<u64> needs { bc.native.Quic } {
+    let mine: u64 = 0
+    for c in l.pipes.keys() {
+        let p = l.pipes.lookup(c)?
+        if (p.from == from && p.to == to) || (p.from == to && p.to == from) { return .Some(c) }
+        if p.from == from { mine += 1 }
+    }
+    if mine >= MAX_PIPES_OF_ONE || l.pipes.len() >= MAX_PIPES { return .None }
+    let raw = [0u8; 8]
+    bc.native.Quic.random(mut raw)
+    let channel = std.bytes.load_u64_be(raw, 0)
+    l.pipes.insert(channel, Pipe { from, to, used: now })
+    .Some(channel)
+}
+
+fn Link.settle_pipes(mut l: Link, now: u64) {
+    if now < l.pipes_checked + SECOND_NS { return }
+    l.pipes_checked = now
+    for (client, even) in l.even_at.entries() {
+        if even <= now {
+            let _ = l.even_at.remove(client) ?? even
+        }
+    }
+    for c in l.pipes.keys() {
+        let .Some(p) = l.pipes.lookup(c) else { continue }
+        if now >= p.used + PIPE_IDLE || at(l, p.from) is .None || at(l, p.to) is .None {
+            let _ = l.pipes.remove(c) ?? p
+        }
+    }
+}
+
+/// A packet that a relay brought, or one that this relay has to pass on. It must come from the address that the
+/// connection of its sender has now, so nobody else can use the channel. When the socket is full it is lost, as on any
+/// other network.
+fn Link.unwrap(mut l: Link, packet: [u8], from: bc.native.Addr, now: u64) needs { bc.native.Quic } {
+    if packet.len() <= HEAD { return }
+    let channel = std.bytes.load_u64_be(packet, 1)
+    if l.pipes.lookup(channel) is .Some(p) {
+        let back = l.lives_at(p.to, from)
+        if !back && !l.lives_at(p.from, from) { return }
+        let (sender, target) = if back { (p.to, p.from) } else { (p.from, p.to) }
+        let (.Some((client, _)), .Some((_, to))) = (l.peer(sender), l.peer(target)) else { return }
+        if !l.may_pass(client, packet.len(), now) { return }
+        l.pipes.insert(channel, Pipe { from: p.from, to: p.to, used: now })
+        let _ = ship(l.fd.borrow().raw_fd(), mut l.carriers, packet, to)
+        return
+    }
+    for i in 0..l.slots.len() {
+        let via = Id { slot: i.to_u32(), tag: l.slots[i].tag }
+        if l.slots[i].relay && l.lives_at(via, from) {
+            take(mut l, packet[HEAD..packet.len()], through(via, channel), now)
+            return
+        }
+    }
+}
+
+priv fn Link.lives_at(l: Link, id: Id, from: bc.native.Addr) -> bool needs { bc.native.Quic } {
+    l.peer(id) is .Some((_, a)) && a == from
+}
+
+fn Link.may_pass(mut l: Link, client: bc.key.Key, len: u64, now: u64) -> bool {
+    let even = std.num.max(l.even_at.lookup(client) ?? now, now)
+    if even > now + AHEAD_NS { return false }
+    l.even_at.insert(client, even + len * SECOND_NS / l.pass_rate)
+    true
+}
+
+/// `None`: the connection to the relay is gone, and with it this path.
+fn Link.wrap(mut l: Link, len: u64, to: bc.native.Addr) -> Option<
+    bc.native.Addr,
+> needs { bc.native.Quic } {
+    if to.port == 0 || to.port.to_u64() > l.slots.len() { return .None }
+    let s = l.slots[to.port.to_u64() - 1]
+    if !s.relay { return .None }
+    let (_, relay) = peer_of(s.conn?)
+    l.wrapped.clear()
+    l.wrapped.push_byte(WRAPPED)
+    l.wrapped.push_bytes(to.ip[8..16])
+    l.wrapped.push_bytes(l.tx.view_range(0, len))
+    .Some(relay)
+}

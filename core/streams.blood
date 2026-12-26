@@ -1,0 +1,638 @@
+namespace bc.core
+
+/// Terminals that show images answer at once, and a program waits this long for those that do not.
+const IMAGE_NS: u64 = 100 * MS
+
+/// How far a viewer may fall behind before it gets the screen again instead of all it missed.
+const MAX_LAG: u64 = 4194304
+
+/// Streams of one client take turns with pieces of this size, and leave the rest in their own queues, so
+/// that an answer never waits behind much more than `MAX_QUEUED`.
+const PIECE: u64 = 65536
+const MAX_QUEUED: u64 = 262144
+const MAX_STREAMS: u64 = 64
+
+/// Output on its way to one channel of a client. Channel 0 is a connection without frames.
+struct Pipe {
+    client: u64,
+    channel: u32,
+    credit: u64,
+    out: std.bytes.Bytes,
+    sent: u64,
+    /// Frames that have their place in the output.
+    marks: Vec<Mark>,
+}
+
+/// `after` bytes of the output that is left.
+struct Mark { after: u64, kind: u8, bytes: std.bytes.Bytes }
+
+struct Viewer {
+    pipe: Pipe,
+    term: u32,
+    /// Sees all and changes nothing.
+    observe: bool,
+    /// Wants to hear of a new grid.
+    told_sizes: bool,
+    images: bc.images.Reader,
+    /// Its own size, which the terminal gets when this viewer acts.
+    size: bc.holder.Size,
+    display: bc.display.Display,
+    /// Its size is the one that the terminal has.
+    leads: bool,
+    /// Wants to hear of the grid and of who leads.
+    told_control: bool,
+    /// The next thing it gets is the whole screen.
+    paint: bool,
+    history: u64,
+    /// It was painted during a full-screen app, so its own main screen is not the program's.
+    in_alt: bool,
+    /// How far it may fall behind: the paint itself does not count.
+    room: u64,
+    /// Why the stream ends, once all before is sent.
+    ending: Option<str>,
+    ended: bool,
+}
+
+fn Pipe.new(client: u64, channel: u32) -> Pipe {
+    Pipe {
+        client,
+        channel,
+        credit: bc.wire.FIRST_CREDIT,
+        out: std.bytes.Bytes.new(),
+        sent: 0,
+        marks: [],
+    }
+}
+
+fn Pipe.left(p: Pipe) -> u64 { p.out.len() - p.sent }
+
+/// Makes room now and then, but keeps the last byte that was sent: `Sub.skip` must see if a line is cut there.
+fn Pipe.add(mut p: Pipe, bytes: [u8]) {
+    if p.sent > p.out.len() / 2 {
+        p.out.consume(p.sent - 1)
+        p.sent = 1
+    }
+    p.out.push_bytes(bytes)
+}
+
+fn Pipe.mark(mut p: Pipe, kind: u8, bytes: std.bytes.Bytes) {
+    p.marks.push(Mark { after: p.left(), kind, bytes: bytes.clone() })
+}
+
+/// Whether a mark can go now. It needs no credit.
+fn Pipe.marked(p: Pipe, one: Client) -> bool {
+    !p.marks.is_empty() && p.marks[0].after == 0 && one.conn.backlog() < MAX_QUEUED
+}
+
+fn Pipe.idle(p: Pipe) -> bool { p.left() == 0 && p.marks.is_empty() }
+
+fn Pipe.drop(mut p: Pipe) {
+    p.marks.clear()
+    p.out.clear()
+    p.sent = 0
+}
+
+fn Pipe.ready(p: Pipe, one: Client) -> bool { p.credit > 0 && one.conn.backlog() < MAX_QUEUED }
+
+/// Hands one piece to the client. `false` when there is nothing to send or no room for it.
+fn Pipe.give(mut p: Pipe, mut one: Client) -> bool {
+    if p.marked(one) && p.marks.try_remove(0) is .Some(next) {
+        bc.frame.push(mut one.conn.tx, p.channel, next.kind, next.bytes.view_of())
+        return true
+    }
+    if p.left() == 0 || !p.ready(one) { return false }
+    if p.channel == 0 {
+        let end = std.bytes.find_byte(p.out.view_of(), p.sent, p.out.len(), '\n')
+        say(mut one, "null", p.out.view_range(p.sent, end))
+        p.sent = end + 1
+    } else {
+        let n = std.num.min(PIECE, std.num.min(p.left(), p.credit))
+        if !p.marks.is_empty() { n = std.num.min(n, p.marks[0].after) }
+        for k in 0..p.marks.len() { p.marks[k].after -= n }
+        bc.frame.push(
+            mut one.conn.tx,
+            p.channel,
+            bc.wire.DATA,
+            p.out.view_range(p.sent, p.sent + n),
+        )
+        p.sent += n
+        p.credit -= n
+    }
+    if p.idle() { p.drop() }
+    true
+}
+
+/// The next free channel of client `i`, or 0 for one without frames.
+priv fn open_channel(mut c: Core, i: u64) -> u32 fails { bc.api.Refusal } {
+    let client = c.clients[i].id
+    if streams_of(c, client) >= MAX_STREAMS {
+        fail bc.api.refuse("busy", "this connection already has ${MAX_STREAMS} streams")
+    }
+    if !c.clients[i].framed { return 0 }
+    if c.clients[i].channels == MAX_ID {
+        fail bc.api.refuse("busy", "this connection has used all its channels")
+    }
+    c.clients[i].channels += 1
+    c.clients[i].channels
+}
+
+priv fn streams_of(c: Core, client: u64) -> u64 {
+    let open: u64 = 0
+    for v in c.viewers { if v.pipe.client == client { open += 1 } }
+    for s in c.subs { if s.pipe.client == client { open += 1 } }
+    for r in c.links.relays { if r.pipe.client == client { open += 1 } }
+    open + flows_of(c, client)
+}
+
+priv fn drop_streams(mut c: Core, client: u64) needs { std.sys.Fs } {
+    c.viewers.retain { v => v.pipe.client != client }
+    c.subs.retain { s => s.pipe.client != client }
+    drop_relays(mut c, client)
+    drop_tunnel(mut c, client)
+    end_transfers_of(mut c, client)
+}
+
+priv fn attach(
+    mut c: Core,
+    i: u64,
+    a: bc.ask.Attach,
+) -> str needs { std.sys.Clock, std.sys.Fs } fails { bc.api.Refusal } {
+    let t = named(c, a.terminal)?
+    let size = bc.holder.Size { rows: a.rows, cols: a.cols }
+    let told_sizes = a.resize_notifications && a.observe && !a.size_control
+    let address = c.terms[t].info.address.clone()
+    if !c.clients[i].framed {
+        fail bc.api.refuse(
+            "needs_framed",
+            "attach needs a framed connection; say hello with framed first",
+        )
+    }
+    check_sides(size)?
+    let display = checked_display(a.display)?
+    check_up(c, t)?
+    if a.caller == .Some(address.clone()) {
+        fail bc.api.refuse("denied", "$address cannot show itself")
+    }
+    let channel = open_channel(mut c, i)?
+    c.viewers.push(
+        Viewer {
+            pipe: Pipe.new(c.clients[i].id, channel),
+            term: c.terms[t].id,
+            observe: a.observe,
+            told_sizes,
+            images: bc.images.Reader.new(),
+            size,
+            display,
+            leads: false,
+            told_control: a.size_control,
+            paint: true,
+            history: std.num.min(a.history, ALL_LINES),
+            in_alt: false,
+            room: MAX_LAG,
+            ending: .None,
+            ended: false,
+        },
+    )
+    interrupt_reading(mut c, t)
+    let fits = size == c.terms[t].grid() || !c.terms[t].sized && good_size(size)
+    if !a.observe && (!a.resumed || fits && !led(c, c.terms[t].id)) {
+        claim(mut c, t, c.viewers.len() - 1)
+    }
+    look_again(mut c, t)
+    std.json.encode(
+        bc.api.Attached {
+            channel,
+            terminal: c.terms[t].info.clone(),
+            resize_notifications: told_sizes,
+            automatic_input: true,
+            size_control: a.size_control,
+        },
+    )
+}
+
+priv fn check_size(size: bc.holder.Size) fails { bc.api.Refusal } {
+    if !good_size(size) {
+        fail bc.api.refuse("invalid_params", "a terminal has 1 to ${MAX_SIDE} rows and columns")
+    }
+}
+
+/// A viewer without a size of its own may watch and type; it leaves the grid as it is.
+priv fn check_sides(size: bc.holder.Size) fails { bc.api.Refusal } {
+    if too_big(size) { check_size(size)? }
+}
+
+priv fn too_big(size: bc.holder.Size) -> bool { size.rows > MAX_SIDE || size.cols > MAX_SIDE }
+
+priv fn good_size(size: bc.holder.Size) -> bool {
+    size.rows > 0 && size.cols > 0 && size.rows <= MAX_SIDE && size.cols <= MAX_SIDE
+}
+
+/// The viewer at `by` leads: terminal `t` gets its size and its looks. The others see what the program makes of
+/// it; only those that asked to hear of the grid get a word, and an observer among them the screen again.
+priv fn claim(mut c: Core, t: u64, by: u64) needs { std.sys.Clock } {
+    if !c.terms[t].live() { return }
+    let id = c.terms[t].id
+    let grid = c.terms[t].grid()
+    let known = good_size(c.viewers[by].size)
+    let size = if known { c.viewers[by].size } else { grid }
+    let same = size == grid
+    if known && !c.terms[t].sized {
+        c.terms[t].sized = true
+        keep_soon(mut c)
+    }
+    let tells_size = c.viewers[by].told_control
+    let display = c.viewers[by].display.clone()
+    let replies = std.bytes.Bytes.new()
+    if !same || display != c.terms[t].display || c.terms[t].owes_size {
+        replies = c.terms[t].fit(size.rows, size.cols, display, tells_size)
+        keep_soon(mut c)
+    }
+    if !same {
+        tell(mut c, id, bc.holder.RESIZE, size)
+        emit(mut c, t, "size", std.json.encode(size))
+    }
+    answer_program(mut c, t, replies.view_of())
+    for n in 0..c.viewers.len() {
+        if c.viewers[n].term != id { continue }
+        let news = !same || c.viewers[n].leads != (n == by)
+        c.viewers[n].leads = n == by
+        if c.viewers[n].told_control {
+            if news && !c.viewers[n].paint { c.viewers[n].mark(size) }
+        } else if c.viewers[n].told_sizes && !same { repaint(mut c.viewers[n]) }
+    }
+}
+
+/// Without a leader any viewer that may lead will do: the next one that acts tells the program.
+priv fn size_reports(c: Core, term: u32) -> bc.term.SizeReports {
+    let who: bc.term.SizeReports = .Nobody
+    for v in c.viewers {
+        if v.term != term || v.observe { continue }
+        if v.leads { return if v.told_control { .Core } else { .Viewer } }
+        who = .Core
+    }
+    who
+}
+
+priv fn watched(c: Core, term: u32) -> bool { c.viewers.any { v => v.term == term } }
+
+priv fn led(c: Core, term: u32) -> bool {
+    for v in c.viewers { if v.term == term && v.leads { return true } }
+    false
+}
+
+/// A paint is always behind the marks for its size.
+fn Viewer.mark(mut v: Viewer, grid: bc.holder.Size) {
+    let bytes = bc.wire.size_bytes(grid)
+    if v.told_control {
+        bytes.push_byte(if v.leads { 1 } else { 0 })
+        v.pipe.mark(bc.wire.SIZE_CONTROL, bytes)
+    } else if v.told_sizes { v.pipe.mark(bc.wire.RESIZE, bytes) }
+}
+
+priv fn checked_display(
+    display: Option<bc.display.Display>,
+) -> bc.display.Display fails { bc.api.Refusal } {
+    let .Some(d) = display else { return bc.display.Display {} }
+    if !d.good() {
+        fail bc.api.refuse(
+            "invalid_params",
+            "a display has colors like #1e1e2e and a cell of two sizes from 1 to 1024",
+        )
+    }
+    d.clone()
+}
+
+priv fn repaint(mut v: Viewer) {
+    v.pipe.drop()
+    v.paint = true
+}
+
+/// A frame from client `i`. `false` when it breaks the protocol. A channel that is gone is no mistake: the
+/// client may not have read the `CLOSE` yet.
+priv fn receive(
+    mut c: Core,
+    i: u64,
+    head: bc.frame.Head,
+    payload: [u8],
+) -> bool needs { std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Fs, std.os.Libc, std.sys.ProcSys, std.sys.Net, std.sys.Random, std.sys.Unix, bc.native.Quic } {
+    let client = c.clients[i].id
+    if head.channel == 0 {
+        if head.kind != bc.wire.DATA { return false }
+        request(mut c, i, payload)
+        return true
+    }
+    if flow_frame(mut c, i, head, payload) is .Some(good) { return good }
+    if c.clients[i].side == .Machine {
+        if head.kind > bc.wire.END { return false }
+        let .Some(m) = c.links.behind(client) else { return false }
+        return stream_from(mut c, i, m, head, payload)
+    }
+    if c.clients[i].side != .Local && head.kind == bc.wire.END { return true }
+    if head.kind > bc.wire.AUTOMATIC_INPUT { return false }
+    if relay_input(mut c, i, head, payload) is .Some(good) { return good }
+    let credit: u64 = 0
+    if head.kind == bc.wire.CREDIT {
+        if payload.len() != 4 { return false }
+        credit = std.bytes.load_u32_le(payload, 0).to_u64()
+    }
+    for n in 0..c.subs.len() {
+        if c.subs[n].pipe.client != client || c.subs[n].pipe.channel != head.channel { continue }
+        c.subs[n].pipe.credit += credit
+        if head.kind == bc.wire.CLOSE {
+            c.subs.try_remove(n)
+            close_channel(mut c.clients[i], head.channel, "")
+        }
+        return true
+    }
+    for n in 0..c.viewers.len() {
+        if c.viewers[n].pipe.client != client || c.viewers[n].pipe.channel != head.channel {
+            continue
+        }
+        if member_barred(c, i) is .Some(why) {
+            close_channel(
+                mut c.clients[i],
+                head.channel,
+                "{\"reason\":${std.json.encode(why.kind)}}",
+            )
+            c.viewers.try_remove(n)
+            return true
+        }
+        c.viewers[n].pipe.credit += credit
+        if head.kind == bc.wire.CLOSE {
+            c.viewers.try_remove(n)
+            close_channel(mut c.clients[i], head.channel, "")
+        }
+        if head.kind == bc.wire.RESIZE {
+            let .Some(size) = bc.wire.size_of(payload) else { return false }
+            if too_big(size) { return false }
+            if good_size(size) {
+                c.viewers[n].size = size
+                act(mut c, n)
+            }
+        }
+        if head.kind == bc.wire.FACTS {
+            let .Some(facts) = bc.display.read(payload) else { return false }
+            c.viewers[n].display = facts.display.over(c.viewers[n].display)
+            if facts.size is .Some(size) {
+                if too_big(size) { return false }
+                if c.viewers[n].told_control && good_size(size) { c.viewers[n].size = size }
+            }
+            if c.viewers[n].leads { act(mut c, n) }
+        }
+        if head.kind == bc.wire.FOCUS {
+            if payload.len() != 1 || payload[0] > 1 { return false }
+            if payload[0] == 1 { act(mut c, n) }
+            if find(c, c.viewers[n].term) is .Some(t) {
+                c.terms[t].draw()
+                take_input(mut c, n, i, c.terms[t].focus(payload[0] == 1).view_of(), false)
+            }
+        }
+        if head.kind == bc.wire.DATA {
+            let (typed, by_hand) = hear_images(mut c, n, payload, true)
+            if by_hand { act(mut c, n) }
+            take_input(mut c, n, i, typed.view_of(), by_hand)
+        }
+        if head.kind == bc.wire.AUTOMATIC_INPUT {
+            let told = c.viewers[n].told_control || size_reports(c, c.viewers[n].term) == .Core
+            let (kept, _) = hear_images(mut c, n, payload, false)
+            if told { kept = bc.scan.without_reports(kept.view_of()) }
+            take_input(mut c, n, i, kept.view_of(), false)
+        }
+        return true
+    }
+    true
+}
+
+/// The viewers of `term` whose terminals can answer the program: they get its output and may type.
+priv fn answering(c: Core, term: u32) -> Vec<bc.images.Who> {
+    let there: Vec<bc.images.Who> = []
+    for v in c.viewers {
+        if v.term == term && !v.observe && v.ending is .None { there.push(v.who()) }
+    }
+    there
+}
+
+priv fn Viewer.who(v: Viewer) -> bc.images.Who {
+    bc.images.Who { client: v.pipe.client, channel: v.pipe.channel }
+}
+
+/// Gives the program the answers to its output, but none about images: those come from viewers.
+priv fn answer_output(mut c: Core, i: u64, heard: bc.term.Heard) needs { std.sys.Clock } {
+    let id = c.terms[i].id
+    let until = std.sys.Clock.now() + c.image_ns
+    let there = answering(c, id)
+    let out = std.bytes.Bytes.new()
+    if there.is_empty() {
+        out.push_bytes(c.terms[i].images.free(there, until).view_of())
+        c.terms[i].images = bc.images.Images.new()
+    }
+    let at: u64 = 0
+    for (to, key) in heard.images {
+        let part = c.terms[i].images.pass(heard.replies.view_range(at, to), there, until)
+        out.push_bytes(part.view_of())
+        at = to
+        let shown: Vec<bc.images.Who> = []
+        if c.terms[i].reader is .None {
+            for v in c.viewers {
+                if !v.paint && there.contains(v.who()) { shown.push(v.who()) }
+            }
+        }
+        c.terms[i].images.ask(key, shown)
+    }
+    let rest = heard.replies.view_range(at, heard.replies.len())
+    out.push_bytes(c.terms[i].images.pass(rest, there, until).view_of())
+    answer_program(mut c, i, out.view_of())
+}
+
+/// What the program gets of `bytes` from the viewer at `n`: no answer that another viewer gave before, and right after
+/// an answer all that waited for it. Also whether there is more than answers: `bc attach` sends all it reads as typed.
+priv fn hear_images(
+    mut c: Core,
+    n: u64,
+    bytes: [u8],
+    by_hand: bool,
+) -> (std.bytes.Bytes, bool) needs { std.sys.Clock } {
+    let out = std.bytes.Bytes.new()
+    let more = bytes.is_empty()
+    let who = c.viewers[n].who()
+    let t = find(c, c.viewers[n].term) ?? c.terms.len()
+    let owes = t < c.terms.len() && c.terms[t].images.owes(who)
+    if !owes && c.viewers[n].images.is_idle() {
+        out.push_bytes(bytes)
+        return (out, true)
+    }
+    for piece in c.viewers[n].images.read(bytes, by_hand, owes) {
+        match piece {
+            .Other(b) => {
+                more = true
+                out.push_bytes(b.view_of())
+            },
+            .Answer(b, key) => {
+                if t == c.terms.len() || c.terms[t].images.answer(who, key) {
+                    out.push_bytes(b.view_of())
+                }
+                if t < c.terms.len() {
+                    let there = answering(c, c.terms[t].id)
+                    let now = std.sys.Clock.now()
+                    out.push_bytes(c.terms[t].images.free(there, now).view_of())
+                }
+            },
+        }
+    }
+    (out, more)
+}
+
+/// When an answer for terminal `i` has waited long enough for those about images. A core that ends keeps none.
+priv fn images_at(c: Core, i: u64) -> Option<u64> {
+    if !c.terms[i].live() { return .None }
+    let next = c.terms[i].images.next(answering(c, c.terms[i].id))
+    if next is .Some(_) && c.stopping { .Some(0) } else { next }
+}
+
+priv fn images_due(mut c: Core, now: u64) {
+    for i in 0..c.terms.len() {
+        if images_at(c, i) is .Some(at) && at <= now {
+            let there = if c.stopping { [] } else { answering(c, c.terms[i].id) }
+            let out = c.terms[i].images.free(there, now)
+            answer_program(mut c, i, out.view_of())
+        }
+    }
+}
+
+/// The viewer at `n` types or changes its size, so the grid becomes its own.
+priv fn act(mut c: Core, n: u64) needs { std.sys.Clock } {
+    if c.viewers[n].observe { return }
+    if find(c, c.viewers[n].term) is .Some(t) { claim(mut c, t, n) }
+}
+
+priv fn take_input(
+    mut c: Core,
+    n: u64,
+    i: u64,
+    typed: [u8],
+    by_hand: bool,
+) needs { std.sys.Clock } {
+    if c.viewers[n].observe || typed.len() == 0 { return }
+    let .Some(t) = find(c, c.viewers[n].term) else { return }
+    if !c.terms[t].live() { return }
+    let by = author(c, c.clients[i].id, true)
+    try { check_room(c, t, typed.len(), by)? } catch {
+        bc.api.Refusal { .. } => {
+            close_channel(mut c.clients[i], c.viewers[n].pipe.channel, "{\"reason\":\"busy\"}")
+            c.viewers.try_remove(n)
+            return
+        },
+    }
+    if by_hand {
+        c.terms[t].person.saw(typed, std.sys.Clock.now())
+        interrupt_reading(mut c, t)
+    }
+    type_raw(mut c, t, typed, by)
+}
+
+priv fn close_channel(mut one: Client, channel: u32, why: str) {
+    one.put(channel, bc.wire.CLOSE, std.bytes.of_str(why).view_of())
+}
+
+/// Gives everyone who watches terminal `t` its new output.
+priv fn show(mut c: Core, t: u64, shown: [u8]) {
+    if c.terms[t].reader is .Some(_) { return }
+    let id = c.terms[t].id
+    let alt = c.terms[t].in_alt()
+    for n in 0..c.viewers.len() {
+        if c.viewers[n].term != id || c.viewers[n].paint { continue }
+        c.viewers[n].pipe.add(shown)
+        if c.viewers[n].in_alt && !alt || c.viewers[n].pipe.left() > c.viewers[n].room {
+            repaint(mut c.viewers[n])
+        }
+    }
+}
+
+/// Ends the streams of terminal `t`: every way to lose a terminal comes here, so that each stream gets one
+/// `CLOSE`. The emulator goes soon, so those that still wait for the screen get it now.
+priv fn end_streams(mut c: Core, t: u64, reason: str) {
+    let info = c.terms[t].info.clone()
+    let why = std.json.encode(
+        bc.api.Ending { reason: reason.clone(), exit_code: info.exit_code, signal: info.signal },
+    )
+    for n in 0..c.viewers.len() {
+        if c.viewers[n].term != c.terms[t].id || c.viewers[n].ending is .Some(_) { continue }
+        if c.viewers[n].paint { draw(mut c.viewers[n], mut c.terms[t]) }
+        c.viewers[n].ending = .Some(why.clone())
+    }
+}
+
+priv fn draw(mut v: Viewer, mut t: bc.term.Term) {
+    v.paint = false
+    let .Some(paint) = t.paint(v.history) else { return }
+    v.history = 0
+    v.in_alt = t.in_alt()
+    v.room = MAX_LAG + paint.len()
+    v.pipe.add(paint.view_of())
+}
+
+/// Moves what the streams hold to their clients, a piece each in turn, as far as there is credit and room.
+priv fn pump(mut c: Core) {
+    let moved = true
+    while moved {
+        moved = false
+        c.turn += 1
+        for k in 0..c.viewers.len() {
+            let n = (c.turn + k) % c.viewers.len()
+            if seat(c, c.viewers[n].pipe.client) is .Some(i) && serve_viewer(mut c, n, i) {
+                moved = true
+            }
+        }
+        for n in 0..c.subs.len() {
+            if seat(c, c.subs[n].pipe.client) is .Some(i) && serve_sub(mut c, n, i) { moved = true }
+        }
+        for k in 0..c.links.relays.len() {
+            let n = (c.turn + k) % c.links.relays.len()
+            if seat(c, c.links.relays[n].pipe.client) is .Some(i) && serve_relay(mut c, n, i) {
+                moved = true
+            }
+        }
+        c.viewers.retain { v => !v.ended }
+        c.links.relays.retain { r => !r.ended }
+    }
+}
+
+/// Whether `pump` would move something now. No event announces it.
+priv fn streams_ready(c: Core) -> bool {
+    for v in c.viewers {
+        let .Some(i) = seat(c, v.pipe.client) else { continue }
+        if v.pipe.ready(c.clients[i]) && (v.paint && drawable(c, v) || v.pipe.left() > 0)
+            || v.pipe.marked(c.clients[i]) { return true }
+        if v.ending is .Some(_) && v.pipe.idle() && roomy(c.clients[i]) { return true }
+    }
+    for r in c.links.relays {
+        let .Some(i) = seat(c, r.pipe.client) else { continue }
+        if r.pipe.marked(c.clients[i]) || r.pipe.ready(c.clients[i]) && r.pipe.left() > 0
+            || r.ending is .Some(_) && r.pipe.idle() && roomy(c.clients[i]) { return true }
+    }
+    for s in c.subs {
+        let .Some(i) = seat(c, s.pipe.client) else { continue }
+        if s.pipe.ready(c.clients[i]) && (s.missed || s.pipe.left() > 0) { return true }
+    }
+    false
+}
+
+/// Whether the screen is where the program left it, so that a viewer can have it.
+priv fn drawable(c: Core, v: Viewer) -> bool {
+    if find(c, v.term) is .Some(t) { c.terms[t].reader is .None } else { true }
+}
+
+priv fn serve_viewer(mut c: Core, n: u64, i: u64) -> bool {
+    if c.viewers[n].ended { return false }
+    if c.viewers[n].paint && c.viewers[n].pipe.ready(c.clients[i]) && drawable(c, c.viewers[n]) {
+        let .Some(t) = find(c, c.viewers[n].term) else { return false }
+        c.viewers[n].mark(c.terms[t].grid())
+        draw(mut c.viewers[n], mut c.terms[t])
+    }
+    if c.viewers[n].pipe.give(mut c.clients[i]) { return true }
+    if c.viewers[n].ending is .Some(why) && c.viewers[n].pipe.idle() && roomy(c.clients[i]) {
+        close_channel(mut c.clients[i], c.viewers[n].pipe.channel, why)
+        c.viewers[n].ended = true
+    }
+    false
+}

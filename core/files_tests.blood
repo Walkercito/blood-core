@@ -1,0 +1,36 @@
+namespace bc.core
+
+priv fn trial(text: str, pairs: [(str, str)]) -> str {
+    let edits: Vec<bc.ask.Edit> = []
+    for (old, new) in pairs { edits.push(bc.ask.Edit { old: old.clone(), new: new.clone() }) }
+    try { edited(text, edits)?.into_str_lossy() } catch { why => why.message }
+}
+
+test "edits apply to the text as it was" {
+    assert trial("one two", [("two", "one"), ("one", "two")]) == "two one"
+    assert trial("abc", [("c", ""), ("ab", "x")]) == "x"
+}
+
+test "an edit that is not exact changes nothing" {
+    assert trial("aaa", [("aa", "b")]) == "the old text is in the file 2 times"
+    assert trial("a b b b", [("a", "c"), ("b", "c")]) == "edit 2 is in the file 3 times"
+    assert trial("a".repeat(200000), [("a", "b")])
+        == "the old text is in the file more than 100000 times"
+    assert trial("abc", [("x", "b")]) == "the old text is not in the file"
+    assert trial("abc", [("ab", "x"), ("bc", "y")]) == "edits 1 and 2 overlap"
+    assert trial("abc", [("a", "x"), ("", "y")]) == "edit 2: old is empty"
+    assert trial("abc", []) == "give 1 to 128 edits"
+}
+
+test "lines are counted with and without a last line end" {
+    let two = lines_of("a\nb\nc", 2, 1)?
+    assert (two.text, two.first, two.last, two.lines) == ("b\n", 2, 2, 3)
+    assert lines_of("a\nb\nc", 3, 9)?.text == "c"
+    let none = lines_of("", 1, 9)?
+    assert (none.text, none.last, none.lines) == ("", 0, 0)
+    let past = try {
+        lines_of("a\n", 2, 1)?
+        ""
+    } catch { why => why.message }
+    assert past == "offset 2: the file has 1 lines"
+}

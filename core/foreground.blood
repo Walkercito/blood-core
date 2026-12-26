@@ -1,0 +1,250 @@
+namespace bc.core
+
+const LOOK_NS: u64 = 400 * MS
+
+/// How old the foreground may be for who asks.
+const ASK_NS: u64 = 1000 * MS
+
+/// How long a terminal must be quiet before it gives its memory back.
+const REST_NS: u64 = 500 * MS
+
+/// From one step to rest to the next, of all terminals together, so that a client hardly ever meets one.
+const GAP_NS: u64 = 4 * MS
+
+/// Pages of history, of 256 KiB each, that all terminals together have before the output of one that has none waits.
+const CROWD: u64 = 128
+const MAX_PROC: u64 = 65536
+
+/// Bytes of a command line that a record keeps.
+const MAX_ARGV: u64 = 4096
+const MAX_PATH: u64 = 4096
+const SHELLS: Vec<str> = ["sh", "bash", "zsh", "fish", "nu", "dash", "ksh", "tcsh"]
+
+/// Nothing says when the foreground changes. Most changes come with output, so output leads to a look. A silent
+/// one is seen when somebody asks for the record, and while somebody follows the terminal or waits for it. A quiet
+/// terminal that nobody asks about costs nothing.
+priv fn look_due(mut c: Core, now: u64) needs { std.sys.Fs, std.sys.Clock } {
+    if follows_at(c) is .Some(at) && at <= now {
+        c.look_all_at = now + c.ask_ns
+        for i in 0..c.terms.len() { if is_followed(c, i) { look_again(mut c, i) } }
+    }
+    for i in 0..c.terms.len() { if c.terms[i].look_at is .Some(at) && at <= now { look(mut c, i) } }
+}
+
+/// Something happened that may bring another program to the front.
+priv fn look_soon(mut c: Core, i: u64) needs { std.sys.Clock } {
+    let at = std.sys.Clock.now() + c.look_ns
+    c.terms[i].look_at = .Some(std.num.min(c.terms[i].look_at ?? at, at))
+}
+
+/// Makes the record of terminal `i` fresh for somebody who asks.
+priv fn look_again(mut c: Core, i: u64) needs { std.sys.Fs, std.sys.Clock } {
+    if std.sys.Clock.now() >= c.terms[i].looked_at + c.ask_ns { look(mut c, i) }
+}
+
+/// When the terminals that somebody follows get their next look, all with one wake-up.
+priv fn follows_at(c: Core) -> Option<u64> {
+    if c.subs.is_empty() && c.waits.is_empty() { return .None }
+    for i in 0..c.terms.len() { if is_followed(c, i) { return .Some(c.look_all_at) } }
+    .None
+}
+
+priv fn is_followed(c: Core, i: u64) -> bool {
+    if !c.terms[i].up() { return false }
+    for s in c.subs { if s.filter.wants(c.terms[i].info) { return true } }
+    for w in c.waits { if w.term == c.terms[i].id { return true } }
+    false
+}
+
+priv fn rest_due(mut c: Core, now: u64) needs { std.sys.Clock } {
+    for i in 0..c.terms.len() {
+        let .Some(at) = c.terms[i].rest_at else {
+            if tires(c, i) {
+                c.terms[i].rest_at = .Some(now + REST_NS)
+                c.terms[i].stirred = false
+            }
+            continue
+        }
+        if at > now || c.shelf.rest_from > now { continue }
+        let stirred = c.terms[i].stirred
+        let more = c.terms[i].rest(stirred || watched(c, c.terms[i].id))
+        c.terms[i].stirred = stirred
+        c.terms[i].rest_at = if more { .Some(now) } else { .None }
+        if !more {
+            let _ = std.mem.trim_heap()
+        }
+        c.shelf.rest_from = std.sys.Clock.now() + GAP_NS
+        return
+    }
+}
+
+/// Whether so many screens are full that one more has to wait. One that is full already gains nothing by that.
+priv fn crowded(c: Core, i: u64) -> bool {
+    if c.terms[i].pages() > bc.term.PAGES { return false }
+    let pages: u64 = 0
+    for t in c.terms { pages += t.pages() }
+    pages > CROWD
+}
+
+/// Whether it takes memory that it can do without. A viewer that left makes no other sign.
+priv fn tires(c: Core, i: u64) -> bool {
+    c.terms[i].live() && (c.terms[i].stirred || c.terms[i].awake() && !watched(c, c.terms[i].id))
+}
+
+priv fn look(mut c: Core, i: u64) needs { std.sys.Fs, std.sys.Clock } {
+    c.terms[i].looked_at = std.sys.Clock.now()
+    c.terms[i].look_at = .None
+    if !c.terms[i].up() { return }
+    let .Some(pid) = c.terms[i].info.pid else { return }
+    watch_owners(mut c, i)
+    let leader = leader_of(pid)
+    c.terms[i].front = if leader is .Some(l) { l.reporter() } else { .None }
+    let seen: Option<bc.api.Foreground> = if leader is .Some(l) { program_in_front(l) } else {
+        .None
+    }
+    if seen is .Some(found) {
+        let s = found.clone()
+        if s.cwd is .None && c.terms[i].said_folder is .Some(told) {
+            s.cwd = local_folder(told, proc_line("sys/kernel/hostname"))
+        }
+        if s.cwd is .Some(cwd) { c.terms[i].folder = .Some(cwd.clone()) }
+        if s.pid == pid && at_prompt(s) {
+            let news = c.terms[i].unsay()
+            if !news.is_empty() {
+                keep_soon(mut c)
+                emit_news(mut c, i, news)
+            }
+        }
+        seen = .Some(s)
+    }
+    if seen == c.terms[i].info.foreground { return }
+    c.terms[i].info.foreground = seen
+    keep_soon(mut c)
+    emit(mut c, i, "foreground", std.json.encode(c.terms[i].info.foreground))
+}
+
+/// Whether a shell waits for a person. One that runs a command or a script can share its group with a program
+/// that still works.
+priv fn at_prompt(f: bc.api.Foreground) -> bool {
+    if !SHELLS.contains(f.name) { return false }
+    for i in 1..f.argv.len() {
+        let arg = f.argv[i]
+        let long = arg.starts_with("--")
+        if !long && !arg.starts_with("-") && !arg.starts_with("+") || arg.starts_with("--command")
+            || !long && arg.contains("c") { return false }
+    }
+    true
+}
+
+/// The leader of a process group, and what the kernel says about it.
+struct Leader { pid: u32, stat: str }
+
+/// The leader of the process group that has the terminal of `pid`. `.None` when that has just gone.
+priv fn leader_of(pid: u32) -> Option<Leader> needs { std.sys.Fs } {
+    let own = proc_line("${pid}/stat")
+    let leader = foreground_group(own)?
+    .Some(
+        Leader { pid: leader, stat: if leader == pid { own } else { proc_line("${leader}/stat") } },
+    )
+}
+
+fn Leader.reporter(l: Leader) -> Option<Reporter> {
+    .Some(Reporter { pid: l.pid, start: start_of(l.stat)? })
+}
+
+/// The name of a program. The kernel escapes some characters in `stat`, not in `comm`.
+fn Leader.name(l: Leader) -> str needs { std.sys.Fs } {
+    let name = program_name(l.stat)
+    if name.contains("\\") { proc_line("${l.pid}/comm") } else { name }
+}
+
+priv fn foreground(pid: u32) -> Option<bc.api.Foreground> needs { std.sys.Fs } {
+    program_in_front(leader_of(pid)?)
+}
+
+/// Its group alone does not say whether something changed: a program can start another in its place, change its own
+/// arguments and go to another folder. So each look reads them all.
+priv fn program_in_front(l: Leader) -> Option<bc.api.Foreground> needs { std.sys.Fs } {
+    let leader = l.pid
+    let name = l.name()
+    if name.is_empty() { return .None }
+    let argv: Vec<str> = []
+    let left = MAX_ARGV
+    for arg in std.text.split(
+        std.text.strip_suffix(proc_text("${leader}/cmdline"), "\0") ?? "",
+        "\0",
+    ) {
+        if arg.len() > left { break }
+        left -= arg.len()
+        argv.push(bc.launch.shown(arg))
+    }
+    let cwd: Option<str> = cwd_of(leader)
+    .Some(bc.api.Foreground { pid: leader, name, argv, cwd })
+}
+
+/// Whether another process group than the program's own has the terminal.
+priv fn has_job(t: bc.term.Term) -> bool needs { std.sys.Fs } {
+    let .Some(pid) = t.info.pid else { return false }
+    let front = foreground_group(proc_line("${pid}/stat"))
+    front is .Some(group) && group != pid
+}
+
+/// The folder of a process. The kernel gives it whole, without links in it.
+priv fn cwd_of(pid: u32) -> Option<str> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.read_link("/proc/${pid}/cwd")?) } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+/// What stands between the first `(` and the last `)`.
+priv fn program_name(stat: str) -> str {
+    let up_to = (std.text.rsplit_once(stat, ")") catch {
+        std.NotFound { .. } => { return "" },
+    }).before
+    (std.text.split_once(up_to, "(") catch { std.NotFound { .. } => { return "" } }).after
+}
+
+/// The sixth field after the name, which is in parentheses and may hold anything, even more of those.
+priv fn foreground_group(stat: str) -> Option<u32> {
+    let fields = std.text.split(
+        (std.text.rsplit_once(stat, ")") catch { std.NotFound { .. } => { return .None } }).after,
+        " ",
+    )
+    if fields.len() < 7 { return .None }
+    let group = std.text.parse_u64(fields[6]) ?? 0
+    if group == 0 || group > 0x7fffffff { .None } else { .Some(group.to_u32()) }
+}
+
+/// When a process started, in ticks. The name before it may hold anything, as above.
+priv fn start_of(stat: str) -> Option<u64> {
+    let fields = std.text.split(
+        (std.text.rsplit_once(stat, ")") catch { std.NotFound { .. } => { return .None } }).after,
+        " ",
+    )
+    let start = if fields.len() < 21 { 0u64 } else { std.text.parse_u64(fields[20]) ?? 0 }
+    if start == 0 { .None } else { .Some(start) }
+}
+
+priv fn proc_text(path: str) -> str needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read_regular_bounded("/proc/${path}", MAX_PROC) catch {
+        std.sys.IoError { .. } => { return "" },
+    }
+    std.text.from_utf8_lossy(bytes.view_of())
+}
+
+priv fn proc_line(path: str) -> str needs { std.sys.Fs } { std.text.trim_end(proc_text(path)) }
+
+/// The path in a folder report (OSC 7), unless the report comes from another machine.
+priv fn local_folder(report: str, host: str) -> Option<str> {
+    if report.starts_with("/") { return .Some(report.clone()) }
+    let rest = std.text.strip_prefix(report, "file://") catch {
+        std.NotFound { .. } => return .None,
+    }
+    let cut = std.bytes.find_byte(std.bytes.of_str(rest).view_of(), 0, rest.len(), '/')
+    if cut == rest.len() { return .None }
+    let from = rest[0..cut]
+    if from != "" && from != "localhost" && from != host { return .None }
+    let path = ""
+    std.enc.push_percent_decode_lossy(mut path, rest[cut..rest.len()])
+    .Some(path)
+}

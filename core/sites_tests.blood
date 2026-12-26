@@ -1,0 +1,377 @@
+namespace bc.core
+
+const TURN_NS: u64 = 500000
+
+const LONG_NS: u64 = 8000000000
+
+/// The path of a socket has at most 107 bytes, and the folder that the test runner gives can take most of them.
+const SHORT: str = "/tmp"
+
+/// A core with its holder and one client, in a folder of its own.
+linear struct Site {
+    hold: bc.holder.Holder,
+    core: Core,
+    disk: Writer,
+    me: bc.conn.Conn,
+}
+
+linear struct Sites {
+    home: std.r#test.TempDir,
+    all: Vec<Site>,
+}
+
+@derive(Eq, Show)
+struct Late { what: str }
+
+priv fn rights(gets: bc.space.Level, gives: bc.space.Level) -> bc.space.Rights {
+    bc.space.Rights { gets, gives }
+}
+
+/// Two cores in the space `work`: `one`, its admin, and `two`, a member with `has`.
+fn Sites.two(
+    has: bc.space.Rights,
+) -> Sites needs { std.sys.Host, bc.native.Quic, std.os.Libc, std.sys.ProcSys, pty.PtySys } fails { std.sys.IoError, bc.space.Refusal, Late, std.os.Errno } {
+    let home = std.r#test.TempDir.new_in(SHORT, "bc")?
+    errdefer std.r#test.TempDir.close_quiet(move home)
+    let dirs = ["${home.path()}/one", "${home.path()}/two"]
+    for dir in dirs {
+        std.sys.Fs.create_dir_mode(dir, bc.session.PRIVATE)?
+        std.sys.Fs.create_dir("${dir}/spaces")?
+    }
+    found_and_join(dirs[0], dirs[1], has)?
+    let all = Vec.new_linear<Site>()
+    errdefer all.drain_with({ move one => Site.close(move one) })
+    for dir in dirs { all.push_linear(Site.open(dir)?) }
+    Sites { home: move home, all: move all }
+}
+
+fn Sites.close(
+    move s: Sites,
+) needs { std.sys.Host, bc.native.Quic, std.os.Libc, std.sys.ProcSys, pty.PtySys } {
+    let Sites { home, all } = move s
+    all.drain_with({ move one => Site.close(move one) })
+    std.r#test.TempDir.close_quiet(move home)
+}
+
+fn Site.open(
+    dir: str,
+) -> Site needs { std.sys.Host, bc.native.Quic, std.os.Libc, std.sys.ProcSys, pty.PtySys } fails { std.sys.IoError, std.os.Errno } {
+    let hold = bc.holder.Holder.open(bc.local.listen("${dir}/h")?)?
+    errdefer bc.holder.Holder.close(move hold)
+    let core = Core.open(
+        bc.local.listen("${dir}/c")?,
+        bc.conn.Conn.new(std.sys.Unix.connect("${dir}/h")?),
+        [],
+        Past.read(dir, dir)?,
+        "${dir}/config",
+        "${dir}/c",
+        .None,
+    )?
+    errdefer Core.close(move core)
+    let (io, far) = std.sys.Unix.pair()?
+    core.help(move io, 0)
+    let disk = Writer.new(move far)
+    errdefer Writer.close(move disk)
+    let me = bc.conn.Conn.new(std.sys.Unix.connect("${dir}/c")?)
+    Site { hold: move hold, core: move core, disk: move disk, me: move me }
+}
+
+fn Site.close(
+    move s: Site,
+) needs { std.sys.Host, bc.native.Quic, std.os.Libc, std.sys.ProcSys, pty.PtySys } {
+    let Site { hold, core, disk, me } = move s
+    bc.conn.Conn.close(move me)
+    Writer.close(move disk)
+    Core.close(move core)
+    bc.holder.Holder.close(move hold)
+}
+
+/// An address of their own, because other tests take the free ports of the usual one in the meantime.
+priv fn found_and_join(
+    one: str,
+    two: str,
+    has: bc.space.Rights,
+) needs { std.sys.Host, bc.native.Quic } fails { std.sys.IoError, bc.space.Refusal, Late } {
+    let dice = bc.key.random32()
+    let ip = std.sys.format_ipv4([127, dice[0], dice[1], 1 + dice[2] % 250])
+    let at = std.sys.SocketAddr.parse("${ip}:0") ?? std.sys.SocketAddr.localhost(0)
+    let start = std.sys.Clock.now()
+    let secret = bc.key.Seed.new()
+    let a = bc.net.Node.found(
+        "${one}/spaces/work",
+        "work",
+        "one",
+        secret.key(),
+        at,
+        start,
+        wall_ns(),
+    )?
+    defer bc.net.Node.shut(move a, std.sys.Clock.now())
+    let text = a.invite(has, bc.space.NEVER)?
+    let b = bc.net.Node.join("${two}/spaces/work", text, "two", at, start, wall_ns())?
+    defer bc.net.Node.shut(move b, std.sys.Clock.now())
+    for (dir, port) in [(one.clone(), a.link.port()), (two.clone(), b.link.port())] {
+        std.sys.Fs.write_atomic(
+            "${dir}/spaces/work/${BIND}",
+            std.bytes.of_str("${ip}:${port}\n").view_of(),
+        )?
+    }
+    let ready = false
+    while !ready {
+        let now = std.sys.Clock.now()
+        if now > start + LONG_NS { fail Late { what: "join" } }
+        a.link.readable(now)
+        b.link.readable(now)
+        a.step(now, wall_ns())
+        for n in b.step(now, wall_ns()) { if n is .Ready { ready = true } }
+    }
+}
+
+/// Every core and holder makes one turn.
+fn Sites.turn(
+    mut s: Sites,
+) needs { bc.group.Sys, std.sys.Host, bc.native.Quic, std.os.Libc, std.sys.ProcSys, pty.PtySys, bc.pidfd.Sys, bc.child.Linux } fails { std.sys.IoError, BadHolder } {
+    for i in 0..s.all.len() {
+        s.all[i].me.flush()
+        s.all[i].core.step(.Some(TURN_NS))?
+        s.all[i].disk.step()
+        s.all[i].hold.step(.Some(TURN_NS))?
+        s.all[i].me.fill()
+    }
+}
+
+/// The answer to one line at the core `i`.
+fn Sites.ask(
+    mut s: Sites,
+    i: u64,
+    method: str,
+    params: str,
+) -> str needs { bc.group.Sys, std.sys.Host, bc.native.Quic, std.os.Libc, std.sys.ProcSys, pty.PtySys, bc.pidfd.Sys, bc.child.Linux } fails { std.sys.IoError, BadHolder } {
+    s.all[i].me.tx.push_str("{\"id\":1,\"method\":\"${method}\",\"params\":${params}}\n")
+    let end = std.sys.Clock.now() + LONG_NS
+    while std.sys.Clock.now() < end {
+        s.turn()?
+        let n = s.all[i].me.rx.len()
+        if n > 0 && s.all[i].me.rx.byte(n - 1) == '\n' {
+            let answer = std.text.from_utf8_lossy(s.all[i].me.rx.view_of())
+            s.all[i].me.rx.clear()
+            return answer
+        }
+    }
+    "no answer"
+}
+
+/// Says what came when it is not what was wanted; an assert alone does not.
+priv fn has(answer: str, want: str) -> bool needs { std.os.Libc } {
+    if answer.contains(want) { return true }
+    std.os.eprint("wanted ${want} in: ${answer}\n") ?? ()
+    false
+}
+
+/// Turns until `want` holds for the core `i`.
+fn Sites.until(
+    mut s: Sites,
+    i: u64,
+    want: |Core| -> bool,
+) -> bool needs { bc.group.Sys, std.sys.Host, bc.native.Quic, std.os.Libc, std.sys.ProcSys, pty.PtySys, bc.pidfd.Sys, bc.child.Linux } fails { std.sys.IoError, BadHolder } {
+    let end = std.sys.Clock.now() + LONG_NS
+    while std.sys.Clock.now() < end {
+        if want(s.all[i].core) { return true }
+        s.turn()?
+    }
+    false
+}
+
+priv fn state_of(c: Core, name: str) -> str {
+    let .Some(m) = c.links.at(name) else { return "nobody" }
+    c.links.machines[m].state.clone()
+}
+
+/// What each core says of the machines that it knows.
+fn Sites.told(s: Sites) -> str {
+    let all: Vec<str> = []
+    for site in s.all {
+        for m in site.core.links.machines {
+            let why = if m.why is .Some(w) { w.message.clone() } else { "" }
+            all.push("${m.known.name} ${m.state} ${why}")
+        }
+    }
+    "rooms ${s.all[0].core.rooms.len()} ${s.all[1].core.rooms.len()}: ${std.text.join(all, ", ")}"
+}
+
+/// Both see each other as a machine that is connected; else what they see.
+fn Sites.meet(
+    mut s: Sites,
+) -> str needs { bc.group.Sys, std.sys.Host, bc.native.Quic, std.os.Libc, std.sys.ProcSys, pty.PtySys, bc.pidfd.Sys, bc.child.Linux } fails { std.sys.IoError, BadHolder } {
+    let met = s.until(0, |c| state_of(c, "two") == "connected")?
+        && s.until(1, |c| state_of(c, "one") == "connected")?
+    if met { "connected" } else { s.told() }
+}
+
+/// The connection by which the core `one` hears `two`.
+fn Sites.heard_from(s: Sites) -> Origin {
+    for one in s.all[0].core.clients { if one.side.member() is .Some(from) { return from } }
+    LOST_ORIGIN
+}
+
+/// Gives the core `one` a request of `two` past the core `two`, which would refuse some of them itself. Returns the
+/// client, and nothing else has happened yet.
+fn Sites.press(
+    mut s: Sites,
+    from: Origin,
+    method: str,
+    params: str,
+) -> u64 needs { std.sys.Host, bc.native.Quic, std.os.Libc, std.sys.ProcSys, pty.PtySys, bc.pidfd.Sys, bc.child.Linux } {
+    admit(mut s.all[0].core, bc.conn.Conn.carried(), .Member(from), .None)
+    let id = s.all[0].core.clients[s.all[0].core.clients.len() - 1].id
+    s.press_more(id, method, params)
+    id
+}
+
+/// One more request of a client that `press` made.
+fn Sites.press_more(
+    mut s: Sites,
+    id: u64,
+    method: str,
+    params: str,
+) needs { std.sys.Host, bc.native.Quic, std.os.Libc, std.sys.ProcSys, pty.PtySys, bc.pidfd.Sys, bc.child.Linux } {
+    let .Some(i) = seat(s.all[0].core, id) else { return }
+    s.all[0].core.clients[i].conn.rx.push_str(
+        "{\"id\":1,\"method\":\"${method}\",\"params\":${params}}\n",
+    )
+    serve(mut s.all[0].core, i)
+}
+
+/// Takes what the core `one` has said to this client, and lets the client go.
+fn Sites.pressed(mut s: Sites, id: u64) -> str {
+    let .Some(i) = seat(s.all[0].core, id) else { return "no client" }
+    let said = std.text.from_utf8_lossy(s.all[0].core.clients[i].conn.rest())
+    if !said.is_empty() { s.all[0].core.clients[i].gone = true }
+    said
+}
+
+/// `pressed`, once there is something.
+fn Sites.answer_to(
+    mut s: Sites,
+    id: u64,
+) -> str needs { bc.group.Sys, std.sys.Host, bc.native.Quic, std.os.Libc, std.sys.ProcSys, pty.PtySys, bc.pidfd.Sys, bc.child.Linux } fails { std.sys.IoError, BadHolder } {
+    let end = std.sys.Clock.now() + LONG_NS
+    while std.sys.Clock.now() < end {
+        let said = s.pressed(id)
+        if !said.is_empty() { return said }
+        s.turn()?
+    }
+    "no answer"
+}
+
+/// The admin gives `two` other rights, and the core `one` has not made a turn since.
+fn Sites.allow(
+    mut s: Sites,
+    gets: bc.space.Level,
+    gives: bc.space.Level,
+) needs { std.sys.Host, bc.native.Quic } fails { bc.space.Refusal } {
+    let key = s.all[1].core.rooms[0].node.me
+    let act = bc.space.Act.Rights { key, rights: rights(gets, gives) }
+    s.all[0].core.rooms[0].node.act(act, std.sys.Clock.now())?
+}
+
+priv fn box_of(letter: str, within: str) -> Place {
+    Place {
+        space: "5",
+        key: std.text.repeat(letter, 64),
+        name: "box",
+        within: within.clone(),
+        there: true,
+    }
+}
+
+/// Ends every line that a member has to the core `one`, as a network does that goes away.
+fn Sites.cut(mut s: Sites) {
+    for i in 0..s.all[0].core.clients.len() {
+        if s.all[0].core.clients[i].side.member() is .Some(_) {
+            s.all[0].core.clients[i].gone = true
+        }
+    }
+}
+
+/// One frame of the client `id`, as its core would send it. `false` when the line has to end for it.
+fn Sites.push(
+    mut s: Sites,
+    id: u64,
+    channel: u32,
+    kind: u8,
+    payload: [u8],
+) -> bool needs { std.sys.Host, bc.native.Quic, std.os.Libc, std.sys.ProcSys, pty.PtySys, bc.pidfd.Sys, bc.child.Linux } {
+    let .Some(i) = seat(s.all[0].core, id) else { return false }
+    bc.frame.push(mut s.all[0].core.clients[i].conn.rx, channel, kind, payload)
+    serve(mut s.all[0].core, i)
+    !s.all[0].core.clients[i].gone
+}
+
+/// A framed line of the member `from`, made without a network.
+fn Sites.wire(mut s: Sites, from: Origin) -> u64 needs { std.os.Libc } {
+    admit(mut s.all[0].core, bc.conn.Conn.carried(), .Member(from), .None)
+    let i = s.all[0].core.clients.len() - 1
+    s.all[0].core.clients[i].framed = true
+    s.all[0].core.clients[i].id
+}
+
+/// Asks for a stream on the line `id`; the frames of the answer stay for the caller.
+fn Sites.open(
+    mut s: Sites,
+    id: u64,
+    params: str,
+) -> str needs { std.sys.Host, bc.native.Quic, std.os.Libc, std.sys.ProcSys, pty.PtySys, bc.pidfd.Sys, bc.child.Linux } {
+    let _ = s.push(
+        id,
+        0,
+        bc.wire.DATA,
+        std.bytes.of_str("{\"id\":1,\"method\":\"stream.open\",\"params\":${params}}\n").view_of(),
+    )
+    let .Some(i) = seat(s.all[0].core, id) else { return "no client" }
+    let said = std.text.from_utf8_lossy(s.all[0].core.clients[i].conn.rest())
+    s.all[0].core.clients[i].conn.took(s.all[0].core.clients[i].conn.backlog())
+    said
+}
+
+/// What the line `id` got until `want` is in it.
+fn Sites.reads_until(
+    mut s: Sites,
+    id: u64,
+    want: str,
+) -> bool needs { bc.group.Sys, std.sys.Host, bc.native.Quic, std.os.Libc, std.sys.ProcSys, pty.PtySys, bc.pidfd.Sys, bc.child.Linux } fails { std.sys.IoError, BadHolder } {
+    let end = std.sys.Clock.now() + LONG_NS
+    let said = ""
+    while std.sys.Clock.now() < end {
+        let .Some(i) = seat(s.all[0].core, id) else { return false }
+        said = "${said}${std.text.from_utf8_lossy(s.all[0].core.clients[i].conn.rest())}"
+        s.all[0].core.clients[i].conn.took(s.all[0].core.clients[i].conn.backlog())
+        if said.contains(want) { return true }
+        s.turn()?
+    }
+    has(said, want)
+}
+
+/// Begins 16 files on the first core for its client `id`, and says how many it took.
+fn Sites.fill_places(
+    mut s: Sites,
+    id: u64,
+) -> u64 needs { std.sys.Host, bc.native.Quic, std.os.Libc, std.sys.ProcSys, pty.PtySys, bc.pidfd.Sys, bc.child.Linux } {
+    let had = s.all[0].core.transfers.len()
+    for k in 10..26 {
+        s.press_more(
+            id,
+            "terminal.put_begin",
+            "{\"transfer\":\"00000000000000$k\",\"terminal\":\"t1\",\"name\":\"f$k\",\"bytes\":3}",
+        )
+    }
+    s.all[0].core.transfers.len() - had
+}
+
+fn Sites.enter(
+    mut s: Sites,
+    side: Side,
+) -> u64 needs { std.sys.Host, bc.native.Quic, std.os.Libc, std.sys.ProcSys, pty.PtySys, bc.pidfd.Sys, bc.child.Linux } {
+    admit(mut s.all[0].core, bc.conn.Conn.carried(), side, .None)
+    s.all[0].core.clients[s.all[0].core.clients.len() - 1].id
+}

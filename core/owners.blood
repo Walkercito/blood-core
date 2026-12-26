@@ -1,0 +1,111 @@
+namespace bc.core
+
+/// How many programs a descriptor may watch. More are asked by the clock: no program may use up what the core can open.
+const MAX_WATCHED: u64 = 128
+
+/// A program that asked to be started again. `fd` is readable once it has ended.
+linear struct Watched { term: u32, owner: bc.resume.Being, fd: std.os.Fd, token: u64 }
+
+/// Watches every program that asked to be started again, and no other. One that ended while no core ran, or that no
+/// descriptor can watch, leads to a look.
+priv fn watch_programs(
+    mut c: Core,
+) needs { std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Clock, bc.pidfd.Sys } {
+    if !c.rewatch { return }
+    c.rewatch = false
+    let at: u64 = 0
+    while at < c.watched.len() {
+        if wished(c, c.watched[at].term, c.watched[at].owner) { at += 1 } else {
+            unwatch(mut c, at)
+        }
+    }
+    for i in 0..c.terms.len() {
+        for owner in running_owners(c.terms[i]) {
+            if is_watched(c, c.terms[i].id, owner) || watch_program(mut c, i, owner) { continue }
+            look_at_program(mut c, i, owner)
+        }
+    }
+}
+
+priv fn running_owners(t: bc.term.Term) -> Vec<bc.resume.Being> {
+    if t.killed || !t.up() { return [] }
+    if t.resume is .Some(r) { r.owners() } else { [] }
+}
+
+priv fn wished(c: Core, term: u32, owner: bc.resume.Being) -> bool {
+    find(c, term) is .Some(i) && running_owners(c.terms[i]).contains(owner)
+}
+
+priv fn is_watched(c: Core, term: u32, owner: bc.resume.Being) -> bool {
+    for i in 0..c.watched.len() {
+        if c.watched[i].term == term && c.watched[i].owner == owner { return true }
+    }
+    false
+}
+
+/// The pid may be another's by the time it is opened, so its owner is checked after that.
+priv fn watch_program(
+    mut c: Core,
+    i: u64,
+    owner: bc.resume.Being,
+) -> bool needs { std.sys.Poll, std.sys.Net, std.sys.Fs, bc.pidfd.Sys } {
+    if c.watched.len() >= MAX_WATCHED { return false }
+    let raw = bc.pidfd.open(owner.pid) catch { std.os.Errno { .. } => { return false } }
+    let fd = std.os.from_raw(raw)
+    let token = c.next_client
+    let good = !bc.resume.gone(owner)
+        && try {
+            std.sys.Poll.register_fd(
+                mut c.poller,
+                fd.borrow(),
+                std.sys.Token { raw: token },
+                std.sys.Interest.of(.Readable),
+            )?
+            true
+        } catch { std.sys.IoError { .. } => false }
+    if !good {
+        std.sys.Net.close_quiet(move fd)
+        return false
+    }
+    c.next_client += 1
+    c.watched.push(Watched { term: c.terms[i].id, owner, fd, token })
+    true
+}
+
+/// At once when the system is sure that the program is gone, and by the clock otherwise.
+priv fn look_at_program(
+    mut c: Core,
+    i: u64,
+    owner: bc.resume.Being,
+) needs { std.sys.Fs, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let by = if bc.resume.gone(owner) { now } else { now + c.look_ns }
+    c.terms[i].look_at = .Some(std.num.min(c.terms[i].look_at ?? by, by))
+}
+
+/// `false` when `token` is of no program.
+priv fn attend_program(
+    mut c: Core,
+    token: u64,
+) -> bool needs { std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Clock } {
+    for at in 0..c.watched.len() {
+        if c.watched[at].token != token { continue }
+        let owner = c.watched[at].owner
+        let term = c.watched[at].term
+        unwatch(mut c, at)
+        if find(c, term) is .Some(i) { look_at_program(mut c, i, owner) }
+        return true
+    }
+    false
+}
+
+priv fn unwatch(mut c: Core, at: u64) needs { std.sys.Poll, std.sys.Net } {
+    let .Some(one) = c.watched.try_remove(at) else { return }
+    std.sys.Poll.deregister_fd(mut c.poller, one.fd.borrow()) ?? ()
+    close_watched(move one)
+}
+
+priv fn close_watched(move one: Watched) needs { std.sys.Net } {
+    let Watched { fd, .. } = move one
+    std.sys.Net.close_quiet(move fd)
+}

@@ -1,0 +1,191 @@
+namespace bc.resume
+
+const NOW: u64 = 1795543200
+const NOW_MS: u64 = 1795543200000
+
+priv fn fresh() -> Resume { Resume { token: "0123456789abcdef".repeat(2) } }
+
+priv fn asks(pid: u32, time: u64) -> bc.report.Report {
+    bc.report.Report { pid, time, wish: .Again(["x"], .None) }
+}
+
+priv fn wants(pid: u32, ancestors: Vec<Being>) -> Option<Wanted> {
+    .Some(
+        Wanted {
+            owner: Being { pid, start: 1 },
+            ancestors: ancestors.clone(),
+            argv: ["p${pid}"],
+            cwd: .None,
+            owner_cwd: .None,
+            gone_ms: .None,
+        },
+    )
+}
+
+priv fn chosen(r: Resume) -> str {
+    if r.choice() is .Some(wanted) { wanted.argv[0].clone() } else { "none" }
+}
+
+test "output that is read again changes nothing" {
+    let r = fresh()
+    assert r.takes(asks(5, NOW), 100, NOW)
+    r.note(asks(5, NOW), 100, wants(5, []))
+    assert !r.takes(asks(5, NOW), 100, NOW) && !r.takes(asks(5, NOW), 99, NOW)
+        && !r.takes(asks(5, NOW - 1), 101, NOW)
+    assert r.takes(asks(5, NOW), 101, NOW)
+    let forget = bc.report.Report { pid: 5, time: NOW, wish: .Forget }
+    r.note(forget, 200, .None)
+    assert chosen(r) == "none" && !r.takes(asks(5, NOW), 100, NOW)
+        && !r.takes(asks(5, NOW), 200, NOW)
+}
+
+test "a report without an owner removes what its pid asked for" {
+    let r = fresh()
+    r.note(asks(5, NOW), 100, wants(5, []))
+    r.note(asks(5, NOW + 9), 200, .None)
+    assert chosen(r) == "none" && r.takes(asks(5, NOW), 201, NOW)
+}
+
+test "no more than 256 pids are remembered, and an idle one for a minute" {
+    let r = fresh()
+    for pid in 1u32..257 {
+        r.note(bc.report.Report { pid, time: NOW, wish: .Forget }, pid.to_u64(), .None)
+    }
+    assert !r.takes(asks(999, NOW), 1000, NOW) && r.takes(asks(5, NOW), 1000, NOW)
+    assert r.takes(asks(999, NOW + 61), 1000, NOW + 61) && r.words.is_empty()
+}
+
+test "the latest wish wins, and a child is left to its parent" {
+    let r = fresh()
+    r.note(asks(5, NOW), 100, wants(5, []))
+    r.note(asks(6, NOW), 200, wants(6, []))
+    assert chosen(r) == "p6"
+    r.note(asks(7, NOW), 300, wants(7, [Being { pid: 6, start: 1 }]))
+    assert chosen(r) == "p6"
+    r.note(asks(7, NOW), 400, wants(7, [Being { pid: 6, start: 2 }]))
+    assert chosen(r) == "p7"
+}
+
+test "a program that is lost again at once is not started again" {
+    for (rearmed, after, left) in [(true, 9999u64, "none"), (true, 10000, "p5"), (false, 1, "p5")] {
+        let r = fresh()
+        r.rearmed = rearmed
+        r.note(asks(5, NOW), 100, wants(5, []))
+        r.lost(NOW_MS, NOW_MS + after, false)
+        assert chosen(r) == left
+    }
+}
+
+test "a first program that was stopped with a signal of its own is not started again, and the others are" {
+    let r = fresh()
+    r.root = .Some(Being { pid: 5, start: 1 })
+    r.note(asks(6, NOW), 100, wants(6, []))
+    r.note(asks(5, NOW), 200, wants(5, []))
+    r.lost(NOW_MS, NOW_MS, true)
+    assert chosen(r) == "p6"
+}
+
+test "a wish outlives its program for two seconds" {
+    provide { std.sys.Host } {
+        let r = fresh()
+        r.note(asks(5, NOW), 100, wants(std.sys.Process.pid(), []))
+        assert r.watch(NOW_MS) == (true, true) && r.watch(NOW_MS + 1999) == (false, true)
+        assert r.choice() is .Some(_)
+        assert r.watch(NOW_MS + 2000) == (true, false) && r.choice() is .None
+    }
+}
+
+test "the wish of a program that runs stays" {
+    provide { std.sys.Host } {
+        let r = fresh()
+        let me = std.sys.Process.pid()
+        r.root = being(me)
+        r.note(asks(me, NOW), 100, r.owner(me, ["x"], .None))
+        assert r.watch(NOW_MS) == (false, false) && r.choice() is .Some(_)
+    }
+}
+
+test "only a program at or below the first one of its terminal can ask" {
+    provide { std.sys.Host } {
+        let me = std.sys.Process.pid()
+        let .Here(life) = look(me) else {
+            assert false
+            return
+        }
+        let r = fresh()
+        assert r.owner(me, ["x"], .None) is .None
+        r.root = being(life.parent)
+        let .Some(wanted) = r.owner(me, ["x"], .None) else {
+            assert false
+            return
+        }
+        assert wanted.owner == life.being && wanted.ancestors.len() == 1
+            && wanted.owner_cwd is .Some(_)
+        r.root = being(me)
+        assert r.owner(me, ["x"], .None) is .Some(_) && r.owner(life.parent, ["x"], .None) is .None
+            && r.owner(1, ["x"], .None) is .None
+        r.root = .Some(Being { pid: me, start: life.being.start + 1 })
+        assert r.owner(me, ["x"], .None) is .None
+    }
+}
+
+test "a name in the system's own text cannot pretend to be a field" {
+    let status = "Name:\tx\nUid:\t1000\t1001\t0\t0\n"
+    let stat = "7 (a) R 1 (b) Z 9) S 42 ${"0 ".repeat(17)}77 0"
+    let .Some(life) = life_of(7, stat, status) else {
+        assert false
+        return
+    }
+    assert life.parent == 42 && life.being == (Being { pid: 7, start: 77 }) && life.real == 1000
+        && life.uid == 1001
+    assert life_of(7, std.text.replace(stat, ") S", ") Z"), status) is .None
+}
+
+test "a record from a file is made safe" {
+    assert Resume { token: "x" }.repaired() is .None
+        && Resume { token: "0123456789ABCDEF".repeat(2) }.repaired() is .None
+    let r = fresh()
+    let empty = wants(5, [])
+    if empty is .Some(wanted) {
+        let none = wanted.clone()
+        none.argv = []
+        empty = .Some(none)
+    }
+    r.note(asks(5, 1 << 63), 100, empty)
+    r.note(asks(6, 1 << 63), 200, wants(6, []))
+    let .Some(safe) = r.repaired() else {
+        assert false
+        return
+    }
+    assert safe.words.len() == 1 && safe.words[0].time == MAX_COUNT
+}
+
+test "a start that was begun and never seen is not begun again" {
+    let r = fresh()
+    assert !r.halfway()
+    r.launch = .Some("resume-1")
+    assert r.halfway()
+    r.root = .Some(Being { pid: 5, start: 1 })
+    assert !r.halfway()
+}
+
+test "each wish that a loss takes away has a reason" {
+    let quick = fresh()
+    quick.note(asks(5, NOW), 100, wants(5, []))
+    quick.rearmed = true
+    assert quick.lost(NOW_MS, NOW_MS + 1, false) is .Some(_) && chosen(quick) == "none"
+    assert quick.lost(NOW_MS, NOW_MS + 1, false) is .None
+    let first = fresh()
+    first.root = .Some(Being { pid: 5, start: 1 })
+    first.note(asks(5, NOW), 100, wants(5, []))
+    assert first.lost(NOW_MS, NOW_MS + 1, false) is .None && first.has_wish(5)
+    assert first.lost(NOW_MS, NOW_MS + 1, true) is .Some(_) && !first.has_wish(5)
+}
+
+test "a record that loses a wish when it is made safe is damaged" {
+    let r = fresh()
+    r.note(asks(5, NOW), 100, wants(5, []))
+    assert !r.damaged()
+    r.token = "short"
+    assert r.damaged()
+}

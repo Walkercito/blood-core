@@ -1,0 +1,23 @@
+namespace bc.core
+
+test "a put name stays in its folder and needs no quotes" {
+    let cases = [
+        ("shot.png", "shot.png"),
+        ("../../etc/passwd", "passwd"),
+        ("C:\\me\\a b.txt", "a_b.txt"),
+        (".bashrc", "bashrc"),
+        ("--rf", "rf"),
+        ("a\n;$$(x)", "a____x_"),
+        ("ñ", "_"),
+        ("..", "file"),
+        ("dir/", "file"),
+        ("", "file"),
+    ]
+    for (given, name) in cases { assert plain_name(given) == name }
+}
+
+test "a second file of the same name gets a number before its ending" {
+    assert numbered("shot.png", 1) == "shot.png"
+    assert numbered("shot.png", 2) == "shot-2.png"
+    assert numbered("Makefile", 3) == "Makefile-3"
+}

@@ -1,0 +1,56 @@
+namespace bc.group
+
+const SIGCONT: i32 = 18
+
+extern service Sys {
+    fn foreground(terminal: i32) -> i32 fails { std.os.Errno } = "tcgetpgrp"
+    fn session(pid: i32) -> i32 fails { std.os.Errno } = "getsid"
+}
+
+/// Signals the group of program `pid` and the one in the foreground of its `terminal`, and says which that is. Other
+/// jobs of a shell are not signalled: their shell tells them, and one that ignores the hangup wants to stay.
+pub fn signal(
+    pid: u32,
+    terminal: i32,
+    number: i32,
+) -> Option<i32> needs { Sys, std.sys.ProcSys } {
+    let own = pid.to_i32()
+    let front = foreground(terminal)
+    send(own, number)
+    if front is .Some(group) && group != own {
+        send(group, number)
+        return front
+    }
+    .None
+}
+
+/// The program `pid` is gone, but not yet waited for. Hangs up on what still has its terminal, and wakes the job that
+/// was signalled last: it may have stopped when its shell took the terminal back.
+pub fn hang_up(
+    pid: u32,
+    terminal: i32,
+    open: bool,
+    signalled: Option<i32>,
+) needs { Sys, std.sys.ProcSys } {
+    let own = pid.to_i32()
+    let groups: Vec<i32> = []
+    if signalled is .Some(group) { groups.push(group) }
+    if open {
+        if !groups.contains(own) { groups.push(own) }
+        if foreground(terminal) is .Some(group) && !groups.contains(group) { groups.push(group) }
+    }
+    for group in groups {
+        if group != own && (Sys.session(group) ?? -1) != own { continue }
+        send(group, std.os.SIGHUP)
+        send(group, SIGCONT)
+    }
+}
+
+priv fn foreground(terminal: i32) -> Option<i32> needs { Sys } {
+    let group = Sys.foreground(terminal) ?? 0
+    if group > 1 { .Some(group) } else { .None }
+}
+
+priv fn send(group: i32, number: i32) needs { std.sys.ProcSys } {
+    let _ = std.sys.ProcSys.kill(-group, number)
+}

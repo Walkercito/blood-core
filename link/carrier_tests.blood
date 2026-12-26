@@ -1,0 +1,188 @@
+namespace bc.quic
+
+/// A relay that also listens on TCP, and `a` with a carrier to it.
+linear struct Ferry { a: Link, r: Link, tap: Tap, to: bc.native.Addr, now: u64 }
+
+/// Tries another port when a TCP connection of any program has the one that the system gave for UDP.
+priv fn listening() -> Link needs { std.sys.Net, bc.native.Quic } fails { std.sys.IoError, NoTls, std.Malformed } {
+    let r = open_at(bc.key.Seed.new(), HOME)?
+    for _ in 0..20 {
+        let heard = r.listen()
+        if heard == .Yes { break }
+        assert heard == .PortTaken
+        r.shut()
+        r = open_at(bc.key.Seed.new(), HOME)?
+    }
+    r
+}
+
+priv fn Ferry.new(
+    relay: Option<bc.key.Key>,
+    ask: str,
+) -> Ferry needs { std.sys.Net, bc.native.Quic } fails { std.sys.IoError, NoTls, std.Malformed } {
+    let r = listening()?
+    let at = here(r) catch {
+        e => {
+            r.shut()
+            fail e
+        },
+    }
+    let tap = Tap.new(at, 0) catch {
+        e => {
+            r.shut()
+            fail e
+        },
+    }
+    let a = open_at(bc.key.Seed.new(), HOME) catch {
+        e => {
+            r.shut()
+            tap.close()
+            fail e
+        },
+    }
+    let now = 1000 * MS
+    let to = a.carry(relay ?? r.key, at, ask, "relay.example", now)
+    assert to is .Some(_)
+    Ferry { a: move a, r: move r, tap: move tap, to: to ?? NOWHERE, now }
+}
+
+priv fn Ferry.close(move f: Ferry) needs { std.sys.Net, bc.native.Quic } {
+    let Ferry { a, r, tap, .. } = move f
+    a.shut()
+    r.shut()
+    tap.close()
+}
+
+/// Runs both for `ms`, and gives what `a` saw.
+priv fn Ferry.run(mut f: Ferry, ms: u64) -> Vec<Event> needs { bc.native.Quic } {
+    let seen: Vec<Event> = []
+    for _ in 0..ms {
+        f.now += MS
+        for e in turn(mut f.a, f.now) { seen.push(e.clone()) }
+        let _ = turn(mut f.r, f.now)
+    }
+    seen
+}
+
+priv fn open_carriers(l: Link) -> u64 { l.carriers.count(|c| c.tcp is .Some(_)) }
+
+test "bytes come back whole over TCP" {
+    provide { std.sys.Host, bc.native.Quic } {
+        let f = Ferry.new(.None, "")?
+        defer f.close()
+        let none = Vec.new_linear<Link>()
+        defer drop_links(move none)
+        assert echo(mut f.a, mut f.r, mut f.tap, mut none, f.to, 3000000, 1, f.now)
+        assert open_carriers(f.a) == 1 && open_carriers(f.r) == 1
+    }
+}
+
+test "a carrier checks the key of the relay before the connection inside starts" {
+    provide { std.sys.Host, bc.native.Quic } {
+        let f = Ferry.new(.Some(bc.key.Seed.new().key()), "")?
+        defer f.close()
+        assert f.a.dial(f.r.key, f.to, f.now) is .Some(_)
+        let end = closed(f.run(200))
+        assert end is .Some(e) && e.reason == "the TCP connection broke"
+        assert open_carriers(f.a) == 0 && open_carriers(f.r) == 0
+    }
+}
+
+test "a connection ends at once when its carrier breaks" {
+    provide { std.sys.Host, bc.native.Quic } {
+        let f = Ferry.new(.None, "")?
+        defer f.close()
+        assert meet(mut f.a, mut f.r, f.to, f.now) is .Some(_)
+        f.now += 2000 * MS
+        f.r.carriers[0].broken = true
+        assert closed(f.run(50)) is .Some(_)
+        assert open_carriers(f.a) == 0
+    }
+}
+
+test "a packet of a wrong size ends its carrier and nothing else" {
+    provide { std.sys.Host, bc.native.Quic } {
+        for size in [0u16, 65535u16] {
+            let f = Ferry.new(.None, "")?
+            defer f.close()
+            let _ = f.run(50)
+            assert open_carriers(f.r) == 1
+            f.a.carriers[0].out.push_u16_be(size)
+            let _ = f.run(50)
+            assert open_carriers(f.r) == 0 && open_carriers(f.a) == 0
+            assert meet(mut f.a, mut f.r, here(f.r)?, f.now) is .Some(_)
+        }
+    }
+}
+
+test "a slow TCP connection loses packets and does not pile them up" {
+    provide { std.sys.Host, bc.native.Quic } {
+        let f = Ferry.new(.None, "")?
+        defer f.close()
+        f.a.carriers[0].waits = true
+        let packet: Vec<u8> = []
+        for _ in 0..1200u64 { packet.push(7) }
+        for _ in 0..1000u64 { assert ship(0, mut f.a.carriers, packet, f.to) }
+        assert f.a.carriers[0].out.len() <= QUEUE && f.a.carriers[0].out.len() > QUEUE - 1202
+    }
+}
+
+test "a carrier that nobody uses any more goes away" {
+    provide { std.sys.Host, bc.native.Quic } {
+        let f = Ferry.new(.None, "")?
+        defer f.close()
+        let met = meet(mut f.a, mut f.r, f.to, f.now)
+        assert met is .Some(_)
+        let Some((near, _)) = met else { return }
+        f.now += 2000 * MS
+        let _ = f.run(1500)
+        assert open_carriers(f.r) == 1
+        assert f.a.redirect(near, here(f.r)?, f.now)
+        assert closed(f.run(5000)) is .None
+        assert open_carriers(f.a) == 0 && open_carriers(f.r) == 0
+        assert f.a.peer(near) is .Some((_, at)) && !is_carried(at)
+    }
+}
+
+test "one address holds few carriers without a connection, and none for long" {
+    provide { std.sys.Host, bc.native.Quic } {
+        let f = Ferry.new(.None, "")?
+        defer f.close()
+        for _ in 0..8u64 {
+            let _ = f.a.carry(f.r.key, here(f.r)?, "", "", f.now)
+        }
+        let _ = f.run(100)
+        assert open_carriers(f.r) == MAX_FROM_ONE
+        f.now += CARRIER_NS
+        let _ = f.run(1100)
+        assert open_carriers(f.r) == 0 && open_carriers(f.a) == 0
+    }
+}
+
+test "what a proxy answers is taken only when it is exactly a grant" {
+    provide { std.sys.Host, bc.native.Quic } {
+        let rows = [
+            ("HTTP/1.1 200 Connection established\r\n\r\n", true, ""),
+            ("HTTP/1.0 200 OK\r\nVia: x\r\n\r\n", true, ""),
+            ("HTTP/1.1 407 Proxy Authentication Required\r\n\r\n", false, "the proxy said 407"),
+            ("HTTP/2 200\r\n\r\n", false, "the proxy does not speak HTTP"),
+            ("SSH-2.0\r\n\r\n", false, "the proxy does not speak HTTP"),
+            ("HTTP/1.1 200 OK\r\n\r\nmore", false, ""),
+        ]
+        for (answer, granted, why) in rows {
+            let f = Ferry.new(.None, "CONNECT relay.example:443 HTTP/1.1\r\n\r\n")?
+            defer f.close()
+            for (from, to) in [(0u64, 5u64), (5u64, answer.len())] {
+                f.a.carriers[0].inbox.push_bytes(std.bytes.of_str(answer[from..to]).view_of())
+                hear_proxy(f.a.me, mut f.a.carriers[0])
+            }
+            assert f.a.carriers[0].broken == !granted && (f.a.carriers[0].stage == .Open) == granted
+            assert why == "" || f.a.carriers[0].why == why
+        }
+        let f = Ferry.new(.None, "x")?
+        defer f.close()
+        for _ in 0..=MAX_ANSWER { f.a.carriers[0].inbox.push_byte(65) }
+        hear_proxy(f.a.me, mut f.a.carriers[0])
+        assert f.a.carriers[0].broken
+    }
+}

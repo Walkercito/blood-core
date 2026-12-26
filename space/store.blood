@@ -1,0 +1,105 @@
+namespace bc.space
+
+const CHECKED: str = "bc space log file 1\0"
+const MAX_FILE: u64 = 8 * 1024 * 1024
+
+/// The files of one space: `key`, `log` and what later parts add. Every write replaces a whole file and is on the disk
+/// before it returns.
+@derive(Eq)
+pub struct Store { pub dir: str, hold: i32 }
+
+/// The log file does not hold the log that was written.
+@derive(Copy, Eq, Show)
+pub struct BadLogFile {}
+
+/// The directory is of this store alone until `leave`: two cores with one log would lose the entries of each other.
+pub fn Store.at(dir: str) -> Store needs { std.sys.Fs, bc.native.Quic } fails { Refusal } {
+    try {
+        if !std.sys.Fs.exists(dir)? { std.sys.Fs.create_dir_mode(dir, bc.session.PRIVATE)? }
+    } catch { e => fail refuse("disk", "cannot make the directory of the space: $e") }
+    let hold = bc.native.Quic.dir_hold(std.bytes.of_str(dir))
+    if hold == -1 {
+        fail refuse("in_use", "another program already runs this space from $dir; stop it first")
+    }
+    if hold == -2 {
+        fail refuse(
+            "unsafe_dir",
+            "$dir or something in it is a link, belongs to another user, or can be written by others; make it a directory of yours and run chmod -R go-w on it",
+        )
+    }
+    if hold < 0 { fail refuse("disk", "cannot open the directory $dir") }
+    Store { dir: dir.clone(), hold }
+}
+
+pub fn Store.leave(s: Store) needs { bc.native.Quic } { bc.native.Quic.close_fd(s.hold) }
+
+pub fn Store.path(s: Store, name: str) -> str { "${s.dir}/${name}" }
+
+/// `seed` is the key of this core. Its signature under the file says that this core checked each entry, which takes a
+/// third of a second for a full log.
+pub fn Store.keep_log(
+    s: Store,
+    name: str,
+    log: Log,
+    seed: bc.key.Seed,
+) needs { std.sys.Fs, bc.native.Quic } fails { std.sys.IoError } {
+    let out = log.pack()
+    out.push_bytes(seed.sign(checked(out.view_of()).view_of()).raw)
+    bc.session.replace_private(s.path(name), out.view_of(), .Some(.Stable))?
+}
+
+pub fn Store.log(
+    s: Store,
+    name: str,
+    limits: Limits,
+    by: bc.key.Key,
+) -> Log needs { std.sys.Fs, bc.native.Quic } fails { std.sys.IoError, BadLogFile } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(s.path(name), MAX_FILE)?
+    if bytes.len() < SIGNATURE { fail BadLogFile {} }
+    let split = bytes.len() - SIGNATURE
+    let signature = [0u8; 64]
+    for i in 0..SIGNATURE { signature[i] = bytes.byte(split + i) }
+    if !by.verify(
+        checked(bytes.view_range(0, split)).view_of(),
+        bc.key.Signature { raw: signature },
+    ) { fail BadLogFile {} }
+    let log = unpack(bytes.view_range(0, split), limits) catch { _ => fail BadLogFile {} }
+    log
+}
+
+priv fn checked(body: [u8]) -> std.bytes.Bytes needs { bc.native.Quic } {
+    let out = std.bytes.Bytes.new()
+    out.push_str(CHECKED)
+    out.push_bytes(bc.key.hash(body))
+    out
+}
+
+/// The count comes first, so that a file which lost its end is not a shorter log without the last revocation.
+fn Log.pack(l: Log) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_u32_be(l.len().to_u32())
+    for e in l.entries {
+        out.push_u16_be(e.raw.len().to_u16())
+        out.push_bytes(e.raw.view_of())
+    }
+    out
+}
+
+/// Does not check signatures: only for bytes that this core packed.
+fn unpack(bytes: [u8], limits: Limits) -> Log needs { bc.native.Quic } fails { BadEntry } {
+    let broken = BadEntry { why: .Broken }
+    let r = std.bytes.Reader.new(bytes)
+    let count = r.u32_be() ?? 0
+    let log = Log.begin(record(mut r)?, limits)?
+    for _ in 1..count.to_u64() { if log.join(record(mut r)?)? == .Old { fail broken } }
+    if !r.is_empty() { fail broken }
+    log
+}
+
+priv fn record(mut r: std.bytes.Reader) -> Entry needs { bc.native.Quic } fails { BadEntry } {
+    let broken = BadEntry { why: .Broken }
+    let .Some(len) = r.u16_be() else { fail broken }
+    let .Some(raw) = r.take(len.to_u64()) else { fail broken }
+    let .Some(entry) = parse_entry(raw) else { fail broken }
+    entry
+}

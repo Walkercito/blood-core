@@ -1,0 +1,272 @@
+namespace bc.core
+
+/// The longest request. A longer line means the peer does not speak this protocol.
+const MAX_LINE: u64 = 16777216
+
+/// Past this much unread output, a client's next requests wait until it reads.
+const MAX_BACKLOG: u64 = 4194304
+
+/// Unread output that ends a connection. `MAX_BACKLOG` holds back requests and one answer comes on top of it,
+/// so only answers that come later, to a client that does not read, get this far.
+const MAX_UNREAD: u64 = MAX_BACKLOG + bc.frame.MAX_PAYLOAD
+
+linear struct Client {
+    id: u64,
+    conn: bc.conn.Conn,
+    watch: bc.conn.Watch,
+    /// How much of `conn.rx` holds no line end.
+    scanned: u64,
+    /// Requests wait in `conn.rx` for room to answer them or for their turn. No event announces them again.
+    held: bool,
+    /// It waits for at most this many answers.
+    open: u64,
+    /// It sends no more, but still reads the answers it waits for.
+    closed: bool,
+    gone: bool,
+    /// It speaks frames since its `hello`.
+    framed: bool,
+    /// The last channel it got. Numbers are not used again, so a late frame cannot reach a new stream.
+    channels: u32,
+    side: Side,
+    /// Set when the client has no descriptor of its own.
+    wire: Option<Wire>,
+}
+
+priv fn accept(
+    mut c: Core,
+) needs { std.sys.Net, std.sys.Clock, bc.native.Quic, std.sys.Poll, std.os.Libc } {
+    let .Some(conn) = c.door.accept(mut c.poller) else { return }
+    admit(mut c, move conn, .Local, .None)
+}
+
+/// A connection to serve, whoever opened it.
+priv fn admit(mut c: Core, move conn: bc.conn.Conn, side: Side, wire: Option<Wire>) {
+    c.clients.push(
+        Client {
+            id: c.next_client,
+            conn,
+            watch: bc.conn.IDLE,
+            scanned: 0,
+            held: false,
+            open: 0,
+            closed: false,
+            gone: false,
+            framed: false,
+            channels: 0,
+            side,
+            wire,
+        },
+    )
+    c.next_client += 1
+}
+
+priv fn hang_up(move one: Client) needs { std.sys.Net } {
+    let Client { conn, .. } = move one
+    bc.conn.Conn.close(move conn)
+}
+
+priv fn attend(
+    mut c: Core,
+    event: std.sys.PollEvent,
+) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Fs, std.os.Libc, std.sys.ProcSys, std.sys.Random, std.sys.Unix, bc.native.Quic } {
+    for i in 0..c.clients.len() {
+        if c.clients[i].id != event.token.raw { continue }
+        if c.clients[i].closed {
+            if event.hangup { c.clients[i].gone = true }
+            return true
+        }
+        if event.hangup && c.clients[i].held && tunnel_of(c, event.token.raw) is .Some(_) {
+            c.clients[i].gone = true
+        }
+        if !event.readable { return true }
+        heard(mut c, i, c.clients[i].conn.fill())
+        return true
+    }
+    false
+}
+
+/// Something arrived from client `i`, or the end of it when it is not `open`.
+priv fn heard(
+    mut c: Core,
+    i: u64,
+    open: bool,
+) needs { std.sys.Unix, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Fs, std.os.Libc, std.sys.ProcSys, std.sys.Net, std.sys.Random, bc.native.Quic } {
+    if !open { c.clients[i].closed = true }
+    if c.clients[i].side != .Local { line_heard(mut c, i) }
+    serve(mut c, i)
+}
+
+/// Does the requests that have arrived, as long as there is room to answer and it is the turn of the client.
+priv fn serve(
+    mut c: Core,
+    i: u64,
+) needs { std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Fs, std.os.Libc, std.sys.ProcSys, std.sys.Net, std.sys.Random, std.sys.Unix, bc.native.Quic } {
+    let rx = std.bytes.Bytes.new()
+    std.mem.swap(mut rx, mut c.clients[i].conn.rx)
+    let at: u64 = 0
+    let scanned = c.clients[i].scanned
+    c.clients[i].held = false
+    let by = std.sys.Clock.now() + SERVE_NS
+    while !c.clients[i].gone {
+        if c.clients[i].framed {
+            let next = bc.frame.next(rx, at) catch {
+                bc.frame.TooLong { .. } => {
+                    c.clients[i].gone = true
+                    break
+                },
+            }
+            let .Some(head) = next else { break }
+            if head.channel == 0 && !roomy(c.clients[i]) || std.sys.Clock.now() >= by {
+                c.clients[i].held = true
+                break
+            }
+            if !receive(mut c, i, head, rx.view_range(head.from, head.to)) {
+                c.clients[i].gone = true
+            }
+            at = head.to
+            continue
+        }
+        if streams_only(c, i) is .Some(k) {
+            let .Some(next) = carry(mut c, i, k, rx, at) else { break }
+            at = next
+            scanned = at
+            continue
+        }
+        let end = std.bytes.find_byte(rx.view_of(), std.num.max(at, scanned), rx.len(), '\n')
+        if end == rx.len() { break }
+        if !roomy(c.clients[i]) || std.sys.Clock.now() >= by {
+            c.clients[i].held = true
+            break
+        }
+        if c.clients[i].side == .Dialing { greet(mut c, i, rx.view_range(at, end)) } else {
+            request(mut c, i, rx.view_range(at, end))
+        }
+        at = end + 1
+    }
+    rx.consume(at)
+    let bytes = c.clients[i].framed || streams_only(c, i) is .Some(_)
+    c.clients[i].scanned = if c.clients[i].held || bytes { 0 } else { rx.len() }
+    if c.clients[i].scanned > if c.clients[i].side == .Dialing { MAX_NOISE } else { MAX_LINE } {
+        if c.clients[i].side == .Local {
+            say(
+                mut c.clients[i],
+                "null",
+                std.bytes.of_str(refusal_line("null", too_long())).view_of(),
+            )
+            c.clients[i].closed = true
+            c.clients[i].scanned = 0
+            rx = std.bytes.Bytes.new()
+        } else { c.clients[i].gone = true }
+    }
+    std.mem.swap(mut rx, mut c.clients[i].conn.rx)
+}
+
+priv fn too_long() -> bc.api.Refusal {
+    bc.api.advise(
+        "invalid_request",
+        "a request has at most ${MAX_LINE / 1048576} MiB, and this line is longer",
+        "send large input in parts, each in its own request",
+    )
+}
+
+/// A line is read whatever waits to go out: two cores that both stopped reading would wait forever.
+priv fn roomy(one: Client) -> bool {
+    one.side != .Local && one.side.member() is .None || one.conn.backlog() < MAX_BACKLOG
+}
+
+/// Lets go of a client that has too much to read already. What a stream sends has its own limit, credit.
+fn Client.takes_more(mut one: Client) -> bool {
+    if one.conn.backlog() >= MAX_UNREAD { one.gone = true }
+    !one.gone
+}
+
+fn Client.put(mut one: Client, channel: u32, kind: u8, payload: [u8]) {
+    if one.takes_more() { bc.frame.push(mut one.conn.tx, channel, kind, payload) }
+}
+
+/// Goes on with the requests of clients that have read their answers since.
+priv fn resume(
+    mut c: Core,
+) needs { std.sys.Unix, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Fs, std.os.Libc, std.sys.ProcSys, std.sys.Net, std.sys.Random, bc.native.Quic } {
+    for i in 0..c.clients.len() { if can_go_on(c, i) { serve(mut c, i) } }
+}
+
+priv fn seat(c: Core, client: u64) -> Option<u64> {
+    for i in 0..c.clients.len() { if c.clients[i].id == client { return .Some(i) } }
+    .None
+}
+
+/// Another core compares an answer with the events that led to it, so those go first.
+priv fn news_first(mut c: Core, i: u64) {
+    if c.clients[i].side == .Local { return }
+    for n in 0..c.subs.len() {
+        if c.subs[n].pipe.client == c.clients[i].id { while serve_sub(mut c, n, i) {} }
+    }
+}
+
+/// The line answers a request that `client` made earlier; it may have left since.
+priv fn reply_to(mut c: Core, client: u64, request: str, line: str) {
+    if seat(c, client) is .Some(i) {
+        news_first(mut c, i)
+        say(mut c.clients[i], request, std.bytes.of_str(line).view_of())
+    }
+}
+
+/// Sends what clients will take, and lets go of those that are gone. One that goes may leave a word for another
+/// that was served before it, so everyone is served again after that.
+priv fn settle_clients(
+    mut c: Core,
+) needs { std.sys.Poll, std.sys.Net, std.sys.ProcSys, std.sys.Clock, std.sys.Fs, std.os.Libc, bc.native.Quic } fails { std.sys.IoError } {
+    pump(mut c)
+    let lost: Vec<(u64, Side)> = []
+    let again = false
+    let i: u64 = 0
+    while i < c.clients.len() {
+        let id = c.clients[i].id
+        let sent = if c.clients[i].wire is .Some(wire) { send_wire(mut c, i, wire) } else {
+            c.clients[i].conn.flush()
+        }
+        if !sent || is_over_share(c, i) { c.clients[i].gone = true }
+        let behind = c.clients[i].conn.backlog()
+        let tunnel = tunnel_of(c, id) is .Some(_)
+        if c.clients[i].closed && (tunnel || c.clients[i].side != .Local) {
+            c.clients[i].gone = true
+        }
+        if c.clients[i].closed && !c.clients[i].held && behind == 0 && waiting(c, id) == 0
+            && jobs_of(c, id) == 0 && streams_of(c, id) == 0 { c.clients[i].gone = true }
+        let want = if c.clients[i].gone { bc.conn.IDLE } else {
+            bc.conn.Watch {
+                read: !c.clients[i].closed && roomy(c.clients[i]) && !c.clients[i].held,
+                write: behind > 0,
+                hangup: true,
+            }
+        }
+        let have = c.clients[i].watch
+        c.clients[i].conn.watch(mut c.poller, std.sys.Token { raw: id }, mut have, want)?
+        c.clients[i].watch = have
+        if !c.clients[i].gone {
+            i += 1
+            continue
+        }
+        again = true
+        if c.clients[i].side != .Local { lost.push((id, c.clients[i].side)) }
+        take_back(mut c, id, .None)
+        drop_calls(mut c, id, .None, c.clients[i].side != .Local)
+        if c.clients[i].side != .Local { park_waits(mut c, id, .None) }
+        c.waits.retain { w => w.client != id }
+        c.owed.retain { o => o.client != id || !(o.then is .Say(_)) }
+        drop_streams(mut c, id)
+        drop_jobs(mut c, id, .None)
+        drop_flows(mut c, id, .None)
+        if c.clients[i].wire is .Some(wire) { drop_wire(mut c, wire) }
+        drop_clerks(mut c, id, .None)
+        if c.clients.try_remove(i) is .Some(one) { hang_up(move one) }
+        c.door.ease()
+    }
+    if !again { return }
+    trim_soon(mut c)
+    for (id, side) in lost { lose_line(mut c, id, side) }
+    drop_tentative(mut c)
+    answer(mut c)
+    settle_clients(mut c)?
+}

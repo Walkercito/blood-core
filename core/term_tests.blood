@@ -1,0 +1,936 @@
+namespace bc.term
+
+fn sample() -> Term {
+    Term.new(
+        1,
+        bc.api.Terminal {
+            address: "t1",
+            name: .None,
+            argv: ["x"],
+            cwd: "/",
+            labels: std.Map<str, str>.new(),
+            parent: .None,
+            state: "live",
+            reason: .None,
+            pid: .None,
+            exit_code: .None,
+            signal: .None,
+            rows: 4,
+            cols: 20,
+            title: "",
+            status: .None,
+            reported: false,
+            turn: 0,
+            screen: "exact",
+            created_ms: 0,
+            finished_ms: .None,
+        },
+        0,
+    )
+}
+
+const HISTORY: u64 = 1048576
+
+priv fn say(mut t: Term, status: str) {
+    let _ = t.feed(std.bytes.of_str("\x1b]7501;${status}\x07").view_of())
+}
+
+/// All of `output` in one go.
+fn Term.feed(mut t: Term, output: [u8]) -> Heard {
+    let heard = Heard.new()
+    let at: u64 = 0
+    while at < output.len() || t.repeats() { at += t.part(output[at..output.len()], mut heard) }
+    heard
+}
+
+fn Term.replay(mut t: Term, shot: Option<Shot>, output: [u8], printed: u64) -> Heard {
+    let news: Vec<News> = []
+    let from = t.begin(shot, output.len(), printed, mut news)
+    let heard = t.feed(output[from..output.len()])
+    t.whole = .None
+    news.append_move(move heard.news)
+    heard.news = news
+    heard
+}
+
+test "a turn ends when the program itself stops working" {
+    let t = sample()
+    assert t.working()
+    say(mut t, "state=working")
+    say(mut t, "state=idle:id=helper")
+    assert t.working()
+    assert t.info.turn == 0
+    say(mut t, "state=blocked:title=b2s=")
+    assert !t.working()
+    assert t.info.turn == 1
+    assert t.info.status is .Some(s) && s.state == "blocked" && s.title == .Some("ok")
+}
+
+test "parts have their own status and only a blocked one shows" {
+    let t = sample()
+    say(mut t, "state=working:id=a:progress=40")
+    say(mut t, "state=blocked:id=a/b")
+    assert t.info.word() == .Some("blocked")
+    assert t.rests() && t.working() && t.info.turn == 0
+    assert t.info.records.get_cloned("a") is .Some(a) && a.progress == .Some(40)
+    say(mut t, "state=working")
+    assert t.info.word() == .Some("working")
+    say(mut t, "state=clear:id=a")
+    assert t.info.records.is_empty() && t.info.status is .Some(_)
+    for i in 0..300 { say(mut t, "state=idle:id=p$i") }
+    assert t.info.records.len() == MAX_PARTS
+    say(mut t, "state=clear")
+    assert t.info.records.is_empty() && t.info.status is .None
+}
+
+test "a progress outside 0 to 100 is no progress" {
+    assert percent("100") == .Some(100)
+    for bad in ["", "101", "999", "4x", "-1", "1000"] { assert percent(bad) is .None }
+}
+
+test "replaying old output does not count its turns again" {
+    let t = sample()
+    say(mut t, "state=working")
+    say(mut t, "state=idle")
+    let old = std.bytes.of_str("hi\x1b]7501;state=working\x07\x1b]7501;state=idle\x07")
+    t.seen = old.len()
+    t.replay(.None, old.view_of(), old.len())
+    assert t.info.turn == 1
+    assert t.read(0).text == "hi"
+}
+
+test "a replay forgets the questions about images that it does not answer, with their places in the answers" {
+    let asks: [u8] = b"\x1b[6n\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\"
+    let t = sample()
+    assert t.feed(asks).images.len() == 1
+    t.blank(HISTORY, bc.display.Display {})
+    let lost = t.replay(.None, asks, asks.len())
+    assert lost.replies.is_empty() && lost.images.is_empty()
+
+    let shot = t.last_shot()
+    let next = sample()
+    next.info = t.info.clone()
+    next.seen = t.seen
+    next.blank(HISTORY, bc.display.Display {})
+    let both = std.bytes.Bytes.new()
+    for _ in 0..2 { both.push_bytes(asks) }
+    let later = next.replay(shot, both.view_of(), both.len())
+    assert later.images.len() == 1
+    assert later.images[0].0 == later.replies.len() && !later.replies.is_empty()
+}
+
+test "a replay keeps the saved record for old bytes and learns from new ones" {
+    let t = sample()
+    let old = std.bytes.of_str("\x1b]7501;state=working\x07\x1b]2;old\x07")
+    let new = std.bytes.of_str("\x1b]7501;state=idle\x07new")
+    let both = std.bytes.Bytes.new()
+    both.push_bytes(old.view_of())
+    both.push_bytes(new.view_of())
+    t.info.status = .Some(
+        bc.api.Report { state: "working", title: .None, msg: .None, app: .None, kind: .None },
+    )
+    t.info.title = "saved"
+    t.info.turn = 4
+    t.seen = 1000
+    t.replay(.None, both.view_of(), 1000 + new.len())
+    assert t.info.title == "saved"
+    assert t.info.turn == 5
+    assert t.info.status is .Some(s) && s.state == "idle"
+}
+
+test "a finished terminal reads back the same text" {
+    let t = sample()
+    for i in 0..9 {
+        let _ = t.feed(std.bytes.of_str("row $i\r\n").view_of())
+    }
+    let kept = t.text(100)
+    for lines in 0..12 { assert kept.read(lines).text == t.read(lines).text }
+    assert kept.read(2).text.starts_with("row 4")
+}
+
+test "a report that may be among lost output leaves the status unknown" {
+    let t = sample()
+    say(mut t, "state=idle")
+    let tail = std.bytes.of_str("later")
+    let printed = t.seen + tail.len() + 4
+    assert t.replay(.None, tail.view_of(), printed).news.len() > 0
+    assert t.info.status is .Some(s) && s.state == UNKNOWN
+    assert t.working()
+    say(mut t, "state=idle")
+    assert !t.working()
+
+    let mute = sample()
+    let _ = mute.replay(.None, tail.view_of(), printed)
+    assert mute.info.status is .None
+}
+
+test "any number of lines may be asked for" {
+    let t = sample()
+    let _ = t.feed(std.bytes.of_str("1\r\n2\r\n3\r\n4\r\n5\r\n6\r\n7\r\n8").view_of())
+    let most: u64 = 0xffffffffffffffff
+    for lines in [most, most - 1, 100] { assert t.read(lines).text.starts_with("1\n2\n") }
+    assert t.text(100).read(most).text.starts_with("1\n2\n")
+}
+
+priv fn whole(mut t: Term, lines: u64) -> bool {
+    let now = t.read(lines).complete
+    assert t.text(lines).read(lines).complete == now
+    now
+}
+
+priv fn count(mut t: Term, lines: u64) {
+    for i in 0..lines {
+        let _ = t.feed(std.bytes.of_str("row $i\r\n").view_of())
+    }
+}
+
+test "a read is complete unless it reaches output that a full history dropped" {
+    let t = sample()
+    count(mut t, 9)
+    assert whole(mut t, 0) && whole(mut t, 3) && whole(mut t, 1000)
+    t.blank(4096, bc.display.Display {})
+    count(mut t, 20000)
+    assert whole(mut t, 0) && whole(mut t, 3) && !whole(mut t, 100000)
+    let _ = t.feed(b"\x1b[H\x1b[2J\x1b[3J1\r\n2\r\n3\r\n4\r\n5\r\n6\r\n7\r\n8")
+    assert whole(mut t, 100000)
+    t.blank(0, bc.display.Display {})
+    count(mut t, 9)
+    assert whole(mut t, 0) && !whole(mut t, 3)
+}
+
+test "a full history takes no more memory than its limit, with the headers of its rows" {
+    let t = sample()
+    let _ = t.fit(4, 120, bc.display.Display {}, true)
+    t.blank(5 * HISTORY, bc.display.Display {})
+    count(mut t, 20000)
+    assert !whole(mut t, 100000)
+    assert t.pages() * vt.PAGE_CELLS / 120 * vt.row_budget_bytes(120) <= 5 * HISTORY
+}
+
+test "after a restart a read is complete unless it reaches what the holder cut" {
+    let t = sample()
+    let tail = std.bytes.of_str("1\r\n2\r\n3\r\n4\r\n5\r\n6\r\n7\r\n8")
+    t.info.screen = "inexact"
+    let _ = t.replay(.None, tail.view_of(), tail.len())
+    assert whole(mut t, 0) && whole(mut t, 100)
+    let short = sample()
+    let _ = short.replay(.None, tail.view_of(), tail.len() + 1)
+    assert whole(mut short, 0) && whole(mut short, 2) && !whole(mut short, 100)
+    let little = sample()
+    let _ = little.replay(.None, std.bytes.of_str("x").view_of(), 5)
+    assert !whole(mut little, 0)
+}
+
+test "the text of an earlier program is missed only by a core that did not see it" {
+    let t = sample()
+    t.renew(HISTORY, "old", false)
+    assert whole(mut t, 100)
+    t.info.screen = "inexact"
+    t.blank(HISTORY, bc.display.Display {})
+    let _ = t.replay(.None, std.bytes.of_str("new").view_of(), 3)
+    assert whole(mut t, 0) && !whole(mut t, 100)
+}
+
+test "a viewer gets the tab stops of the program" {
+    let t = sample()
+    let _ = t.feed(std.bytes.of_str("\x1b[3g\x1b[4G\x1bH\x1b[Hx\ty").view_of())
+    let viewer = vt.Terminal.new(4, 20)
+    let .Some(paint) = t.paint(0) else {
+        assert false
+        return
+    }
+    viewer.feed(paint.view_of())
+    assert viewer.primary.has_tab(3) && !viewer.primary.has_tab(8)
+    assert viewer.format_vt(0).contains("y")
+}
+
+priv fn reports(mut t: Term, output: str, size: u64) -> (str, Vec<(u64, str)>) {
+    let bytes = std.bytes.of_str(output)
+    let shown = std.bytes.Bytes.new()
+    let found: Vec<(u64, str)> = []
+    let at: u64 = 0
+    while at < bytes.len() {
+        let to = std.num.min(at + size, bytes.len())
+        let heard = t.feed(bytes.view_range(at, to))
+        shown.push_bytes(heard.shown.view_of())
+        for (end, body) in heard.reports {
+            found.push((end, std.text.from_utf8_lossy(body.view_of())))
+        }
+        at = to
+    }
+    (shown.into_str_lossy(), found)
+}
+
+test "a report on how to start again is found wherever the output is cut, and no viewer gets it" {
+    let said = "a\x1b]7577;one\x07b\x1b]7577;two\x1b\\c\x1b]0;open\x1b]7577;three\x07\x1bPq\x07\x1b]7577;four\x1b\\d\x1b]7577;off\x18e\x1b]75770;x\x07"
+    for size in 1..said.len() + 1 {
+        let (shown, found) = reports(mut sample(), said, size)
+        assert found.len() == 4
+        for n in 0..4 { assert found[n].1 == ["one", "two", "three", "four"][n] }
+        assert found[0].0 == 12 && found[1].0 == 25
+        for body in ["one", "two", "three", "four"] { assert !shown.contains(body) }
+    }
+}
+
+test "a report may take all of its limit and no byte more" {
+    for finish in ["\x07", "\x1b\\"] {
+        let room = bc.report.MAX_REPORT - bc.report.OPEN.len() - finish.len()
+        for extra in 0..2 {
+            let body = "x".repeat(room + extra)
+            for size in [1000u64, 100000] {
+                let (_, found) = reports(mut sample(), "\x1b]7577;${body}${finish}", size)
+                assert found.len() == 1 && found[0].1.len() == if extra == 0 { room } else { 0 }
+            }
+        }
+    }
+}
+
+test "output that is read again has the same offsets" {
+    let t = sample()
+    let said = std.bytes.of_str("ab\x1b]7577;one\x07\x1b]7577;two\x07")
+    let first = t.feed(said.view_of()).reports
+    let again = t.replay(.None, said.view_range(2, said.len()), said.len()).reports
+    assert first.len() == 2 && again.len() == 2 && first[0].0 == again[0].0
+        && first[1].0 == again[1].0
+}
+
+test "a new program stands under one note about the last" {
+    let t = sample()
+    t.renew(HISTORY, "old", false)
+    assert t.read(100).text == "old\n${ABOVE}"
+    t.renew(HISTORY, t.read(100).text, true)
+    assert t.read(100).text == "old\n${AGAIN}"
+}
+
+test "a question for the version gets the name that the program knows" {
+    let t = sample()
+    for name in ["ghostty 1.3.2-dev", "WezTerm", ""] {
+        t.info.identity = name.clone()
+        let heard = t.feed(b"\x1b[>q")
+        assert heard.replies.view_of() == std.bytes.of_str("\x1bP>|${name}\x1b\\").view_of()
+    }
+}
+
+/// The terminal that the next core makes of `t`, whose program printed `all` until then. The holder has the last `kept`
+/// bytes of that.
+priv fn next_core(mut t: Term, all: str, kept: u64) -> Term {
+    let next = sample()
+    next.info = t.info.clone()
+    next.seen = t.seen
+    next.follows = t.follows
+    next.blank(HISTORY, bc.display.Display {})
+    let bytes = std.bytes.of_str(all)
+    let tail = bytes.view_range(bytes.len() - std.num.min(kept, bytes.len()), bytes.len())
+    let _ = next.replay(t.last_shot(), tail, bytes.len())
+    next
+}
+
+test "the next core goes on with the screen of one that ended in order" {
+    let long = std.bytes.Bytes.new()
+    for n in 0..6000 { long.push_str("\x1b[3${n % 8}mline ${n}\r\n") }
+    let long = long.into_str_lossy()
+    let cases: Vec<str> = [
+        "one\r\ntwo\r\nthree\r\nfour\r\nfive\r\nsix",
+        "main\x1b[?1h\x1b[?1049h\x1b[2;4Halt\x1b[31m",
+        "\x1b[2;3r\x1b[?6hx\x1b[?25l\x1b[?2048h",
+        "half \x1b[3",
+        long.clone(),
+        "${long}\x1b[?2004h\x1b[?1049h\x1b[2;4Halt",
+    ]
+    for said in cases {
+        let ways: Vec<(bool, u64, str)> = [
+            (false, 1, "1mred\x1b[?1049l\r\nlast"),
+            (true, 1, "1mred\x1b[?1049l\r\nlast"),
+            (true, 3, "1mred\r\nlast"),
+        ]
+        for (rested, cores, after) in ways {
+            let t = sample()
+            t.blank(HISTORY, bc.display.Display {})
+            let whole = sample()
+            whole.blank(HISTORY, bc.display.Display {})
+            let bytes = std.bytes.of_str(said)
+            for n in 0..bytes.len() / 1000 + 1 {
+                let part = bytes.view_range(
+                    n * 1000,
+                    std.num.min(n * 1000 + 1000, bytes.len()),
+                )
+                let _ = t.feed(part)
+                let _ = whole.feed(part)
+            }
+            while rested && t.rest(false) {}
+            let _ = whole.feed(std.bytes.of_str(after).view_of())
+            let next = next_core(mut t, "${said}${after}", bc.holder.TAIL_KEPT / 16)
+            for _ in 1..cores {
+                next = next_core(mut next, "${said}${after}", bc.holder.TAIL_KEPT / 16)
+            }
+            assert next.info.screen == "exact" && next.seen == whole.seen
+            assert next.text(9000).text == whole.text(9000).text
+            assert next.lost(100) == whole.lost(100) && next.lost(9000) == whole.lost(9000)
+            assert next.paint(9000) is .Some(drawn) && whole.paint(9000) is .Some(same)
+                && drawn.into_str_lossy() == same.into_str_lossy()
+        }
+    }
+}
+
+test "a restart makes no screen for a terminal that nobody looked at" {
+    let t = sample()
+    t.blank(HISTORY, bc.display.Display {})
+    let _ = t.feed(b"one\r\ntwo")
+    assert t.last_shot() is .Some(shot) && shot.seen == 0 && shot.paint.is_empty()
+    assert t.screen is .None
+    let next = next_core(mut t, "one\r\ntwo\r\nthree", 100)
+    assert next.screen is .None && next.info.screen == "exact"
+    assert next.read(9).text == "one\ntwo\nthree"
+}
+
+test "what an earlier core drew waits for a look, and is drawn a piece at a time at rest" {
+    let t = sample()
+    t.blank(HISTORY, bc.display.Display {})
+    let said = std.bytes.Bytes.new()
+    said.push_str("\x1b[?2004;1004h")
+    for n in 0..2000 { said.push_str("line ${n}\r\n") }
+    let said = said.into_str_lossy()
+    let _ = t.feed(std.bytes.of_str(said).view_of())
+    let shown = t.text(9000).text
+    for rested in [false, true] {
+        let next = next_core(mut t, said, 100)
+        assert next.screen is .None && next.pastes() && next.stirred
+        assert next.feed(b"\x1b[31mred").news.is_empty() && next.screen is .None
+        let steps: u64 = 0
+        while rested && next.rest(false) {
+            assert next.pastes()
+            steps += 1
+        }
+        assert !rested || steps > next.pages() && next.undrawn.is_empty() && !next.awake()
+        assert next.text(9000).text == "${shown}red" && next.pastes()
+        assert !next.focus(true).is_empty() && !next.lost(9000)
+        t = next_core(mut next, "${said}\x1b[31mred", 100)
+        assert t.text(9000).text == "${shown}red"
+        let _ = t.feed(b"\x1b[3D\x1b[K")
+        said = "${said}\x1b[31mred\x1b[3D\x1b[K"
+    }
+}
+
+test "a shot that does not say whether its program takes pastes is drawn at once" {
+    let t = sample()
+    let _ = t.feed(b"\x1b[?2004htext")
+    let shown = t.text(9).text
+    let .Some(shot) = t.last_shot() else { assert false }
+    assert shot.pastes == .Some(true)
+    shot.pastes = .None
+    let next = sample()
+    let _ = next.replay(.Some(shot.clone()), b"", shot.seen)
+    assert next.pastes() && next.text(9).text == shown
+}
+
+test "a shot that does not fit what the program printed is not used" {
+    let t = sample()
+    let _ = t.feed(b"old")
+    let shot = t.last_shot()
+    let gap = sample()
+    let _ = gap.replay(shot, b"new", 100)
+    assert gap.info.screen == "inexact" && !gap.text(9).text.contains("old")
+}
+
+test "output that waits for a look shows the same as output that does not, wherever it is cut" {
+    let said = "one\r\n\x1b[1;38:5:4mté€😀\x1b[0m two\x1b[K\r\n\x07\x1b[2Aup\x1b]0;a title\x07\x1b[3Bdown\r\n5\x1b[?25l\r\n6\r\n7"
+    let bytes = std.bytes.of_str(said)
+    let whole = vt.Terminal.new(4, 20)
+    whole.feed(bytes.view_of())
+    for size in 1..bytes.len() + 1 {
+        for look in [false, true] {
+            let t = sample()
+            let shown = std.bytes.Bytes.new()
+            for n in 0..(bytes.len() + size - 1) / size {
+                let to = std.num.min(n * size + size, bytes.len())
+                shown.push_bytes(t.feed(bytes.view_range(n * size, to)).shown.view_of())
+                if look {
+                    let _ = t.text(9)
+                }
+            }
+            assert shown.into_str_lossy() == said && t.info.title == "a title"
+            let _ = t.text(0)
+            assert t.screen is .Some(screen) && screen.view().format_vt(9) == whole.format_vt(9)
+        }
+    }
+}
+
+test "only output that just writes waits, and only so much of it" {
+    let t = sample()
+    let _ = t.feed(b"a\x1b[31mb\r\n")
+    assert t.undrawn.len() == 9
+    assert t.read(9).text == "ab" && t.undrawn.is_empty()
+    assert t.feed(b"\x1b[6n").replies.into_str_lossy() == "\x1b[2;1R"
+    for asks in ["\x1b[6n", "\x1b[?1049h", "\x1b]0;x\x07", "\x1bc", "\x1b[3", "\x1b"] {
+        let _ = t.feed(b"\x18")
+        let _ = t.feed(b"plain")
+        assert !t.undrawn.is_empty()
+        let _ = t.feed(std.bytes.of_str(asks).view_of())
+        assert t.undrawn.is_empty()
+    }
+    let _ = t.feed(b"c")
+    assert t.undrawn.is_empty() && t.read(9).text.is_empty()
+    let long = sample()
+    let _ = long.feed(std.bytes.of_str("x".repeat(MAX_UNDRAWN)).view_of())
+    assert long.undrawn.len() == MAX_UNDRAWN
+    let _ = long.feed(b"y")
+    assert long.undrawn.is_empty() && long.read(1).text.ends_with("xy")
+}
+
+/// Numbers that are the same in each run.
+struct Dice { at: u64 }
+
+fn Dice.roll(mut d: Dice, sides: u64) -> u64 {
+    d.at = (d.at * 1103515245 + 12345) % 2147483648
+    d.at / 65536 % sides
+}
+
+fn pieces() -> Vec<str> {
+    [
+        "a",
+        "word ",
+        "\r\n",
+        "\n",
+        "\r",
+        "\t",
+        "\x08",
+        "\x07",
+        "é",
+        "€",
+        "😀",
+        "日本",
+        "e\u{301}",
+        "\x0e",
+        "\x0f",
+        "\x05",
+        "a line that is longer than the screen is wide",
+        "\x1b[m",
+        "\x1b[1;31m",
+        "\x1b[38;5:4;9m",
+        "\x1b[48;2;1;2;3m",
+        "\x1b[A",
+        "\x1b[2B",
+        "\x1b[C",
+        "\x1b[9D",
+        "\x1b[3;5H",
+        "\x1b[H",
+        "\x1b[K",
+        "\x1b[1K",
+        "\x18",
+        "\x1b",
+        "\x1b[",
+        "\x1b[1",
+        "\x1b[J",
+        "\x1b[2J",
+        "\x1b[3J",
+        "\x1b[L",
+        "\x1b[2M",
+        "\x1b[P",
+        "\x1b[3@",
+        "\x1b[X",
+        "\x1b[2b",
+        "\x1b[S",
+        "\x1b[T",
+        "\x1b[2;3r",
+        "\x1b[r",
+        "\x1b7",
+        "\x1b8",
+        "\x1b[s",
+        "\x1b[u",
+        "\x1bM",
+        "\x1bD",
+        "\x1bE",
+        "\x1bH",
+        "\x1b[3g",
+        "\x1b(0",
+        "\x1b(B",
+        "\x1b#8",
+        "\x1bc",
+        "\x1b[!p",
+        "\x1b=",
+        "\x1b>",
+        "\x1b[c",
+        "\x1b[>c",
+        "\x1b[5n",
+        "\x1b[6n",
+        "\x1b[18t",
+        "\x1b[14t",
+        "\x1b[16t",
+        "\x1b[?u",
+        "\x1b[>5u",
+        "\x1b[<u",
+        "\x1b[>4;2m",
+        "\x1b[>q",
+        "\x1b[2 q",
+        "\x1b[?2004$$p",
+        "\x1b[?1049h",
+        "\x1b[?1049l",
+        "\x1b[?2004h",
+        "\x1b[?2004l",
+        "\x1b[?1h",
+        "\x1b[?6h",
+        "\x1b[?6l",
+        "\x1b[?7l",
+        "\x1b[?7h",
+        "\x1b[4h",
+        "\x1b[4l",
+        "\x1b[20h",
+        "\x1b[?25l",
+        "\x1b[?1000h",
+        "\x1b[?1006h",
+        "\x1b[?1004h",
+        "\x1b[?2026h",
+        "\x1b[?2026l",
+        "\x1b[?2031h",
+        "\x1b[?2048h",
+        "\x1b[?69h",
+        "\x1b]0;one\x07",
+        "\x1b]2;two\x1b\\",
+        "\x1b]7;file:///tmp\x07",
+        "\x1b]10;?\x07",
+        "\x1b]11;?\x1b\\",
+        "\x1b]4;1;?\x07",
+        "\x1b]4;1;#010203\x07",
+        "\x1b]8;;http://x\x07",
+        "\x1b]8;;\x07",
+        "\x1b]133;A\x07",
+        "\x1b]52;c;?\x07",
+        "\x1b]7501;state=working\x07",
+        "\x1b]7501;state=idle\x07",
+        "\x1b]7577;x\x07",
+        "\x1bP$$qm\x1b\\",
+        "\x1bP+q544e\x1b\\",
+        "\x1b_Gi=1,a=q,s=1,v=1;AAAA\x1b\\",
+        "\u{9b}6n",
+    ]
+}
+
+/// So many of them, from the first, only draw.
+const DRAWING: u64 = 29
+
+priv fn exact(bytes: std.bytes.Bytes) -> str { std.enc.base64_str(bytes.view_of(), .Standard) }
+
+/// What a program and its viewers got at once.
+priv fn at_once(heard: Heard) -> str {
+    let out = "${heard.news.len()} ${exact(heard.replies)} ${exact(heard.shown)}"
+    for (end, body) in heard.reports { out.push(" $end ${exact(body)}") }
+    out
+}
+
+/// What the core asks without a look.
+priv fn known(t: Term) -> str {
+    let modes = "${t.pastes()} ${t.in_alt()} ${t.wheels()} ${t.drawing()} ${exact(t.focus(true))}"
+    "${std.json.encode(t.info)} ${t.seen} ${t.owes_size} ${t.said_folder ?? ""} $modes"
+}
+
+priv fn look(mut t: Term, how: u64) -> str {
+    match how {
+        0 => std.json.encode(t.read(5)),
+        1 => std.json.encode(t.text(1000)),
+        2 => exact(t.paint(1000) ?? std.bytes.Bytes.new()),
+        3 => "${t.text(0).text} ${t.lost(3)} ${exact(t.turn_wheel(true, 2))}",
+        4 => exact(t.encode(.Paste("a\nb"))),
+        _ => exact(t.encode(.Keys([vt.KeyEvent { key: .Up, mods: vt.KeyMods.none() }]))),
+    }
+}
+
+/// The way of a terminal that never lets output wait.
+priv fn feed_now(mut t: Term, output: [u8]) -> Heard {
+    let heard = Heard.new()
+    let at: u64 = 0
+    while at < output.len() || t.again > 0 {
+        if t.again > 0 { t.repeat(t.again) }
+        let taken = t.take(output[at..output.len()], t.seen, mut heard)
+        at += taken
+        t.seen += taken
+    }
+    heard
+}
+
+test "the list of terminals has no room for screens that are not there" {
+    assert std.mem.size_of<Term>() < std.mem.size_of<vt.Terminal>()
+}
+
+test "a terminal that is quiet gives the memory of its screen back until the next look" {
+    let t = sample()
+    let _ = t.feed(b"\x1b[?1049h\x1b[?1049l")
+    for i in 0..20000 {
+        let _ = t.feed(std.bytes.of_str("\x1b[3${i % 8}mline $i\r\n").view_of())
+    }
+    let all = t.text(20000)
+    let seen = exact(t.paint(20000) ?? std.bytes.Bytes.new())
+    let steps: u64 = 1
+    while t.rest(true) { steps += 1 }
+    assert t.awake() && steps > 2
+    assert t.screen is .Some(busy) && busy.view().allocated_cell_bytes() < 1048576
+    while t.rest(false) {}
+    let kept: u64 = 0
+    for one in t.packed { kept += one.data.len() }
+    assert !t.awake() && kept < 65536
+    assert t.screen is .Some(quiet) && quiet.view().allocated_cell_bytes() == 0
+    let _ = t.feed(b"few")
+    assert !t.rest(false) && !t.awake() && t.undrawn.len() == 3
+    assert t.text(20000).text == "${all.text}few" && t.awake()
+    let _ = t.feed(b"\x08\x08\x08\x1b[K")
+    assert exact(t.paint(20000) ?? std.bytes.Bytes.new()) == seen
+}
+
+test "random output means the same whether it waits for a look or not" {
+    let dice = Dice { at: 7 }
+    let pieces = pieces()
+    let (waited, rested): (u64, u64) = (0, 0)
+    for _ in 0..2000 {
+        let lazy = sample()
+        let now = sample()
+        let history = [HISTORY, 0, 4096][dice.roll(3)]
+        lazy.blank(history, bc.display.Display {})
+        now.blank(history, bc.display.Display {})
+        now.draw()
+        for _ in 0..dice.roll(10) + 2 {
+            let kinds = if dice.roll(3) > 0 { DRAWING } else { pieces.len() }
+            let output = std.bytes.Bytes.new()
+            for _ in 0..dice.roll(12) + 1 { output.push_str(pieces[dice.roll(kinds)]) }
+            if dice.roll(60) == 0 {
+                for i in 0..dice.roll(4) * 2000 { output.push_str("row $i\x07\r\n") }
+            }
+            let at: u64 = 0
+            while at < output.len() {
+                let to = std.num.min(at + 1 + dice.roll(output.len()), output.len())
+                let part = output.view_range(at, to)
+                assert at_once(lazy.feed(part)) == at_once(feed_now(mut now, part))
+                if !lazy.undrawn.is_empty() { waited += 1 }
+                assert known(lazy) == known(now)
+                at = to
+                if dice.roll(4) == 0 {
+                    let busy = dice.roll(3) == 0
+                    for _ in 0..dice.roll(4) {
+                        let _ = lazy.rest(busy)
+                    }
+                    if !lazy.packed.is_empty() { rested += 1 }
+                    assert known(lazy) == known(now)
+                }
+            }
+            if dice.roll(4) == 0 {
+                let (rows, cols) = ((dice.roll(6) + 1).to_u16(), (dice.roll(30) + 2).to_u16())
+                let light = bc.display.Display { bg: .Some("#ffffff") }
+                let display = if dice.roll(2) == 0 { light } else { bc.display.Display {} }
+                assert exact(lazy.fit(rows, cols, display, true))
+                    == exact(now.fit(rows, cols, display, true))
+            }
+            if dice.roll(3) == 0 {
+                let how = dice.roll(6)
+                assert look(mut lazy, how) == look(mut now, how)
+            }
+        }
+        for how in 0..6 {
+            while lazy.rest(false) {}
+            assert look(mut lazy, how) == look(mut now, how)
+        }
+    }
+    assert waited > 5000 && rested > 1000
+}
+
+test "a jump over empty rows draws what the line ends draw" {
+    let dice = Dice { at: 11 }
+    let pieces = pieces()
+    let jumps: u64 = 0
+    for _ in 0..2000 {
+        let from = vt.Terminal.new(12, 20)
+        for _ in 0..dice.roll(12) + 1 {
+            from.feed(std.bytes.of_str(pieces[dice.roll(pieces.len())]).view_of())
+            if dice.roll(2) == 0 { from.feed(b"\r\n\r\n") }
+        }
+        let drawn = from.format_vt(0)
+        let short = std.bytes.Bytes.new()
+        without_empty_rows(std.bytes.of_str(drawn).view_of(), mut short)
+        if short.len() < drawn.len() { jumps += 1 }
+        let (a, b) = (vt.Terminal.new(12, 20), vt.Terminal.new(12, 20))
+        a.feed(std.bytes.of_str(drawn).view_of())
+        b.feed(short.view_of())
+        assert a.format_vt(100) == b.format_vt(100)
+    }
+    assert jumps > 500
+}
+
+test "a paint draws the same whatever the viewer showed, in few bytes" {
+    let dice = Dice { at: 5 }
+    let pieces = pieces()
+    for _ in 0..1000 {
+        let t = sample()
+        let _ = t.fit(12, 20, bc.display.Display {}, true)
+        let (clean, used) = (vt.Terminal.new(12, 20), vt.Terminal.new(12, 20))
+        for _ in 0..dice.roll(12) + 1 {
+            let _ = t.feed(std.bytes.of_str(pieces[dice.roll(pieces.len())]).view_of())
+            used.feed(std.bytes.of_str(pieces[dice.roll(pieces.len())]).view_of())
+        }
+        let paint = t.paint(0) ?? std.bytes.Bytes.new()
+        paint.push_str("\x1b7")
+        clean.feed(paint.view_of())
+        used.feed(paint.view_of())
+        assert used.format_vt(0) == clean.format_vt(0)
+    }
+    let t = sample()
+    let _ = t.fit(40, 120, bc.display.Display {}, true)
+    let _ = t.feed(b"$ ")
+    let paint = t.paint(0) ?? std.bytes.Bytes.new()
+    assert paint.len() < 300
+}
+
+test "a repeated character is there as often as the program asks" {
+    let dice = Dice { at: 13 }
+    let pieces = pieces()
+    let counts: Vec<(str, u64)> = [
+        ("", 1),
+        ("0", 1),
+        ("2", 2),
+        ("00019", 19),
+        ("20", 20),
+        ("300", 300),
+        (";", 1),
+        ("3;", 3),
+        ("3;4", 0),
+        (";;", 0),
+        ("3:4", 0),
+        ("?3", 0),
+        ("3 ", 0),
+    ]
+    let letters = [
+        ("", "a"),
+        ("", "é"),
+        ("", "日"),
+        ("\x1b(0", "q"),
+        ("\x1b[4h", "b"),
+        ("\x1b[2;3r", "c"),
+        ("\x1b[?69h\x1b[2;9s", "d"),
+        ("\x1b[?7l", "e"),
+        ("\x1b[?1049h", "f"),
+    ]
+    for _ in 0..3000 {
+        let (t, whole) = (sample(), sample())
+        t.blank(HISTORY, bc.display.Display {})
+        whole.blank(HISTORY, bc.display.Display {})
+        let (output, copies) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+        for _ in 0..dice.roll(10) { output.push_str(pieces[dice.roll(DRAWING)]) }
+        let (mode, letter) = letters[dice.roll(letters.len())]
+        output.push_str("$mode$letter")
+        copies.push_bytes(output.view_of())
+        let (count, times) = counts[dice.roll(counts.len())]
+        output.push_str("\x1b[${count}b")
+        for _ in 0..times { copies.push_str(letter) }
+        let after = pieces[dice.roll(pieces.len())]
+        output.push_str(after)
+        copies.push_str(after)
+        let cut = dice.roll(output.len() + 1)
+        let _ = t.feed(output.view_range(0, cut))
+        let _ = t.feed(output.view_range(cut, output.len()))
+        let _ = whole.feed(copies.view_of())
+        assert "${exact(output)} ${look(mut t, 2)}" == "${exact(output)} ${look(mut whole, 2)}"
+    }
+}
+
+test "a character that is repeated without end takes many small steps" {
+    let t = sample()
+    t.info.cols = 200
+    t.info.rows = 50
+    t.blank(HISTORY, bc.display.Display {})
+    let output = std.bytes.of_str("a\x1b[65535b")
+    let heard = Heard.new()
+    let (at, steps): (u64, u64) = (0, 0)
+    while at < output.len() || t.repeats() {
+        at += t.part(output.view_range(at, output.len()), mut heard)
+        steps += 1
+    }
+    assert steps > 3 && t.text(1000).text.len() == 65536
+}
+
+test "a new core draws the same as the one before" {
+    let cases: Vec<([u8], [u8])> = [
+        (b"word\xff", b"x"),
+        (b"word\xc0", b"x"),
+        (b"word\xe0\x80", b"x"),
+        (b"word\xe2\x94", b"\x80"),
+        (b"\x1b(0lq", b"qk"),
+        (b"\x1b)0\x0elq", b"q\x0fq"),
+        (b"\x1b(0lq\x1b[?1049h\x1b(Bq", b"q"),
+        (b"\x1b(0lq\x1b[?1049h\x1b(Bq", b"q\x1b[?1049lq"),
+        (b"a\x1b[30b", b"\x1b[2b"),
+        (b"a\x1b\xe9_word", b"x"),
+        (b"a\x1b(\xe9\xf9", b"x"),
+    ]
+    for (said, after) in cases {
+        let (one, whole) = (sample(), sample())
+        one.blank(HISTORY, bc.display.Display {})
+        whole.blank(HISTORY, bc.display.Display {})
+        let _ = one.feed(said)
+        let _ = whole.feed(said)
+        assert one.text(100).text == whole.text(100).text
+        let next = sample()
+        next.info = one.info.clone()
+        next.seen = one.seen
+        let _ = next.replay(one.last_shot(), said, said.len())
+        let _ = next.feed(after)
+        let _ = whole.feed(after)
+        assert next.text(100).text == whole.text(100).text
+    }
+}
+
+test "an image in sixels reaches viewers and leaves the screen alone" {
+    let image = b"\x1bPq\"1;1;4000;4000#1~\x1b\\"
+    for cut in 0..=image.len() {
+        let t = sample()
+        let out = std.bytes.of_str("a")
+        out.push_bytes(image[0..cut])
+        let heard = t.feed(out.view_of())
+        let rest = std.bytes.Bytes.new()
+        rest.push_bytes(image[cut..image.len()])
+        rest.push_str("b")
+        let more = t.feed(rest.view_of())
+        heard.shown.push_bytes(more.shown.view_of())
+        assert t.text(100).text.trim_end() == "ab"
+        assert heard.shown.len() == image.len() + 2
+    }
+}
+
+test "an image moves the text as the emulator does it, however many rows it takes" {
+    let settings = [
+        "",
+        "\x1b[3;9r",
+        "\x1b[1;9r",
+        "\x1b[?1049h",
+        "\x1b[?1049h\x1b[3;9r",
+        "\x1b[?69h\x1b[3;12s",
+        "\x1b[?69h\x1b[3;12s\x1b[2;8r",
+        "\x1b[?6h\x1b[3;9r",
+    ]
+    for setting in settings {
+        for rows in [
+            "",
+            ",r=1",
+            ",r=2",
+            ",r=5,c=3",
+            ",r=10",
+            ",r=11,c=99",
+            ",r=12",
+            ",r=9999",
+            ",r=4,c=4,C=1",
+        ] {
+            for at in ["1;1", "5;5", "9;20", "10;13"] {
+                let image = "\x1b_Ga=T,f=24,s=1,v=1,i=1${rows};AAAA\x1b\\"
+                let before = "${setting}one\r\ntwo\r\nthree\r\nfour\x1b[8;4Hfive\x1b[${at}Hx"
+                let (own, plain) = (vt.Terminal.new(10, 20), vt.Terminal.new(10, 20))
+                own.feed_str(before)
+                feed_sequence(mut own, std.bytes.of_str(image).view_of())
+                own.feed_str("y")
+                plain.feed_str("${before}${image}y")
+                assert own.scrollback_len() == plain.scrollback_len()
+                for row in 0..plain.scrollback_len() {
+                    assert own.scrollback_row_text(row) == plain.scrollback_row_text(row)
+                }
+                for row in 0..plain.rows() { assert own.row_text(row) == plain.row_text(row) }
+                let (there, here) = (plain.cursor(), own.cursor())
+                assert (here.row, here.col, here.pending_wrap)
+                    == (there.row, there.col, there.pending_wrap)
+            }
+        }
+    }
+}

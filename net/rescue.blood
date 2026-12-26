@@ -1,0 +1,183 @@
+/// What the recovery key says counts from anybody who brings it, so it also reaches a core that takes nobody for a member.
+namespace bc.net
+
+/// Better `Recover` entries whose past is not all here. Only the holder of the recovery key can make one.
+const MAX_WAITING: u64 = 4
+
+/// Without a new part for this long, the copy goes. Another peer can bring it again.
+const PAST_TIME: u64 = 60 * SECOND
+
+/// The first time that others are asked for what a peer keeps back.
+const ASK_OTHERS: u64 = 5 * SECOND
+
+const TOO_LONG: str = "recovery_too_long"
+
+struct Pending { copy: bc.space.Waiting, at: u64 }
+
+/// Every entry of the space, for whoever looks for the one where things went wrong.
+pub fn Node.history(n: Node) -> Vec<bc.space.Line> {
+    if n.logs[0].log.is_empty() { [] } else { n.logs[0].log[0].history() }
+}
+
+/// The space without the entries `undo`, all that came after them, and the keys `out`. Writes nothing.
+pub fn Node.preview(
+    n: Node,
+    undo: Vec<[u8; 32]>,
+    out: Vec<bc.key.Key>,
+) -> bc.space.Plan needs { bc.native.Quic } fails { bc.space.Refusal } {
+    n.ready()?
+    n.logs[0].log[0].plan(n.logs[0].log[0].before(undo)?, out)?
+}
+
+/// The plan that starts from the entries `base`, as an earlier preview named them.
+pub fn Node.planned(
+    n: Node,
+    base: [[u8; 32]],
+    out: [bc.key.Key],
+) -> bc.space.Plan needs { bc.native.Quic } fails { bc.space.Refusal } {
+    n.ready()?
+    n.logs[0].log[0].plan(base, out)?
+}
+
+/// `signature` is of `plan.sign`. The one who has the key need not be a member; the node must then stay open until the
+/// others heard it.
+pub fn Node.recover(
+    mut n: Node,
+    plan: bc.space.Plan,
+    signature: bc.key.Signature,
+    now: u64,
+) needs { std.sys.Fs, bc.native.Quic } fails { bc.space.Refusal } {
+    n.ready()?
+    let next = n.logs[0].log[0].recovered(plan, signature)?
+    n.can_save()?
+    n.invites.forget_spent()
+    try {
+        n.store.keep_invites(n.invites)?
+        n.store.keep_log(n.logs[0].file(true), next, n.seed)?
+    } catch { e => fail disk(e) }
+    n.replace(0, move next, now)
+    n.bears = n.logs[0].member(n.me) is .None
+    n.next_visit = now
+    n.review(now)
+}
+
+/// True when `raw` is a better `Recover` or a part of its past, so nothing else has to look at it. The log of now stays
+/// until everything is there.
+fn Node.rescue(mut n: Node, h: u64, raw: [u8], now: u64) -> bool needs { bc.native.Quic } {
+    if n.logs[h].log.is_empty() { return false }
+    let id = bc.key.hash(raw)
+    let waiting = std.mem.replace(mut n.logs[h].waiting, [])
+    let used = waiting.any(|w| w.copy.rank.id == id)
+    for i in 0..waiting.len() {
+        if !waiting[i].copy.wants(id) { continue }
+        used = true
+        if waiting[i].copy.take(n.logs[h].log[0], raw) { waiting[i].at = now }
+    }
+    if !used && n.logs[h].log[0].await_past(raw) is .Some(copy) {
+        used = true
+        if waiting.len() >= MAX_WAITING {
+            let oldest = 0
+            for i in 1..waiting.len() { if waiting[i].at < waiting[oldest].at { oldest = i } }
+            waiting.swap_remove(oldest) ?? waiting[0].clone()
+        }
+        waiting.push(Pending { copy, at: now })
+        n.next_visit = std.num.min(n.next_visit, now + ASK_OTHERS)
+    }
+    let dead = bc.space.UNBROKEN
+    let best: Vec<bc.space.Log> = []
+    for w in waiting {
+        if !w.copy.is_whole() && !w.copy.is_lost() || best.len() > 0 && best[0].rank() > w.copy.rank {
+            continue
+        }
+        if !w.copy.is_lost() && w.copy.build(n.logs[h].log[0]) is .Some(log) {
+            best = [log]
+        } else if w.copy.rank > dead { dead = w.copy.rank }
+    }
+    waiting.retain(|w| !w.copy.is_whole() && !w.copy.is_lost())
+    n.logs[h].waiting = waiting
+    if best.len() > 0 { n.replace(h, best[0].clone(), now) }
+    n.outgrow(h, dead, now)
+    used
+}
+
+/// `rank` is a `Recover` that never becomes a log here. The own space has one limit everywhere, and the one who signs meets
+/// it first, so there the log of now stays.
+fn Node.outgrow(mut n: Node, h: u64, rank: bc.space.Rank, now: u64) {
+    if h == 0 || rank <= n.logs[h].rank() || rank <= n.logs[h].passed { return }
+    n.logs[h].passed = rank
+    n.unsaved_passed = true
+    n.news.push(outgrown(n.logs[h].id))
+    n.refresh()
+    n.checked = 0
+    n.save_soon(now)
+}
+
+fn outgrown(space: [u8; 32]) -> News {
+    let most = bc.space.LINKED_LIMITS
+    .Outgrown {
+        space,
+        why: bc.space.refuse(
+            TOO_LONG,
+            "this linked space was recovered with more than ${most.ordinary} entries or ${most.removals} removals, so nobody from it has access here; ask its owner to recover it from an older point, or to make a new space and link that one",
+        ),
+    }
+}
+
+/// Puts a log that goes on from a better `Recover` in the place of the one here. The peers get it again from the start,
+/// because what they have by now may be gone from it.
+priv fn Node.replace(
+    mut n: Node,
+    h: u64,
+    move log: bc.space.Log,
+    now: u64,
+) needs { bc.native.Quic } {
+    let known = if h == 0 { n.joining is .None } else { n.synced(h) > 0 }
+    let before = n.logs[h].log[0].state()
+    let rank = log.rank()
+    if known {
+        n.news.push(
+            .Recovered { space: log.id, round: rank.round, change: before.change(log.state()) },
+        )
+    }
+    n.logs[h].waiting.retain(|w| w.copy.rank > rank)
+    n.logs[h].log = [move log]
+    n.logs[h].stale = true
+    n.logs[h].unsaved = true
+    if h == 0 {
+        n.invites.forget_spent()
+        n.unsaved_invites = true
+        n.leaving = false
+        n.out = .None
+        n.next_visit = now
+    }
+    n.refresh()
+    for i in 0..n.peers.len() {
+        if n.peers[i].gone { continue }
+        if n.peers[i].space == n.logs[h].id { n.peers[i].trial = [] }
+        if h == 0 { n.peers[i].until = .None }
+        n.peers[i].level_with.clear(h)
+        let owed: Vec<Owed> = []
+        for k in n.peers[i].paid..n.peers[i].owed.len() {
+            if !n.peers[i].owed[k].is_of(h) { owed.push(n.peers[i].owed[k]) }
+        }
+        n.peers[i].owed = owed
+        n.peers[i].paid = 0
+        if n.peers[i].told.get(h) { n.peers[i].owed.push(.Heads { held: h }) }
+        n.owe_log(i, h)
+    }
+    n.checked = 0
+    n.save_soon(now)
+}
+
+fn Owed.is_of(o: Owed, h: u64) -> bool {
+    match o {
+        .Heads { held } => held == h,
+        .Entry { held, .. } => held == h,
+        .Done { held } => held == h,
+        .Place { .. } => false,
+    }
+}
+
+fn Node.forget_waiting(mut n: Node, now: u64) {
+    for h in mut n.logs { h.waiting.retain(|w| now < w.at + PAST_TIME) }
+}

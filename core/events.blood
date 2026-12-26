@@ -1,0 +1,362 @@
+namespace bc.core
+
+const HEARTBEAT_NS: u64 = 15000 * MS
+
+/// Past this much unread news, a subscriber gets the records as they are instead of what happened.
+const MAX_NEWS: u64 = 262144
+
+/// Without any part it wants everything. Each part that is there narrows: documents alone leave out all
+/// terminals, and terminals alone all documents.
+struct Filter {
+    /// The name of a machine, or empty for this one.
+    on: Option<str> = .None,
+    /// An address.
+    term: Option<str>,
+    parent: Option<str>,
+    labels: std.Map<str, str>,
+    /// Names; one that ends in `*` is the start of a name.
+    docs: Vec<str>,
+}
+
+struct Sub {
+    pipe: Pipe,
+    filter: Filter,
+    /// When it hears a sign of life, unless something happens first.
+    beat_at: u64,
+    /// It lost news, and gets no more until it has read what is left and then a new snapshot.
+    missed: bool,
+    /// Wants the whole record with every event.
+    records: bool = false,
+    /// Another core: it hears only of what is here.
+    near: bool = false,
+    /// It gets terminals only: documents need more than the right to see.
+    member: bool = false,
+}
+
+@derive(std.Json)
+struct DocNews { name: str, version: u64 }
+
+fn Filter.by_terminal(f: Filter) -> bool {
+    f.term is .Some(_) || f.parent is .Some(_) || f.labels.len() > 0
+}
+
+/// `machine` is empty for this one.
+fn Filter.wants_machine(f: Filter, machine: str) -> bool { (f.on ?? machine) == machine }
+
+fn Filter.wants_doc(f: Filter, name: str) -> bool {
+    for d in f.docs {
+        if d == name || d.ends_with("*") && name.starts_with(d[0..d.len() - 1]) { return true }
+    }
+    f.docs.is_empty() && !f.by_terminal()
+}
+
+fn Filter.wants_network(f: Filter) -> bool {
+    f.docs.is_empty() && !f.by_terminal() && f.wants_machine("")
+}
+
+fn Filter.wants(f: Filter, info: bc.api.Terminal) -> bool {
+    if !f.docs.is_empty() && !f.by_terminal() { return false }
+    if f.on is .Some(_) && !f.wants_machine(machine_of(info.address)) { return false }
+    if f.term is .Some(only) && only != info.address { return false }
+    if f.parent is .Some(p) && info.parent != .Some(p.clone()) { return false }
+    if !has_labels(info, f.labels) { return false }
+    true
+}
+
+/// The machine in an address, empty for this one.
+priv fn machine_of(address: str) -> str {
+    let cut = std.text.split_once(address, "/") catch { std.NotFound { .. } => return "" }
+    cut.before.clone()
+}
+
+/// Which machine alone to follow. What it lets this core see is already less than all when the right there is small.
+priv fn followed_machine(c: Core, a: bc.ask.Subscribe) -> Option<str> fails { bc.api.Refusal } {
+    let .Some(name) = a.on else { return .None }
+    if is_here(c, name) { return .Some("") }
+    let m = dialed_machine(c, name)?
+    passable(c, m, "events.subscribe")?
+    if c.links.machines[m].known.member is .Some(_) && !a.docs.is_empty() {
+        fail bc.api.refuse(
+            "denied",
+            "${name} is a member of a space, and its documents have no events here",
+        )
+    }
+    .Some(c.links.machines[m].known.name.clone())
+}
+
+priv fn subscribe(
+    mut c: Core,
+    i: u64,
+    a: bc.ask.Subscribe,
+) -> str needs { std.sys.Clock, std.sys.Fs } fails { bc.api.Refusal } {
+    let near = c.clients[i].side != .Local
+    let member = c.clients[i].side.member() is .Some(_)
+    if member && !a.docs.is_empty() {
+        fail bc.api.refuse("denied", "a member of a space gets no events of documents")
+    }
+    check_subs(c, i)?
+    let on = followed_machine(c, a)?
+    let term: Option<str> = if a.terminal is .Some(want) {
+        .Some(address_of(c, on_machine(on, want), near)?)
+    } else { .None }
+    let parent: Option<str> = if a.children_of is .Some(want) {
+        .Some(address_of(c, on_machine(on, want), near)?)
+    } else { .None }
+    let filter = Filter { on, term, parent, labels: a.labels.clone(), docs: a.docs.clone() }
+    for t in 0..c.terms.len() { if filter.wants(c.terms[t].info) { look_again(mut c, t) } }
+    let list = snapshot(c, filter, near)
+    let news = if near { news_for_parents(c) } else { "" }
+    let channel = open_channel(mut c, i)?
+    c.subs.push(
+        Sub {
+            pipe: Pipe.new(c.clients[i].id, channel),
+            filter,
+            beat_at: std.sys.Clock.now() + c.beat_ns,
+            missed: false,
+            records: a.records,
+            member,
+            near,
+        },
+    )
+    "{\"channel\":${if channel == 0 { "null" } else { "$channel" }},\"seq\":${c.seq},\"terminals\":${list}${news}}"
+}
+
+/// With a machine named apart, `t3` is the one there, as for the other commands.
+priv fn on_machine(on: Option<str>, want: str) -> str {
+    let .Some(machine) = on else { return want.clone() }
+    if machine.is_empty() || want.starts_with("$machine/") { return want.clone() }
+    "$machine/$want"
+}
+
+/// The address of a terminal here or on a machine that is or was connected.
+priv fn address_of(c: Core, want: str, near: bool) -> str fails { bc.api.Refusal } {
+    let cut = std.text.split_once(want, "/") catch {
+        std.NotFound { .. } => return c.terms[named(c, want)?].info.address.clone(),
+    }
+    if near || c.links.at(cut.before) is .None {
+        return c.terms[named(c, want)?].info.address.clone()
+    }
+    let m = known_machine(c, cut.before)?
+    let address = "${c.links.machines[m].known.name}/${cut.after}"
+    for t in c.links.machines[m].terms { if t.address == address { return address.clone() } }
+    for t in c.links.machines[m].terms {
+        if t.live() && t.name is .Some(name) && name == cut.after { return t.address.clone() }
+    }
+    fail bc.api.refuse("not_found", "no terminal ${bc.api.clip(bc.api.clean(want), MAX_NAME)}")
+}
+
+priv fn snapshot(c: Core, filter: Filter, near: bool) -> str {
+    let list: Vec<bc.api.Terminal> = []
+    for t in c.terms { if filter.wants(t.info) { list.push(t.info.clone()) } }
+    if !near {
+        for m in 0..c.links.machines.len() {
+            for t in c.links.machines[m].terms { if filter.wants(t) { list.push(t.clone()) } }
+        }
+    }
+    std.json.encode(list)
+}
+
+/// A member with `Term.news` of all terminals here. It is for other cores alone.
+priv fn news_for_parents(c: Core) -> str {
+    let news = std.Map<str, u64>.new()
+    for t in c.terms { if t.news > 0 { news.insert(t.info.address.clone(), t.news) } }
+    ",\"news\":${std.json.encode(news)}"
+}
+
+priv fn note(method: str, params: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"method\":\"${method}\",\"params\":${params}}\n"
+}
+
+/// Tells subscribers what happened to terminal `t`; `data` is JSON.
+priv fn emit(mut c: Core, t: u64, kind: str, data: str) needs { std.sys.Clock } {
+    if !listened(c) {
+        c.seq += 1
+        return
+    }
+    let info = c.terms[t].info.clone()
+    publish(mut c, kind, data, info, info, false)
+}
+
+/// Whether an event would reach anyone, which is worth knowing before a large record is copied for it.
+priv fn listened(c: Core) -> bool {
+    for s in c.subs { if !s.missed { return true } }
+    false
+}
+
+/// As `emit`, for a change to what filters look at. Who knew the terminal by `was` hears of it for the last
+/// time, and who gets to know it by this gets the record too.
+priv fn emit_change(
+    mut c: Core,
+    t: u64,
+    kind: str,
+    data: str,
+    was: bc.api.Terminal,
+) needs { std.sys.Clock } {
+    let info = c.terms[t].info.clone()
+    publish(mut c, kind, data, was, info, false)
+}
+
+/// `data` is an object, or null for a foreground that is gone.
+fn with_record(data: str, record: str) -> str {
+    let fields = if data == "null" || data == "{}" { "{" } else { "${data[0..data.len() - 1]}," }
+    "${fields}\"record\":${record}}"
+}
+
+priv fn publish(
+    mut c: Core,
+    kind: str,
+    data: str,
+    was: bc.api.Terminal,
+    now: bc.api.Terminal,
+    far: bool,
+) needs { std.sys.Clock } {
+    c.seq += 1
+    if !listened(c) { return }
+    let event = "{\"seq\":${c.seq},\"type\":\"${kind}\",\"terminal\":\"${now.address}\",\"data\":"
+    let joined = ""
+    let news = if number(now.address) is .Some(id) && find(c, id) is .Some(i) {
+        ",\"news\":${c.terms[i].news}"
+    } else { "" }
+    let beat_at = std.sys.Clock.now() + c.beat_ns
+    for n in 0..c.subs.len() {
+        if c.subs[n].missed || far && c.subs[n].near { continue }
+        let knew = c.subs[n].filter.wants(was)
+        if !knew && !c.subs[n].filter.wants(now) { continue }
+        let whole = !knew || c.subs[n].records && kind != "created"
+        if whole && joined.is_empty() { joined = with_record(data, std.json.encode(now)) }
+        let told = if whole { joined } else { data }
+        let counted = if c.subs[n].near { news } else { "" }
+        c.subs[n].hear(note("event", "${event}${told}${counted}}"), beat_at)
+    }
+}
+
+/// Tells who wants it that a document has a new version. Its value may be large, so they read it when they
+/// need it. `machine` is empty for a document of this core.
+priv fn publish_doc(mut c: Core, machine: str, news: DocNews, far: bool) needs { std.sys.Clock } {
+    c.seq += 1
+    let place = if machine.is_empty() { "" } else { "\"machine\":${std.json.encode(machine)}," }
+    let line = note(
+        "event",
+        "{\"seq\":${c.seq},\"type\":\"doc\",${place}\"data\":${std.json.encode(news)}}",
+    )
+    let beat_at = std.sys.Clock.now() + c.beat_ns
+    for n in 0..c.subs.len() {
+        if !c.subs[n].missed && !(far && c.subs[n].near) && !c.subs[n].member
+            && c.subs[n].filter.wants_machine(machine) && c.subs[n].filter.wants_doc(news.name) {
+            c.subs[n].hear(line, beat_at)
+        }
+    }
+}
+
+/// Who follows this machine alone goes on under its new name, from a new snapshot.
+priv fn follow_renamed(mut c: Core, old: str, new: str) {
+    for n in 0..c.subs.len() {
+        if c.subs[n].filter.on != .Some(old.clone()) { continue }
+        c.subs[n].filter.on = .Some(new.clone())
+        c.subs[n].missed = true
+    }
+}
+
+/// News of a machine was lost. No snapshot of terminals tells what changed in its documents, so who follows
+/// documents is told to read them again.
+priv fn documents_missed(mut c: Core, machine: str) {
+    for n in 0..c.subs.len() {
+        let documents = !c.subs[n].filter.docs.is_empty() || !c.subs[n].filter.by_terminal()
+        if documents && c.subs[n].filter.wants_machine(machine) && !c.subs[n].near
+            && !c.subs[n].member { c.subs[n].missed = true }
+    }
+}
+
+fn Sub.hear(mut s: Sub, line: str, beat_at: u64) {
+    s.pipe.add(std.bytes.of_str(line).view_of())
+    s.beat_at = beat_at
+    if s.pipe.left() > MAX_NEWS { s.skip() }
+}
+
+/// Forgets all but the rest of a line that is partly sent.
+fn Sub.skip(mut s: Sub) {
+    let from = s.pipe.sent
+    let cut = from > 0 && s.pipe.out.byte(from - 1) != '\n'
+    let rest = if cut {
+        s.pipe.out.view_range(
+            from,
+            std.bytes.find_byte(s.pipe.out.view_of(), from, s.pipe.out.len(), '\n') + 1,
+        ).to_vec()
+    } else { [] }
+    s.pipe.drop()
+    s.pipe.add(rest)
+    s.missed = true
+}
+
+/// Tells what a program's output changed in its record.
+priv fn emit_news(mut c: Core, t: u64, news: [bc.term.News]) needs { std.sys.Clock } {
+    for one in news {
+        match one {
+            .Title(title) => emit(mut c, t, "title", "{\"title\":${std.json.encode(title)}}"),
+            .Status(status, word, moved) => {
+                if moved { note_rest(mut c, t, word) }
+                if moved { c.terms[t].info.status_ms = .Some(wall_ms()) }
+                if moved && c.terms[t].stuck() { tell_parent(mut c, t) }
+                emit(
+                    mut c,
+                    t,
+                    "status",
+                    if listened(c) { status_data(c.terms[t].info, status) } else { "{}" },
+                )
+            },
+            .Turn(turn, state) => {
+                if !c.terms[t].spoke { tell_parent(mut c, t) }
+                c.terms[t].spoke = false
+                emit(mut c, t, "turn", "{\"turn\":${turn},\"state\":\"${state}\"}")
+            },
+            .Task(alone) => {
+                if alone {
+                    if !c.terms[t].spoke { tell_parent(mut c, t) }
+                    c.terms[t].spoke = false
+                }
+                emit(mut c, t, "task", "{\"task\":\"${bc.term.TASK_DONE}\"}")
+            },
+        }
+    }
+}
+
+priv fn status_data(info: bc.api.Terminal, status: Option<bc.api.Report>) -> str {
+    "{\"status\":${std.json.encode(status)},\"records\":${std.json.encode(info.records)},\"reported\":${info.reported},\"status_ms\":${std.json.encode(info.status_ms)}}"
+}
+
+priv fn beat_due(
+    mut c: Core,
+    now: u64,
+) needs { std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    if c.subs.all({ s => s.beat_at > now }) { return }
+    let Outlives { keeps_running_after_logout, logout_linger_user } = outlives(mut c)
+    let beat = note(
+        "heartbeat",
+        std.json.encode(Beat { seq: c.seq, keeps_running_after_logout, logout_linger_user }),
+    )
+    for n in 0..c.subs.len() {
+        if c.subs[n].beat_at > now { continue }
+        c.subs[n].beat_at = now + c.beat_ns
+        if c.subs[n].pipe.left() > 0 || c.subs[n].missed { continue }
+        c.subs[n].pipe.add(std.bytes.of_str(beat).view_of())
+    }
+}
+
+priv fn serve_sub(mut c: Core, n: u64, i: u64) -> bool {
+    if c.subs[n].missed && c.subs[n].pipe.left() == 0 && c.subs[n].pipe.ready(c.clients[i]) {
+        let line = note(
+            "missed",
+            "{\"seq\":${c.seq},\"terminals\":${snapshot(c, c.subs[n].filter, c.subs[n].near)}${if c.subs[n].near { news_for_parents(c) } else { "" }}}",
+        )
+        c.subs[n].pipe.add(std.bytes.of_str(line).view_of())
+        c.subs[n].missed = false
+    }
+    c.subs[n].pipe.give(mut c.clients[i])
+}
+
+priv fn has_labels(t: bc.api.Terminal, want: std.Map<str, str>) -> bool {
+    for (k, v) in want.entries() {
+        if (t.labels.get(k) catch { std.NotFound { .. } => return false }) != v { return false }
+    }
+    true
+}

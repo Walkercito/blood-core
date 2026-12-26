@@ -1,0 +1,994 @@
+namespace bc.term
+
+/// Titles and status fields are for a list or a tab; a longer one is cut, so records stay small.
+const MAX_FIELD: u64 = 1024
+
+/// Half of the most that ten weighted parts of a color give.
+const LIGHT: u64 = 128000
+
+/// The most output that waits for a screen.
+const MAX_UNDRAWN: u64 = 40960
+
+/// The state of a program whose last report may be lost, until it makes the next one.
+pub const UNKNOWN: str = "unknown"
+
+pub struct Term {
+    id: u32,
+    info: bc.api.Terminal,
+    /// `.None` until somebody looks and once finished: an emulator costs megabytes, and its record alone 4 KB.
+    screen: Option<std.Box<vt.Terminal>>,
+    /// It gets its screen when somebody looks, with this many bytes of history.
+    priv unmade: bool,
+    priv history: Option<u64>,
+    /// Output that `screen` gets when somebody looks: as text it takes a small part of the memory.
+    undrawn: std.bytes.Bytes,
+    /// How much of `undrawn` is no output but what an earlier core drew, which comes first.
+    priv painted: u64,
+    /// Whether its program took pastes then.
+    priv took_pastes: bool,
+    /// Whether what only draws costs no more than one row of its screen for each byte.
+    priv light: bool,
+    /// How often its last character has still to be written again.
+    priv again: u64,
+    /// Output that has still to be drawn, because others had their turn.
+    coming: std.bytes.Bytes,
+    /// It is not yet as the core before this one had it, which is so once it got the output before this place.
+    whole: Option<u64>,
+    /// How and when its program ended, while the last of its output is still to be drawn.
+    ended: Option<(bc.holder.Exited, u64)>,
+    /// Whether the holder was asked to read no more of its output for now.
+    held: bool,
+    /// The meaning of the output before this place is in the record already.
+    known: u64,
+    /// What the output before this place asked is not for this core to answer.
+    asked: u64,
+    /// The cells of `screen` while nobody looks.
+    packed: Vec<Packed>,
+    /// It was used since its last rest, or since the next one got its time.
+    stirred: bool,
+    /// Whether the screens of others leave its output no room for now.
+    crowded: bool,
+    /// When it gets little memory, if it is quiet by then.
+    rest_at: Option<u64>,
+    /// What a finished one showed, until that is on disk.
+    last: Option<Text>,
+    /// What programs learn about colors and pixels. It outlives the viewer that brought it.
+    display: bc.display.Display,
+    /// What its programs asked to have started again. Private: no answer and no event may show it.
+    resume: Option<bc.resume.Resume>,
+    /// What finds all that its program starts, from the start until its end is known.
+    scope: Option<str>,
+    /// What its run put over the environment of the core, for each later program. It can hold secrets: only memory has
+    /// it, and no answer and no event may show it.
+    env: std.Map<str, str>,
+    /// How much of its output its screen got.
+    seen: u64,
+    /// The holder no longer had the first of its output when this core met it.
+    cut: bool,
+    /// The text of an earlier program stood above, which only the core that saw it has.
+    follows: bool,
+    /// What the emulator had counted as dropped when the program itself last emptied the history.
+    priv emptied_at: u64,
+    /// How much of it the record on disk knows about.
+    saved: u64,
+    /// Input sent to the holder that the program has not taken.
+    unread: u64,
+    /// What a template says to it once it is ready.
+    first: Option<bc.core.First>,
+    /// When it printed something last, or 0.
+    heard_at: u64,
+    /// When its program started, or 0 if that is long ago.
+    born_at: u64,
+    /// What is to be typed, in order.
+    queue: Vec<bc.core.Typing>,
+    /// It is scrolled for a read: until that ends, nothing is typed and viewers see nothing new.
+    reader: Option<bc.stitch.Reader>,
+    /// What the last such read found, until the program prints again.
+    capture: Option<bc.stitch.Capture>,
+    /// Nothing else is typed until then.
+    typed_until: u64,
+    person: Person,
+    /// Its parent does not know yet what became of it.
+    unheard: bool,
+    /// How often it had something to tell a parent on another machine, whose core compares this.
+    news: u64,
+    /// It sent its parent a message in this turn, so the end of the turn is no news.
+    spoke: bool,
+    /// The turn in which someone sent it a message while it worked, and who, or empty. A wait of its own ends for that.
+    mail: Option<(u64, str)>,
+    /// Who sent it a message that started no turn, and the turn then. A wait of theirs is for the next one.
+    owed: Vec<(str, u64)>,
+    /// When to look for the program in the foreground.
+    look_at: Option<u64>,
+    looked_at: u64,
+    /// Where the program in the foreground was seen last.
+    folder: Option<str>,
+    /// The program that reported the status. A status that another one left behind makes no agent of it.
+    reporter: Option<bc.core.Reporter>,
+    /// The program that had the terminal at the last look. Output is read late, so a status counts only for a program that
+    /// was there before it and still is.
+    front: Option<bc.core.Reporter>,
+    /// What the program said about its folder, unchecked.
+    said_folder: Option<str>,
+    /// When a terminal without a program gets its new shell.
+    revive_at: Option<u64>,
+    /// When a run gives up on a holder that does not say whether its program started.
+    start_by: Option<u64>,
+    /// Programs lost one after the other, none of which lived long, and when the last one started.
+    losses: u64,
+    started_ms: u64,
+    /// When the parent of this finished terminal knew of its end, or 0.
+    heard_ms: u64,
+    /// The number of the save that has its end, or until then the wish for it.
+    recorded: u64,
+    /// Someone asked for its end, so it gets no other program.
+    killed: bool,
+    /// Nobody who waited for its end was given its output.
+    untold: bool,
+    /// When it goes although nobody asked.
+    rm_at: Option<u64>,
+    priv events: Vec<vt.Event>,
+    priv scan: bc.scan.Scanner,
+    images: bc.images.Images,
+    /// Someone chose its size, so a viewer that comes back does not.
+    sized: bool,
+    size_reports: SizeReports,
+    /// The program asked for its size while nobody could tell.
+    owes_size: bool,
+}
+
+/// Who tells a program its size in its input, when it asked for that.
+@derive(Copy, Eq)
+pub enum SizeReports {
+    Core,
+    /// The terminal of a viewer that does not know that the core can.
+    Viewer,
+    /// The next viewer decides.
+    Nobody,
+}
+
+/// What one piece of output meant.
+pub struct Heard {
+    /// Answers the program waits for.
+    replies: std.bytes.Bytes,
+    /// Questions about images, which only viewers can answer, each with the length of `replies` when it came.
+    images: Vec<(u64, bc.images.Key)>,
+    /// The output as viewers get it, without the questions answered here.
+    shown: std.bytes.Bytes,
+    news: Vec<News>,
+    /// Reports on how to start a program again, each with how much was printed when it ended.
+    reports: Vec<(u64, std.bytes.Bytes)>,
+}
+
+/// After this time a program has started, even if it never stops to print.
+const STARTUP_NS: u64 = 10000000000
+
+/// Under what a lost program left, so that nobody takes it for something that still runs.
+const ABOVE: str = "-- the program above ended; this is a new shell --"
+const AGAIN: str = "-- the program above ended; starting it again --"
+
+/// A fact in the record that changed.
+pub enum News {
+    Title(str),
+    /// The program's own status, the word for the whole of it at that moment, and whether that word is new.
+    Status(Option<bc.api.Report>, Option<str>, bool),
+    /// The number of the turn that ended, and the state that ended it.
+    Turn(u64, str),
+    /// The first message of a template is dealt with. `true` if no other news of the same moment says so.
+    Task(bool),
+}
+
+pub fn address(id: u32) -> str { "t${id}" }
+
+pub fn Term.new(id: u32, move info: bc.api.Terminal, seen: u64) -> Term {
+    let unmade = info.state == "live"
+    Term {
+        id,
+        info,
+        screen: .None,
+        unmade,
+        history: .None,
+        undrawn: std.bytes.Bytes.new(),
+        painted: 0,
+        took_pastes: false,
+        light: true,
+        again: 0,
+        coming: std.bytes.Bytes.new(),
+        whole: .None,
+        ended: .None,
+        held: false,
+        known: 0,
+        asked: 0,
+        packed: [],
+        stirred: false,
+        crowded: false,
+        rest_at: .None,
+        last: .None,
+        display: bc.display.Display {},
+        resume: .None,
+        scope: .None,
+        env: std.Map<str, str>.new(),
+        seen,
+        cut: false,
+        follows: false,
+        emptied_at: 0,
+        saved: seen,
+        unread: 0,
+        first: .None,
+        heard_at: 0,
+        born_at: 0,
+        queue: [],
+        reader: .None,
+        capture: .None,
+        typed_until: 0,
+        person: Person.new(),
+        unheard: false,
+        news: 0,
+        spoke: false,
+        mail: .None,
+        owed: [],
+        look_at: .None,
+        looked_at: 0,
+        folder: .None,
+        reporter: .None,
+        front: .None,
+        said_folder: .None,
+        revive_at: .None,
+        start_by: .None,
+        losses: 0,
+        started_ms: 0,
+        heard_ms: 0,
+        recorded: 0,
+        killed: false,
+        untold: true,
+        rm_at: .None,
+        events: [],
+        scan: bc.scan.Scanner.new(),
+        images: bc.images.Images.new(),
+        sized: false,
+        size_reports: .Nobody,
+        owes_size: false,
+    }
+}
+
+/// Gives it an empty screen that keeps `history` bytes of what leaves it. A finished one has no screen.
+pub fn Term.blank(mut t: Term, history: u64, display: bc.display.Display) {
+    if !t.live() { return }
+    t.screen = .None
+    t.unmade = true
+    t.history = .Some(history)
+    t.undrawn = std.bytes.Bytes.new()
+    t.painted = 0
+    t.packed = []
+    t.display = display.clone()
+    t.light = history > 0
+    t.drop_coming()
+    t.emptied_at = 0
+    t.owes_size = false
+}
+
+/// Makes it ready for another program, or for the same one `again`, below what the last one `left`.
+pub fn Term.renew(mut t: Term, history: u64, left: str, again: bool) {
+    t.info.title = ""
+    t.info.reported = false
+    t.reporter = .None
+    t.front = .None
+    t.info.screen = "exact"
+    t.cut = false
+    t.follows = !left.is_empty()
+    t.scan = bc.scan.Scanner.new()
+    t.images = bc.images.Images.new()
+    t.person = Person.new()
+    t.seen = 0
+    t.known = 0
+    t.asked = 0
+    t.saved = 0
+    t.unread = 0
+    t.spoke = false
+    t.said_folder = .None
+    t.reader = .None
+    t.capture = .None
+    t.blank(history, t.display.clone())
+    if left.is_empty() { return }
+    t.draw()
+    let .Some(held) = t.screen.take() else { return }
+    let screen = held.take()
+    let lines = std.text.lines(left)
+    if lines[lines.len() - 1] == ABOVE || lines[lines.len() - 1] == AGAIN {
+        lines.truncate(lines.len() - 1)
+    }
+    for line in lines { screen.feed(std.bytes.of_str("${line}\r\n").view_of()) }
+    screen.feed(
+        std.bytes.of_str("\x1b[2m${if again { AGAIN } else { ABOVE }}\x1b[0m\r\n").view_of(),
+    )
+    held.set(screen)
+    t.screen = .Some(held)
+}
+
+/// Whether it takes a text with line ends as one paste. Without that, each line end is the Enter key.
+pub fn Term.pastes(t: Term) -> bool {
+    if t.painted > 0 { return t.took_pastes }
+    t.screen is .Some(s) && s.view().modes().bracketed_paste
+}
+
+pub fn Term.live(t: Term) -> bool { t.info.state == "live" }
+
+/// Whether it has a program, or one is starting. A kept terminal can be live without.
+pub fn Term.up(t: Term) -> bool { t.live() && t.revive_at is .None }
+
+/// A program that never reports a status is working until it ends.
+pub fn Term.working(t: Term) -> bool {
+    t.up() && busy(t.info)
+}
+
+/// When its first output has settled, which is `settle_ns` after the last of it. One that never stops to print
+/// has started too, some time.
+pub fn Term.settles_at(t: Term, settle_ns: u64) -> u64 {
+    std.num.min(std.num.max(t.heard_at, t.born_at) + settle_ns, t.born_at + STARTUP_NS)
+}
+
+/// What the record of a program that runs says about its work. Its parts count only as long as it says nothing itself.
+pub fn busy(t: bc.api.Terminal) -> bool {
+    if t.status is .Some(s) { s.state == "working" || s.state == UNKNOWN } else {
+        !t.reported || t.records.values().any(|part| part.state == "working")
+    }
+}
+
+/// What `task` of a record says about the first message.
+pub const TASK_WAITING: str = "waiting"
+pub const TASK_TYPING: str = "typing"
+pub const TASK_SENT: str = "sent"
+pub const TASK_DONE: str = "done"
+
+/// Whether it still has its first message before it. Many agents say `idle` when they start, so the parent may
+/// not take that for the end of the task. One that asks something needs its parent now.
+pub fn has_task(t: bc.api.Terminal) -> bool {
+    let .Some(task) = t.task else { return false }
+    let word = t.word() ?? ""
+    t.live() && [TASK_WAITING, TASK_TYPING, TASK_SENT].to_vec().contains(task) && word != "blocked"
+        && word != "error"
+}
+
+/// The first message is dealt with, if it was sent at all.
+fn Term.task_over(mut t: Term) -> bool {
+    if t.info.task != .Some(TASK_SENT) { return false }
+    t.info.task = .Some(TASK_DONE)
+    true
+}
+
+/// Whether a wait for the end of its work is over. A part that asks something stops the wait too.
+pub fn Term.rests(t: Term) -> bool { !t.working() || t.info.word() == .Some("blocked") }
+
+/// The turn in which the last message of `caller` was typed, until a wait has told how that turn ended.
+pub fn Term.debt(t: Term, caller: str) -> Option<u64> {
+    for (who, turn) in t.owed { if who == caller { return .Some(turn) } }
+    .None
+}
+
+/// Whether the last message of `caller` still waits for the end of its turn.
+pub fn Term.owes(t: Term, caller: str) -> bool {
+    t.debt(caller) is .Some(turn) && t.info.turn <= turn && t.up() && !t.stuck()
+}
+
+/// Whether a wait of `caller` is over. The turn of its own message counts even if the program works again.
+pub fn Term.settled(t: Term, caller: str) -> bool {
+    if t.debt(caller) is .Some(_) { !t.owes(caller) } else { t.rests() }
+}
+
+pub fn Heard.new() -> Heard {
+    Heard {
+        replies: std.bytes.Bytes.new(),
+        images: [],
+        shown: std.bytes.Bytes.new(),
+        news: [],
+        reports: [],
+    }
+}
+
+/// Cells that one part of output may touch. The dearest sequence takes half a nanosecond for each.
+const TURN: u64 = 4000000
+
+/// Cells that the output may touch that waits for somebody to look: that is drawn at once.
+const PATIENCE: u64 = 40000000
+
+/// The cells that a byte can touch.
+priv fn Term.cost(t: Term) -> u64 {
+    if t.light { t.info.cols.to_u64() } else { t.cells() }
+}
+
+priv fn Term.cells(t: Term) -> u64 { t.info.rows.to_u64() * t.info.cols.to_u64() }
+
+fn Term.patience(t: Term) -> u64 {
+    std.num.min(if t.crowded { 4 * MAX_UNDRAWN } else { MAX_UNDRAWN }, PATIENCE / t.cost())
+}
+
+/// How much of its output the record knows about.
+pub fn Term.learned(t: Term) -> u64 { std.num.max(t.seen, t.known) }
+
+/// Whether its screen lacks something that has already arrived.
+pub fn Term.behind(t: Term) -> bool {
+    t.again > 0 || !t.coming.is_empty() || t.whole is .Some(_) || t.ended is .Some(_)
+}
+
+/// Whether it can go on without more output.
+pub fn Term.repeats(t: Term) -> bool { t.again > 0 }
+
+/// Takes the first of `output`, so little that others do not have to wait, and adds what it meant to `heard`. Gives how
+/// much that was: nothing while a character is written again and again.
+pub fn Term.part(mut t: Term, output: [u8], mut heard: Heard) -> u64 {
+    if t.again > 0 {
+        t.repeat(TURN / t.info.cols.to_u64())
+        return 0
+    }
+    t.capture = .None
+    let from = t.seen
+    let most = std.num.min(output.len(), std.num.max(TURN / t.cost(), 1))
+    for place in [t.known, t.asked] {
+        if from < place { most = std.num.min(most, place - from) }
+    }
+    let drawn = t.scan.drawn(output[0..most])
+    if drawn > 0 { most = drawn } else {
+        most = std.num.min(most, std.num.max(TURN / t.cells(), 1))
+    }
+    if t.live() && drawn > 0 && t.undrawn.len() - t.painted + drawn <= t.patience() {
+        t.undrawn.push_bytes(output[0..drawn])
+        t.stirred = t.stirred || t.undrawn.len() >= FEW
+        t.seen += drawn
+        let at: u64 = 0
+        while at < drawn {
+            let cut = t.scan.next(output[0..drawn], at)
+            heard.shown.push_bytes(output[at..cut.plain])
+            t.scan.pass(output, cut, false, mut heard.shown)
+            at = cut.to
+        }
+        return drawn
+    }
+    t.draw()
+    let info: Option<bc.api.Terminal> = if from < t.known { .Some(t.info.clone()) } else { .None }
+    let (news, replies, images) = (heard.news.len(), heard.replies.len(), heard.images.len())
+    let taken = t.take(output[0..most], from, mut heard)
+    t.seen += taken
+    if info is .Some(known) {
+        t.info = known
+        heard.news.truncate(news)
+    }
+    if from < t.asked {
+        heard.replies.truncate(replies)
+        heard.images.truncate(images)
+    }
+    taken
+}
+
+/// Writes its last character up to `most` times more.
+fn Term.repeat(mut t: Term, most: u64) {
+    t.wake()
+    let .Some(held) = t.screen.take() else {
+        t.again = 0
+        return
+    }
+    let screen = held.take()
+    let last = if screen.is_alt_screen() { screen.alt.last_cp } else { screen.primary.last_cp }
+    let n = std.num.min(t.again, most)
+    t.again = if last == 0 { 0 } else { t.again - n }
+    if last != 0 {
+        let run = ""
+        for _ in 0..std.num.min(n, RUN) { std.text.push_scalar(mut run, last) }
+        for _ in 0..n / RUN { screen.feed_str(run) }
+        screen.feed_str(run[0..run.len() / std.num.min(n, RUN) * (n % RUN)])
+    }
+    held.set(screen)
+    t.screen = .Some(held)
+}
+
+/// Gives `output`, which begins `before_it` bytes after the first, to its screen, up to where a character has to be
+/// repeated. Gives how much that was.
+fn Term.take(mut t: Term, output: [u8], before_it: u64, mut heard: Heard) -> u64 {
+    let .Some(held) = t.screen.take() else { return output.len() }
+    let screen = held.take()
+    let at: u64 = 0
+    while at < output.len() && t.again == 0 {
+        let cut = t.scan.next(output, at)
+        screen.feed(output[at..cut.plain])
+        heard.shown.push_bytes(output[at..cut.plain])
+        let before = heard.replies.len()
+        let sequence = output[cut.plain..cut.to]
+        if cut.whole && t.scan.repeats(sequence) is .Some(n) {
+            screen.feed(sequence[0..sequence.len() - 1])
+            screen.feed(CANCEL)
+            t.again = n
+        } else { feed_sequence(mut screen, sequence) }
+        let dropped = screen.primary.evicted_rows
+        if dropped != t.emptied_at && screen.primary.has_scrollback
+            && screen.primary.scrollback_len() == 0 {
+            t.emptied_at = dropped
+            t.cut = false
+            t.follows = false
+        }
+        t.events.clear()
+        screen.drain_events(mut t.events)
+        t.learn(mut heard)
+        let answered = heard.replies.len() > before
+        if cut.whole && t.scan.wants_size(sequence) && screen.modes().in_band_resize {
+            t.owes_size = t.size_reports == .Nobody
+            if t.size_reports == .Core { heard.replies.push_str(t.size_report()) }
+        }
+        if cut.whole && t.scan.wants_cell(sequence) {
+            let cell = t.cell()
+            heard.replies.push_str("\x1b[6;${cell[1]};${cell[0]}t")
+        }
+        if cut.whole && t.scan.report(sequence) is .Some(body) {
+            heard.reports.push((before_it + cut.to, body))
+            answered = true
+        }
+        t.scan.pass(output, cut, answered, mut heard.shown)
+        at = cut.to
+    }
+    t.light = light(screen)
+    held.set(screen)
+    t.screen = .Some(held)
+    at
+}
+
+/// Keeps images in sixels from `screen`, which shows none: a few bytes of one would cost it much and move its text.
+fn feed_sequence(mut screen: vt.Terminal, sequence: [u8]) {
+    let rest = if sequence.ends_with(b"\\") { sequence.len() - 1 } else { sequence.len() }
+    screen.feed(sequence[0..rest])
+    if screen.parser.dcs_kind is .Sixel { screen.parser.dcs_kind = .Ignore }
+    if rest < sequence.len() && screen.parser.str_kind == KITTY && !screen.parser.str_overflow {
+        screen.parser.str_kind = 0
+        let (right, down) = if screen.is_alt_screen() {
+            place(
+                screen.alt,
+                mut screen.sink,
+                true,
+                screen.parser.str_buf.view_of(),
+                screen.pixel_size,
+            )
+        } else {
+            place(
+                screen.primary,
+                mut screen.sink,
+                false,
+                screen.parser.str_buf.view_of(),
+                screen.pixel_size,
+            )
+        }
+        screen.feed(sequence[rest..sequence.len()])
+        if right > 0 || down > 1 {
+            pass_image(mut screen, right.to_u64(), std.num.max(down, 1).to_u64() - 1)
+        }
+        return
+    }
+    screen.feed(sequence[rest..sequence.len()])
+}
+
+/// What the parser of `vt` calls a command for images of kitty.
+const KITTY: u8 = 2
+
+/// Does what `command` says about images of kitty, as `vt` would, and leaves the cursor in its place. Gives the columns
+/// and the rows that the image takes there.
+priv fn place(
+    side: vt.Screen,
+    mut sink: vt.TermSink,
+    alt: bool,
+    command: [u8],
+    cell: Option<vt.PixelSize>,
+) -> (u32, u32) {
+    if !alt && side.evicted_rows != sink.kitty_last_pruned {
+        sink.kitty.prune_before_abs_row(side.evicted_rows)
+        sink.kitty_last_pruned = side.evicted_rows
+    }
+    let live = side.live_abs_row(side.cursor.row)
+    let done = sink.kitty.execute(
+        command,
+        side.cursor.row.to_u32(),
+        side.cursor.col.to_u32(),
+        if alt { side.cursor.row } else { side.evicted_rows + live },
+        side.row_meta(live).row_id(),
+        alt,
+        vt.GridSize { rows: side.rows, cols: side.cols },
+        cell,
+    )
+    let size = (done.cursor_dx, done.cursor_dy)
+    if done.reply is .Some(reply) && !reply.is_empty() { sink.push_event(.Reply(reply)) }
+    size
+}
+
+/// Moves the cursor `right` and `down`, past an image. `vt` would scroll once for each row, and a few bytes can ask for
+/// thousands of them: this scrolls once for all. An image that is taller than what scrolls on a very large screen leaves
+/// fewer empty lines in the history.
+priv fn pass_image(mut screen: vt.Terminal, right: u64, down: u64) {
+    let alt = screen.is_alt_screen()
+    let (lines, scroll, height) = if alt { way_down(screen.alt, screen.modes, down) } else {
+        way_down(screen.primary, screen.modes, down)
+    }
+    for _ in 0..lines { screen.feed(b"\x1bD") }
+    for _ in 0..std.num.max(TURN / (screen.rows() * screen.cols()), 2) {
+        if scroll == 0 { break }
+        let part = std.num.min(scroll, height)
+        screen.feed_str("\x1b[${part}S")
+        scroll -= part
+    }
+    if alt { go_right(mut screen.alt.cursor, right, screen.alt.cols) } else {
+        go_right(mut screen.primary.cursor, right, screen.primary.cols)
+    }
+}
+
+/// How many of `down` new lines move the cursor of `side`, how many scroll, and how many rows scroll there.
+priv fn way_down(side: vt.Screen, modes: vt.Modes, down: u64) -> (u64, u64, u64) {
+    let most = std.num.min(down, side.rows)
+    let (row, col) = (side.cursor.row, side.cursor.col)
+    if row > side.scroll_bottom { return (most, 0, 1) }
+    let lines = std.num.min(most, side.scroll_bottom - row)
+    let inside = side.effective_left(modes) <= col && col <= side.effective_right(modes)
+    (lines, if inside { most - lines } else { 0 }, side.scroll_bottom + 1 - side.scroll_top)
+}
+
+priv fn go_right(mut cursor: vt.Cursor, right: u64, cols: u64) {
+    cursor.col = std.num.min(cursor.col + right, cols - 1)
+    cursor.pending_wrap = false
+}
+
+/// Whether a new line moves only references to rows, and no cells.
+priv fn light(screen: vt.Terminal) -> bool {
+    let side = screen.primary
+    !screen.is_alt_screen() && side.has_scrollback && side.scroll_top == 0
+        && side.scroll_bottom + 1 == side.rows && !screen.modes().left_right_margin
+}
+
+/// Makes its screen if it has none, and gives that all output that waits. Whatever shows or changes its content comes
+/// here first.
+pub fn Term.draw(mut t: Term) {
+    if t.again > 0 { t.repeat(t.again) }
+    let output = std.bytes.Bytes.new()
+    std.mem.swap(mut output, mut t.undrawn)
+    t.painted = 0
+    t.wake()
+    if !output.is_empty() { t.put(output.view_of()) }
+}
+
+fn Term.wake(mut t: Term) {
+    t.stirred = true
+    t.unpack()
+    if !t.unmade { return }
+    t.unmade = false
+    let config = vt.Config.new(t.info.rows.to_u64(), t.info.cols.to_u64())
+    if t.history is .Some(n) {
+        config.scrollback = if n == 0 { .Disabled } else { .Bytes(cells(n, t.info.cols)) }
+    }
+    t.screen = .Some(std.Box.new(vt.Terminal.with_config(config)))
+    let _ = t.fit(t.info.rows, t.info.cols, t.display.clone(), false)
+}
+
+/// What is left of `history` bytes for cells, because the emulator counts only those of a full history. The header of
+/// each row takes memory too.
+priv fn cells(history: u64, cols: u16) -> u64 {
+    history - history / vt.row_budget_bytes(cols.to_u64()) * vt.row_budget_bytes(0)
+}
+
+/// Gives its screen output that waited, whose meaning is known.
+fn Term.put(mut t: Term, output: [u8]) {
+    let .Some(held) = t.screen.take() else { return }
+    let screen = held.take()
+    screen.feed(output)
+    screen.drain_events(mut t.events)
+    t.events.clear()
+    t.light = light(screen)
+    held.set(screen)
+    t.screen = .Some(held)
+}
+
+priv fn Term.learn(mut t: Term, mut heard: Heard) {
+    for i in 0..t.events.len() {
+        match t.events[i] {
+            .Reply(b) => {
+                if bc.images.question(b.view_of()) is .Some(key) {
+                    heard.images.push((heard.replies.len(), key))
+                } else if b.view_of().starts_with(VERSION_REPORT) {
+                    heard.replies.push_str("\x1bP>|${t.info.identity}\x1b\\")
+                } else if !b.view_of().starts_with(SIZE_REPORT) {
+                    heard.replies.push_bytes(b.view_of())
+                }
+            },
+            .Title(s) => {
+                let title = bc.api.clip(s, MAX_FIELD)
+                if title != t.info.title {
+                    t.info.title = title.clone()
+                    heard.news.push(.Title(title))
+                }
+            },
+            .Cwd(s) => { t.said_folder = .Some(bc.api.clip(s, bc.core.MAX_PATH)) },
+            .OscExt(.ProgramStatus { status: .Report { state, fields }, .. }) => t.told(
+                state,
+                fields,
+                mut heard.news,
+            ),
+            _ => {},
+        }
+    }
+}
+
+/// How the emulator begins a report of the size. It does not know whether the program gets it from someone else.
+const SIZE_REPORT: [u8] = b"\x1b[48;"
+
+/// How it begins the answer to XTVERSION, with its own name. A program compares it with its environment.
+const VERSION_REPORT: [u8] = b"\x1bP>|"
+
+/// Ends a sequence without any effect.
+const CANCEL: [u8] = b"\x18"
+
+/// Characters that the emulator gets at once to repeat one.
+const RUN: u64 = 4096
+
+/// The answer is for a program that asked to hear of new colors, or of a new size and gets it from the core.
+pub fn Term.fit(
+    mut t: Term,
+    rows: u16,
+    cols: u16,
+    display: bc.display.Display,
+    tells_size: bool,
+) -> std.bytes.Bytes {
+    let (was, now) = (t.display.full(), display.full())
+    let sized = t.owes_size || t.info.rows != rows || t.info.cols != cols || was.cell != now.cell
+    let replies = std.bytes.Bytes.new()
+    if t.info.rows != rows || t.info.cols != cols {
+        t.capture = .None
+        if t.reader.take() is .Some(r) {
+            r.resized()
+            t.reader = .Some(r)
+        }
+    }
+    if !t.unmade || !t.undrawn.is_empty() { t.draw() }
+    t.info.rows = rows
+    t.info.cols = cols
+    t.display = display.clone()
+    let .Some(held) = t.screen.take() else { return replies }
+    let screen = held.take()
+    if color(now.fg) is .Some(c) { screen.palette.base_fg = c }
+    if color(now.cursor) is .Some(c) { screen.palette.base_cursor = c }
+    if color(now.bg) is .Some(c) {
+        screen.palette.base_bg = c
+        let light = c.r.to_u64() * 299 + c.g.to_u64() * 587 + c.b.to_u64() * 114 >= LIGHT
+        screen.set_color_scheme(if light { .Light } else { .Dark })
+        let changed = was.fg != now.fg || was.bg != now.bg || was.cursor != now.cursor
+        if changed && screen.modes().color_scheme_reports {
+            replies.push_str(if light { "\x1b[?997;2n" } else { "\x1b[?997;1n" })
+        }
+    }
+    screen.resize_with_pixels(
+        vt.GridSize { rows: rows.to_u64(), cols: cols.to_u64() },
+        .Some(t.pixels()),
+    )
+    t.events.clear()
+    screen.drain_events(mut t.events)
+    t.events.clear()
+    if sized && tells_size && screen.modes().in_band_resize { replies.push_str(t.size_report()) }
+    t.owes_size = false
+    t.light = light(screen)
+    held.set(screen)
+    t.screen = .Some(held)
+    replies
+}
+
+/// What the program gets when its viewer comes or goes, if it wants to know.
+pub fn Term.focus(t: Term, here: bool) -> std.bytes.Bytes {
+    if t.screen is .Some(screen) { return screen.view().encode_focus(here) }
+    std.bytes.Bytes.new()
+}
+
+priv fn Term.cell(t: Term) -> Vec<u16> { t.display.full().cell ?? [] }
+
+priv fn Term.pixels(t: Term) -> vt.PixelSize {
+    let cell = t.cell()
+    vt.PixelSize {
+        width: cell[0].to_u32() * t.info.cols.to_u32(),
+        height: cell[1].to_u32() * t.info.rows.to_u32(),
+    }
+}
+
+priv fn Term.size_report(t: Term) -> str {
+    let all = t.pixels()
+    "\x1b[48;${t.info.rows};${t.info.cols};${all.height};${all.width}t"
+}
+
+priv fn color(text: Option<str>) -> Option<vt.Rgb> {
+    let .Some(c) = bc.display.rgb(text ?? "") else { return .None }
+    .Some(vt.Rgb { r: c[0], g: c[1], b: c[2] })
+}
+
+/// Whether a new core would soon miss output that this one read, and with it the certainty about the last report.
+pub fn Term.outran_its_record(t: Term) -> bool {
+    t.info.reported && t.seen > t.saved + bc.holder.TAIL_KEPT / 2
+}
+
+/// Gets ready to rebuild its screen from the last `kept` of the `printed` bytes that the program has printed so far, and
+/// gives how many of those it does not need. The record already knows what the first `seen` meant; only what comes after
+/// can change it. When some of that is gone, a report may be gone with it, so the status the record has proves nothing.
+/// With a `shot` that the output reaches, only what came after it is read, and what that asks is still to be answered.
+pub fn Term.begin(
+    mut t: Term,
+    shot: Option<Shot>,
+    kept: u64,
+    printed: u64,
+    mut news: Vec<News>,
+) -> u64 {
+    let first = printed - std.num.min(printed, kept)
+    let start = first
+    let (learned, answered) = (t.learned(), std.num.max(t.seen, t.asked))
+    t.cut = start > 0
+    t.whole = .Some(printed)
+    t.asked = printed
+    if shot is .Some(s) && s.started_ms == t.started_ms && s.rows == t.info.rows
+        && s.cols == t.info.cols && s.seen >= start && s.seen <= printed {
+        t.undrawn.push_str(s.paint)
+        t.painted = s.paint.len()
+        t.stirred = t.stirred || t.painted >= FEW
+        if s.pastes is .Some(takes) && s.light is .Some(light) {
+            t.took_pastes = takes
+            t.light = light
+        } else { t.draw() }
+        t.said_folder = s.folder.clone()
+        start = s.seen
+        t.cut = s.cut
+        t.asked = std.num.clamp(answered, start, printed)
+    } else { t.info.screen = "inexact" }
+    let missed = learned < start
+    t.known = std.num.clamp(learned, start, printed)
+    t.seen = start
+    if t.info.reported && missed {
+        let was = t.info.word()
+        t.info.records.clear()
+        t.info.status = .Some(
+            bc.api.Report {
+                state: UNKNOWN.clone(),
+                title: .None,
+                msg: .None,
+                app: .None,
+                kind: .None,
+            },
+        )
+        news.push(.Status(t.info.status.clone(), t.info.word(), was != t.info.word()))
+    }
+    start - first
+}
+
+/// Whoever reported the status is gone, and so is what it said.
+pub fn Term.unsay(mut t: Term) -> Vec<News> {
+    let news: Vec<News> = []
+    let worked = t.info.status is .Some(_) && t.working()
+    let was = t.info.word() is .Some(_)
+    let had = t.info.status is .Some(_) || !t.info.records.is_empty()
+    t.info.status = .None
+    t.info.records.clear()
+    if worked {
+        t.info.turn += 1
+        news.push(.Turn(t.info.turn, "finished"))
+    }
+    if had { news.push(.Status(.None, .None, was)) }
+    if t.task_over() { news.push(.Task(false)) }
+    news
+}
+
+/// Its program is gone.
+fn Term.drop_coming(mut t: Term) {
+    t.again = 0
+    t.coming = std.bytes.Bytes.new()
+    t.whole = .None
+    t.ended = .None
+    t.held = false
+}
+
+pub fn Term.stop(mut t: Term, reason: str, code: Option<u32>, signal: Option<u32>) -> Vec<News> {
+    let news = t.unsay()
+    t.cut = t.cut || !t.coming.is_empty()
+    t.drop_coming()
+    t.info.reason = .Some(reason.clone())
+    t.info.exit_code = code
+    t.info.signal = signal
+    t.info.foreground = .None
+    news
+}
+
+pub fn Term.end(
+    mut t: Term,
+    reason: str,
+    code: Option<u32>,
+    signal: Option<u32>,
+    now_ms: u64,
+) -> Vec<News> {
+    let news = t.stop(reason, code, signal)
+    t.info.state = "finished"
+    t.info.finished_ms = .Some(now_ms)
+    t.env = std.Map<str, str>.new()
+    t.revive_at = .None
+    t.rest_at = .None
+    news
+}
+
+/// `what` as the program expects it in its current modes.
+pub fn Term.encode(mut t: Term, what: bc.core.Input) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    t.draw()
+    let .Some(held) = t.screen else { return out }
+    let screen = held.view()
+    match what {
+        .Paste(text) => out.push_bytes(screen.encode_paste(text).view_of()),
+        .Keys(keys) => for k in keys { out.push_bytes(screen.encode_key(k, .Both).view_of()) },
+        .Raw(bytes) => out.push_bytes(bytes.view_of()),
+    }
+    out
+}
+
+/// Whether output is gone that stood above the last `most` rows of its history.
+pub fn Term.lost(t: Term, most: u64) -> bool {
+    let .Some(held) = t.screen else { return false }
+    let screen = held.view()
+    t.cut || t.follows && t.info.screen != "exact" || screen.primary.evicted_rows != t.emptied_at
+        || screen.primary.scrollback_len() > most
+}
+
+/// Everything the terminal still shows, for `Text.read` once the emulator is gone.
+pub fn Term.text(mut t: Term, lines: u64) -> Text {
+    t.draw()
+    let .Some(held) = t.screen else {
+        return t.last.clone() ?? Text { alt: false, screen_at: 0, text: "" }
+    }
+    let screen = held.view()
+    let above = screen.primary.scrollback_len()
+    let alt = screen.is_alt_screen()
+    let bottom = screen.format_plain(0)
+    let text = if alt || lines == 0 { bottom.clone() } else {
+        screen.format_plain(std.num.min(lines, bc.core.ALL_LINES))
+    }
+    let at = if text.ends_with(bottom) { text.len() - bottom.len() } else { 0 }
+    Text {
+        alt,
+        screen_at: at,
+        text,
+        lost: lines > std.num.min(above, bc.core.ALL_LINES) && t.lost(bc.core.ALL_LINES),
+        partial: t.whole is .Some(_) || t.cut && !alt && above == 0 && screen.primary.has_scrollback,
+    }
+}
+
+pub fn Term.read(mut t: Term, lines: u64) -> bc.api.ReadResult {
+    t.draw()
+    bc.api.ReadResult {
+        why: if lines > 0 && t.in_alt() { t.occupied() } else { .None },
+        ..t.text(lines).read(lines),
+    }
+}
+
+/// A terminal as plain text: its history, and from `screen_at` its screen.
+@derive(std.Json)
+pub struct Text {
+    alt: bool,
+    screen_at: u64,
+    text: str,
+    /// Output is gone that stood above its first line.
+    lost: bool = false,
+    /// The screen itself may lack what was drawn before the output that is left.
+    partial: bool = false,
+}
+
+/// The screen, after up to `lines` lines of history. A full-screen app has no history.
+pub fn Text.read(t: Text, lines: u64) -> bc.api.ReadResult {
+    let history = lines > 0 && !t.alt
+    let from = std.num.min(t.screen_at, t.text.len())
+    let left = std.num.min(lines, t.text.len()) + 1
+    if history {
+        while from > 0 && left > 0 {
+            if t.text.byte(from - 1) == '\n' { left -= 1 }
+            if left > 0 { from -= 1 }
+        }
+    }
+    bc.api.ReadResult {
+        text: std.text.trim_end(t.text[from..t.text.len()]),
+        how: if history { "history" } else { "screen" },
+        complete: !t.partial && if history { !t.lost || left == 0 } else { lines == 0 },
+        why: .None,
+    }
+}
+
+pub fn Term.grid(t: Term) -> bc.holder.Size {
+    bc.holder.Size { rows: t.info.rows, cols: t.info.cols }
+}

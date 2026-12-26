@@ -1,0 +1,132 @@
+namespace bc.net
+
+fn World.key(w: World, i: u64) -> bc.key.Key { w.cores[i].node[0].me }
+
+fn World.seconds(w: World) -> u64 { w.wall / SECOND }
+
+test "a revoked member loses its open connections at once and does not come back" {
+    provide { std.sys.Host, bc.native.Quic } {
+        let w = World.new()?
+        defer w.close()
+        w.gather(["b", "c"])?
+        assert w.until(40, |w| w.up(1, 2))
+        w.act(0, .Revoke { key: w.key(2) })?
+        assert w.until(1, |w| !w.one_way(0, 2) && !w.one_way(1, 2))
+        assert w.told(0, "down key_revoked") && w.told(1, "down key_revoked")
+        w.cores[0].news = []
+        w.cores[1].news = []
+        w.pass(100)
+        assert !w.told(0, "up c") && !w.told(1, "up c")
+        assert w.names(1) == "a b"
+        w.stop(2)?
+        w.start(2)?
+        w.pass(40)
+        assert !w.told(0, "up c") && !w.told(1, "up c")
+    }
+}
+
+test "an expiry ends an open connection, and a clock that jumps back does not undo it" {
+    provide { std.sys.Host, bc.native.Quic } {
+        let w = World.new()?
+        defer w.close()
+        w.gather(["b"])?
+        w.act(0, .Expiry { key: w.key(1), until: w.seconds() + 60 })?
+        w.pass(55)
+        assert w.up(0, 1)
+        assert w.until(10, |w| !w.one_way(0, 1) && !w.one_way(1, 0))
+        assert w.told(1, "out expired")
+        w.wall -= 3600 * SECOND
+        w.cores[0].news = []
+        w.pass(100)
+        assert !w.told(0, "up b")
+        w.stop(0)?
+        w.start(0)?
+        w.pass(100)
+        assert !w.told(0, "up b")
+    }
+}
+
+test "a member that expired comes back when an admin gives it more time" {
+    provide { std.sys.Host, bc.native.Quic } {
+        let w = World.new()?
+        defer w.close()
+        w.gather(["b"])?
+        w.act(0, .Expiry { key: w.key(1), until: w.seconds() + 5 })?
+        assert w.until(10, |w| w.told(1, "out expired"))
+        w.cores[1].news = []
+        w.act(0, .Expiry { key: w.key(1), until: bc.space.NEVER })?
+        assert w.until(70, |w| w.told(1, "ready") && w.up(0, 1))
+    }
+}
+
+test "narrower rights count at once on an open connection" {
+    provide { std.sys.Host, bc.native.Quic } {
+        let w = World.new()?
+        defer w.close()
+        w.gather(["b"])?
+        assert w.told(0, "up b")
+        w.act(0, .Rights { key: w.key(1), rights: bc.space.Rights { gets: .See, gives: .Full } })?
+        let id = w.cores[0].node[0].peers[0].id
+        assert w.cores[0].node[0].caller(id) is .Some(c) && c.level == .See
+        w.turn(MS)
+        assert w.told(0, "level Level.See") && w.up(0, 1)
+    }
+}
+
+test "an admin renames a member, and every core calls it by the new name" {
+    provide { std.sys.Host, bc.native.Quic } {
+        let w = World.new()?
+        defer w.close()
+        w.gather(["b", "c"])?
+        w.act(0, .Rename { key: w.key(1), name: "box" })?
+        assert w.until(
+            10,
+            |w| w.names(0) == "a box c" && w.names(1) == "a box c" && w.names(2) == "a box c",
+        )
+        assert w.up(0, 1)
+    }
+}
+
+test "what two admins wrote while they were apart ends up the same at both" {
+    provide { std.sys.Host, bc.native.Quic } {
+        let w = World.new()?
+        defer w.close()
+        w.gather(["b", "c", "d"])?
+        w.act(0, .Admin { key: w.key(1) })?
+        assert w.until(
+            40,
+            |w| w.cores[1].node[0].home() is .Some(home) && home.member(w.key(1)) is .Some(m)
+                && m.admin,
+        )
+        let c = w.key(2)
+        let d = w.key(3)
+        w.stop(0)?
+        w.stop(2)?
+        w.stop(3)?
+        w.act(1, .Revoke { key: c })?
+        w.stop(1)?
+        w.start(0)?
+        w.act(0, .Rights { key: c, rights: bc.space.FULL })?
+        w.act(0, .Revoke { key: d })?
+        w.start(1)?
+        assert w.until(70, |w| w.up(0, 1) && w.names(0) == "a b" && w.names(1) == "a b")
+        assert w.cores[0].node[0].logs[0].mark().heads == w.cores[1].node[0].logs[0].mark().heads
+        assert w.cores[1].node[0].spaces()[0].synced == w.seconds()
+    }
+}
+
+test "a member leaves through an admin, and an admin leaves by itself" {
+    provide { std.sys.Host, bc.native.Quic } {
+        let w = World.new()?
+        defer w.close()
+        w.gather(["b", "c"])?
+        w.act(0, .Admin { key: w.key(1) })?
+        assert w.until(40, |w| w.up(1, 2))
+        w.cores[2].node[0].leave(w.now) catch { why => fail dbg(why) }
+        assert w.until(10, |w| w.told(2, "out key_revoked"))
+        assert w.until(1, |w| w.names(1) == "a b")
+        w.cores[0].node[0].leave(w.now) catch { why => fail dbg(why) }
+        assert w.until(10, |w| w.told(0, "out key_revoked"))
+        assert w.names(1) == "b"
+    }
+}

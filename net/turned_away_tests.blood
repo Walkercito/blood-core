@@ -1,0 +1,20 @@
+/// What a relay says to a core that it does not carry any more.
+namespace bc.net
+
+test "a core that was off while it was put out hears it from the relay" {
+    provide { std.sys.Host, bc.native.Quic } {
+        let w = World.new()?
+        defer w.close()
+        let (a, _, b) = w.behind_relay()?
+        assert w.cores[b].node[0].turned_away() is .None
+        let key = w.key(b)
+        w.stop(b)?
+        w.act(a, .Revoke { key })?
+        w.pass(3)
+        w.stop(a)?
+        w.start(b)?
+        w.cores[b].node[0].nowhere(w.now)
+        assert w.until(20, |w| w.cores[b].node[0].turned_away() == .Some("key_revoked"))
+        assert w.cores[b].node[0].why_out() is .None
+    }
+}

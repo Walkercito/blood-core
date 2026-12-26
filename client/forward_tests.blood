@@ -1,0 +1,58 @@
+namespace bc.forward
+
+test "a port is a number from 1 to 65535, alone or as a pair" {
+    assert ports("1")? == (1, 1) && ports("42:65535")? == (42, 65535)
+    for bad in [
+        "",
+        "0",
+        "1:0",
+        "65536",
+        ":80",
+        "80:",
+        "1:2:3",
+        "localhost:80",
+        "+1",
+        " 1",
+        "00080 ",
+    ] {
+        let why = try {
+            let _ = ports(bad)?
+            ""
+        } catch { m => m.why }
+        assert "$bad: $why" != "$bad: "
+    }
+}
+
+test "a place that has just become free is seen before the poller tells of it" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.os.Libc } {
+        let r = Relay {
+            poller: std.sys.Poll.open()?,
+            door: std.sys.Net.listen(
+                std.sys.SocketAddr.localhost(0),
+                std.sys.ListenOptions {},
+            )?,
+            door_watch: bc.conn.IDLE,
+            line: bc.conn.Conn.carried(),
+            line_watch: bc.conn.IDLE,
+            pairs: Vec.new(),
+            next: FIRST_PAIR,
+            rest_until: 0,
+            said: "",
+        }
+        defer Relay.close(move r)
+        let (near, caller) = std.os.unix_pair()?
+        r.pairs.push_linear(
+            Pair.new(FIRST_PAIR, bc.conn.Conn.new(move near), bc.conn.Conn.carried()),
+        )
+        r.pairs[0].ready = true
+        r.pairs[0].finished = true
+        for _ in 1..MAX_PAIRS {
+            r.pairs.push_linear(Pair.new(0, bc.conn.Conn.carried(), bc.conn.Conn.carried()))
+        }
+        r.find_leavers()
+        let before = r.must_wait()
+        std.sys.Net.close_quiet(move caller)
+        r.find_leavers()
+        assert !before && r.must_wait()
+    }
+}

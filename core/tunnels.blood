@@ -1,0 +1,301 @@
+namespace bc.core
+
+/// The two methods of a stream.
+const STREAM_CHECK: str = "stream.check"
+const STREAM_OPEN: str = "stream.open"
+
+/// A connection of a client here that is a stream of another machine.
+struct Tunnel {
+    n: u64,
+    client: u64,
+    /// `Machine.n`.
+    machine: u64,
+    /// It carries nothing; its end says that the line to the machine has ended.
+    check: bool,
+    /// The channel over there, once that core has opened it.
+    far: Option<u32> = .None,
+    /// Bytes that may still go there.
+    credit: u64 = 262144,
+    /// Bytes from there that are not given back as credit yet.
+    held: u64 = 0,
+    /// The client has said that no more comes.
+    fed: bool = false,
+}
+
+/// Takes in `stream.check` or `stream.open` for machine `m`. From here on the connection is only for that.
+priv fn open_tunnel(
+    mut c: Core,
+    i: u64,
+    request: str,
+    method: str,
+    m: u64,
+    p: std.json.Cursor,
+) -> Option<
+    str,
+> needs { std.sys.Clock, std.sys.Fs, std.os.Libc } fails { bc.api.Refusal, std.json.Bad } {
+    let client = c.clients[i].id
+    let check = method == STREAM_CHECK
+    let parts: Vec<str> = []
+    if !check {
+        let a = p.decode<bc.ask.StreamOpen>()?
+        check_stream(a)?
+        if a.session is .Some(said) && said != session_of(c, m) {
+            fail bc.api.refuse("unavailable", "the line that this was checked with has ended")
+        }
+        parts = parts_of(p, ["on", "session"])?
+    }
+    if c.clients[i].framed || waiting(c, client) > 0 || jobs_of(c, client) > 0
+        || streams_of(c, client) > 0 || tunnel_of(c, client) is .Some(_) {
+        fail bc.api.refuse("denied", "a stream needs a new connection of its own, without hello")
+    }
+    let known = c.links.machines[m].n
+    let name = c.links.machines[m].known.name.clone()
+    let up = c.links.machines[m].state == "connected"
+    if check && !up { fail not_there(c.links.machines[m]) }
+    if check && c.links.machines[m].known.member is .Some(place) {
+        if !place.runs {
+            fail bc.api.advise("denied", "a stream needs the right 'full' on ${name}", place.remedy)
+        }
+    }
+    if up && !c.links.machines[m].streams {
+        fail bc.api.advise(
+            "needs_update",
+            "the bc of ${name} is too old for streams",
+            "bc machine update ${name}",
+        )
+    }
+    let open: u64 = 0
+    for t in c.links.tunnels { if t.machine == known && !t.check { open += 1 } }
+    if !check && open >= MAX_FLOWS {
+        fail bc.api.refuse("unavailable", "${MAX_FLOWS} streams to ${name} are already open")
+    }
+    let n = c.links.next_relay
+    c.links.next_relay += 1
+    if !check {
+        submit(
+            mut c,
+            m,
+            Call {
+                machine: known,
+                client,
+                request: request.clone(),
+                method: STREAM_OPEN.clone(),
+                kind: .Tunnel(n),
+                parts,
+            },
+        )?
+    }
+    c.links.tunnels.push(Tunnel { n, client, machine: known, check })
+    if !check { return .None }
+    .Some(
+        std.json.encode(bc.api.StreamReady { ready: true, session: .Some(session_of(c, m)) }),
+    )
+}
+
+/// Names one line to a machine, so that a caller sees when there is another one.
+priv fn session_of(c: Core, m: u64) -> str {
+    "${c.links.machines[m].line}-${c.links.machines[m].up_at}"
+}
+
+priv fn tunnel_of(c: Core, client: u64) -> Option<u64> {
+    for k in 0..c.links.tunnels.len() {
+        if c.links.tunnels[k].client == client { return .Some(k) }
+    }
+    .None
+}
+
+/// The other core has opened the stream.
+priv fn tunneled(mut c: Core, m: u64, one: Call, n: u64, result: std.json.Cursor) -> Option<
+    str,
+> fails { std.json.Bad } {
+    let there = result.decode<bc.api.StreamOpened>()?
+    for k in 0..c.links.tunnels.len() {
+        if c.links.tunnels[k].n != n { continue }
+        c.links.tunnels[k].far = .Some(there.channel)
+        return .Some(
+            result_line(
+                one.request,
+                std.json.encode(bc.api.StreamReady { ready: true, session: .None }),
+            ),
+        )
+    }
+    tell_far(mut c, m, there.channel, bc.wire.CLOSE, [])
+    .None
+}
+
+/// Whether the connection of client `i` carries bytes now, and not requests.
+priv fn streams_only(c: Core, i: u64) -> Option<u64> {
+    let k = tunnel_of(c, c.clients[i].id)?
+    if c.links.tunnels[k].check { .None } else { .Some(k) }
+}
+
+/// Passes the next frame of a client on. Returns where the one after it starts, or `.None` when it is not whole or has to
+/// wait. That holds the client back, because its connection is not read meanwhile.
+priv fn carry(mut c: Core, i: u64, k: u64, rx: std.bytes.Bytes, at: u64) -> Option<u64> {
+    let next = bc.frame.next(rx, at) catch {
+        bc.frame.TooLong { .. } => {
+            c.clients[i].gone = true
+            return .None
+        },
+    }
+    let head = next?
+    let size = head.to - head.from
+    let last = head.kind == bc.wire.CLOSE && size == 0
+    if head.channel != bc.wire.STREAM || size > bc.wire.MAX_PIECE || c.links.tunnels[k].fed
+        || !(head.kind == bc.wire.DATA || last) {
+        c.clients[i].gone = true
+        return .None
+    }
+    if !can_carry(c, k, size) {
+        c.clients[i].held = true
+        return .None
+    }
+    let m = c.links.by_number(c.links.tunnels[k].machine)?
+    let far = c.links.tunnels[k].far?
+    c.links.tunnels[k].credit -= size
+    c.links.tunnels[k].fed = last
+    tell_far(
+        mut c,
+        m,
+        far,
+        if last { bc.wire.END } else { bc.wire.DATA },
+        rx.view_range(head.from, head.to),
+    )
+    .Some(head.to)
+}
+
+priv fn can_carry(c: Core, k: u64, size: u64) -> bool {
+    let t = c.links.tunnels[k]
+    if t.far is .None || t.credit < size { return false }
+    let .Some(m) = c.links.by_number(t.machine) else { return false }
+    let .Some(l) = seat(c, c.links.machines[m].line) else { return false }
+    c.clients[l].conn.backlog() < FLOW_ROOM
+}
+
+/// Whether client `i`, whose bytes had to wait, can go on.
+priv fn can_go_on(c: Core, i: u64) -> bool {
+    if !c.clients[i].held || !roomy(c.clients[i]) { return false }
+    let .Some(k) = streams_only(c, i) else { return true }
+    can_carry(c, k, bc.wire.MAX_PIECE)
+}
+
+/// A frame from machine `m`. `.None` when the channel is not one of a stream here, and `false` when it breaks the protocol.
+priv fn tunnel_frame(mut c: Core, m: u64, head: bc.frame.Head, payload: [u8]) -> Option<bool> {
+    let n = c.links.machines[m].n
+    for k in 0..c.links.tunnels.len() {
+        if c.links.tunnels[k].machine != n || c.links.tunnels[k].far != .Some(head.channel) {
+            continue
+        }
+        let client = c.links.tunnels[k].client
+        if head.kind == bc.wire.CREDIT {
+            if payload.len() != 4 { return .Some(false) }
+            c.links.tunnels[k].credit += std.bytes.load_u32_le(payload, 0).to_u64()
+            return .Some(c.links.tunnels[k].credit <= bc.wire.FIRST_CREDIT)
+        }
+        if head.kind == bc.wire.CLOSE {
+            end_tunnel(mut c, k, stream_end(payload))
+            return .Some(true)
+        }
+        if payload.len() > bc.wire.MAX_PIECE { return .Some(false) }
+        c.links.tunnels[k].held += payload.len()
+        if c.links.tunnels[k].held > bc.wire.FIRST_CREDIT { return .Some(false) }
+        let .Some(i) = seat(c, client) else { return .Some(true) }
+        if head.kind == bc.wire.DATA {
+            c.clients[i].put(bc.wire.STREAM, bc.wire.DATA, payload)
+        } else if head.kind == bc.wire.ERRORS {
+            c.clients[i].put(bc.wire.STDERR, bc.wire.DATA, payload)
+        } else if head.kind == bc.wire.END && payload.len() == 0 {
+            c.clients[i].put(bc.wire.STREAM, bc.wire.CLOSE, [])
+        } else { return .Some(false) }
+        return .Some(true)
+    }
+    .None
+}
+
+/// Only what this core knows of an ending goes on to the client: the text is of another machine.
+priv fn stream_end(payload: [u8]) -> bc.api.StreamEnd {
+    let unknown = bc.api.StreamEnd {
+        error: .Some(bc.api.refuse("lost", "the other machine did not say how it ended")),
+    }
+    if payload.len() == 0 || payload.len() > MAX_ENDING { return unknown }
+    let end = std.json.decode_bytes<bc.api.StreamEnd>(payload) catch {
+        std.json.Bad { .. } => return unknown,
+    }
+    let .Some(why) = end.error else { return end }
+    bc.api.StreamEnd {
+        error: .Some(
+            bc.api.Refusal {
+                kind: if good_kind(why.kind) { why.kind.clone() } else { "internal" },
+                message: bc.api.clean(why.message),
+                hint: if why.hint is .Some(x) { .Some(bc.api.clean(x)) } else { .None },
+            },
+        ),
+    }
+}
+
+/// Says how it ended and closes the connection, once that is sent.
+priv fn end_tunnel(mut c: Core, k: u64, end: bc.api.StreamEnd) {
+    let .Some(one) = c.links.tunnels.try_remove(k) else { return }
+    let .Some(i) = seat(c, one.client) else { return }
+    if !one.check { close_channel(mut c.clients[i], bc.wire.CONTROL, std.json.encode(end)) }
+    c.clients[i].closed = true
+    c.clients[i].held = false
+}
+
+/// The line to a machine is over, and all that it carried. A stream that is not open yet ends with its call.
+priv fn lose_tunnels(mut c: Core, machine: u64, why: str) {
+    let k: u64 = 0
+    while k < c.links.tunnels.len() {
+        let t = c.links.tunnels[k].clone()
+        if t.machine != machine || t.far is .None && !t.check {
+            k += 1
+            continue
+        }
+        end_tunnel(mut c, k, bc.api.StreamEnd { error: .Some(bc.api.refuse("lost", why)) })
+    }
+}
+
+/// Ends what waits here only to open streams there, because the right for them is gone. That machine ends the streams.
+priv fn end_checks(mut c: Core, machine: u64) {
+    let k: u64 = 0
+    while k < c.links.tunnels.len() {
+        if c.links.tunnels[k].machine == machine && c.links.tunnels[k].check {
+            end_tunnel(mut c, k, bc.api.StreamEnd {})
+        } else { k += 1 }
+    }
+}
+
+/// The client is gone, or its stream could not be opened.
+priv fn drop_tunnel(mut c: Core, client: u64) {
+    let .Some(k) = tunnel_of(c, client) else { return }
+    let .Some(one) = c.links.tunnels.try_remove(k) else { return }
+    if one.far is .Some(channel) && c.links.by_number(one.machine) is .Some(m) {
+        tell_far(mut c, m, channel, bc.wire.CLOSE, [])
+    }
+}
+
+/// What the client of tunnel `t` has taken off the hands of this core since the last credit.
+priv fn taken(c: Core, t: Tunnel) -> u64 {
+    let .Some(i) = seat(c, t.client) else { return 0 }
+    t.held - std.num.min(t.held, c.clients[i].conn.backlog())
+}
+
+priv fn settle_tunnels(mut c: Core) {
+    for k in 0..c.links.tunnels.len() {
+        let done = taken(c, c.links.tunnels[k])
+        let .Some(far) = c.links.tunnels[k].far else { continue }
+        if done < bc.wire.CREDIT_LUMP { continue }
+        let .Some(m) = c.links.by_number(c.links.tunnels[k].machine) else { continue }
+        let .Some(l) = seat(c, c.links.machines[m].line) else { continue }
+        bc.wire.push_u32(mut c.clients[l].conn.tx, far, bc.wire.CREDIT, done.to_u32())
+        c.links.tunnels[k].held -= done
+    }
+}
+
+/// Whether credit waits to go back.
+priv fn tunnels_ready(c: Core) -> bool {
+    for t in c.links.tunnels {
+        if t.far is .Some(_) && taken(c, t) >= bc.wire.CREDIT_LUMP { return true }
+    }
+    false
+}

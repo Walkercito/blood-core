@@ -1,0 +1,216 @@
+namespace bc.launch
+
+/// The words by which a shell that starts asks this binary to become the program.
+pub const HELPER: str = "__resume"
+pub const FIRST: str = "--first"
+const MAX_FILE: u64 = 131072
+const PREFIX: str = "resume-"
+const READY: str = ".json"
+const HIDDEN: str = "(private)"
+
+/// A file that a helper has taken. No second one can take it.
+const TAKEN: str = ".claim"
+const KEY_LEN: u64 = 32
+const SHELLS: Vec<str> = ["bash", "zsh", "sh", "dash", "fish"]
+const INTERACTIVE: Vec<str> = ["-l", "-i", "-li", "-il", "--login"]
+const OTHERS: u32 = 63
+const SIGPIPE: i32 = 13
+const DEFAULT_ACTION: u64 = 0
+const HERE: i64 = -100
+const E2BIG: i32 = 7
+const NO_REPLACE: i64 = 1
+
+/// What the helper starts, and the shell for when it cannot.
+@derive(std.Json)
+pub struct Launch { argv: Vec<str>, cwd: str, shell: Vec<str> }
+
+/// The command that starts the program of the launch file `file` where the shell of a person would: after its startup
+/// files, which set `PATH` and more. The shell gets every path as an argument, so none can become a command.
+/// The `first` program of a terminal takes the place of the shell; behind any other the shell goes on.
+/// `.None` for a shell with arguments that cannot be kept.
+pub fn command(shell: Vec<str>, helper: str, file: str, first: bool) -> Option<Vec<str>> {
+    let name = file_name(shell[0])
+    if !SHELLS.contains(name) {
+        let words = [
+            "/bin/sh",
+            "-c",
+            if first { "exec \"$$1\" ${HELPER} \"$$2\" ${FIRST}" } else {
+                "\"$$1\" ${HELPER} \"$$2\"; shift 2; exec \"$$@\""
+            },
+            "sh",
+            helper.clone(),
+            file.clone(),
+        ].to_vec()
+        if !first { words.append_cloned(shell) }
+        return .Some(words)
+    }
+    let login = false
+    for i in 1..shell.len() {
+        if !INTERACTIVE.contains(shell[i]) { return .None }
+        if shell[i] != "-i" { login = true }
+    }
+    let startup = if login { "-lic" } else { "-ic" }
+    let stay = if login { "-li" } else { "-i" }
+    if name == "fish" {
+        let script = if first { "exec \"$$argv[1]\" ${HELPER} \"$$argv[2]\" ${FIRST}" } else {
+            "\"$$argv[1]\" ${HELPER} \"$$argv[2]\"; exec \"$$argv[3]\" ${stay}"
+        }
+        return .Some(
+            [shell[0].clone(), startup, script, helper.clone(), file.clone(), shell[0].clone()],
+        )
+    }
+    let script = if first { "exec \"$$1\" ${HELPER} \"$$2\" ${FIRST}" } else {
+        "\"$$1\" ${HELPER} \"$$2\"; exec \"$$0\" ${stay}"
+    }
+    .Some([shell[0].clone(), startup, script, shell[0].clone(), helper.clone(), file.clone()])
+}
+
+/// Nobody can guess it, so nobody can wait for it.
+pub fn new_name(id: u32) -> str needs { std.sys.Random } fails { std.os.Errno } {
+    "${PREFIX}${id}-${std.enc.hex_str(std.sys.Random.bytes(KEY_LEN / 2)?)}${READY}"
+}
+
+pub fn write(
+    dir: str,
+    name: str,
+    launch: Launch,
+) needs { std.sys.Fs } fails { std.sys.IoError, std.os.Errno } {
+    let text = std.json.encode(launch)
+    if text.len() > MAX_FILE { fail std.os.Errno { code: E2BIG } }
+    let path = "${dir}/${name}"
+    let fd = std.sys.Fs.open_mode_os(
+        std.path.OsPath.from_str(path),
+        .CreateNew,
+        bc.session.PRIVATE_FILE,
+    )?
+    let written = try {
+        std.sys.Fs.write_all(fd, std.bytes.of_str(text).view_of())?
+        Option<std.sys.IoError>.None
+    } catch { e => Option.Some(e) }
+    std.sys.Fs.close_quiet(move fd)
+    if written is .Some(e) {
+        std.sys.Fs.remove(path) ?? ()
+        fail e
+    }
+}
+
+/// Removes the launch files of `dir` that are not among `known`: the core that wrote them died, or their shell ended first.
+pub fn sweep(dir: str, known: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for entry in std.sys.Fs.list(dir)? {
+        let ready = "${std.text.strip_suffix(entry.name, TAKEN) ?? entry.name}"
+        if !ready.ends_with(READY) { ready = "${ready}${READY}" }
+        if is_name(ready) && !known.contains(ready) {
+            std.sys.Fs.remove("${dir}/${entry.name}") ?? ()
+        }
+    }
+}
+
+pub fn is_name(name: str) -> bool {
+    let rest = std.text.strip_suffix(std.text.strip_prefix(name, PREFIX) ?? "", READY) ?? ""
+    let parts = std.text.split(rest, "-")
+    if parts.len() != 2 || parts[0].is_empty() || !bc.resume.is_token(parts[1]) { return false }
+    for i in 0..parts[0].len() { if !std.text.is_ascii_digit(parts[0].byte(i)) { return false } }
+    true
+}
+
+/// A word of a command line as others may see it. While a program starts again, the path of its launch file is one.
+pub fn shown(word: str) -> str { if is_name(file_name(word)) { HIDDEN } else { word.clone() } }
+
+/// Becomes the program of the launch file `path`. When that cannot be, says so and returns, or as the `first` program
+/// of its terminal becomes a shell.
+pub fn run(
+    path: str,
+    first: bool,
+) needs { std.sys.Fs, std.sys.Env, std.sys.ProcSys, std.os.Libc, std.sys.Process, bc.child.Linux } {
+    let shell: Vec<str> = [std.sys.Env.var_non_empty("SHELL") ?? "/bin/sh"]
+    try {
+        provide { std.mem.Arena } {
+            let launch = take(path)?
+            if !launch.shell.is_empty() { shell = launch.shell.clone() }
+            bc.child.Linux.chdir(std.ffi.CStr.from_str(launch.cwd)?)?
+            become(launch.argv, .Some(launch.cwd.clone()))?
+        }
+    } catch { _ => { std.os.eprint("bc: could not resume the program\n") ?? () } }
+    if first { become(shell, .None) ?? () }
+}
+
+/// Reads and removes a launch file. Only one caller ever gets it, and only when nobody else can have written it.
+priv fn take(
+    path: str,
+) -> Launch needs { std.mem.Arena, std.sys.Fs, std.os.Libc, std.sys.Process, bc.child.Linux } fails { std.Malformed, std.sys.IoError, std.os.Errno, std.json.Bad } {
+    let dir = std.path.parent(path) ?? ""
+    if !dir.starts_with("/") || !is_name(file_name(path)) || !bc.resume.is_private(dir) {
+        fail std.os.Errno { code: std.os.EPERM }
+    }
+    let taken = "${std.text.strip_suffix(path, READY) ?? path}${TAKEN}"
+    bc.child.Linux.renameat2(
+        rename_call()?,
+        HERE,
+        std.ffi.CStr.from_str(path)?,
+        HERE,
+        std.ffi.CStr.from_str(taken)?,
+        NO_REPLACE,
+    )?
+    let fd = std.sys.Fs.open(taken, .ReadNonBlockNoFollow) catch {
+        e => {
+            std.sys.Fs.remove(taken) ?? ()
+            fail e
+        },
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.remove(taken)?
+    let uid = std.sys.stat_uid(fd.fstat()?)
+    let info = std.sys.Fs.stat_fd(fd)?
+    let mine = bc.resume.user() is .Some(me) && me == uid
+    if !mine || info.kind != .File || info.mode.to_u32() & OTHERS != 0 || info.len > MAX_FILE {
+        fail std.os.Errno { code: std.os.EPERM }
+    }
+    let bytes = std.bytes.Bytes.new()
+    while bytes.len() <= MAX_FILE && std.sys.Fs.read_some(fd, mut bytes)? > 0 {}
+    std.json.decode_bytes<Launch>(bytes.view_of())?
+}
+
+/// The last part of a path, or all of it when it ends with a slash.
+pub fn file_name(path: str) -> str {
+    let cut = std.text.rsplit_once(path, "/") catch {
+        std.NotFound { .. } => { return path.clone() },
+    }
+    if cut.after.is_empty() { path.clone() } else { cut.after.clone() }
+}
+
+/// Not every C library that this program may meet has a name for this call.
+priv fn rename_call() -> i64 fails { std.os.Errno } {
+    match std.os.host_arch_raw() {
+        .Some(.X86_64) => 316,
+        .Some(.Aarch64) => 276,
+        _ => fail std.os.Errno { code: std.os.ENOSYS },
+    }
+}
+
+/// Returns only with the reason why it could not. A folder of `PATH` that is not absolute is left out: it would name
+/// a program by where this one happens to be.
+priv fn become(
+    argv: Vec<str>,
+    cwd: Option<str>,
+) needs { std.sys.Env, std.sys.ProcSys } fails { std.os.Errno, std.Malformed } {
+    if argv.is_empty() || argv[0].is_empty() { fail std.os.Errno { code: std.os.ENOENT } }
+    let env = std.sys.Env.snapshot()
+    if cwd is .Some(path) { env = (move env).set("PWD", path)? }
+    std.sys.ProcSys.signal(SIGPIPE, DEFAULT_ACTION)
+    if argv[0].starts_with("/") {
+        std.sys.exec_replace(argv[0], argv, env)?
+        return
+    }
+    let last: i32 = std.os.ENOENT
+    for folder in std.text.split(std.sys.Env.var("PATH") ?? "", ":") {
+        if !folder.starts_with("/") { continue }
+        try {
+            std.sys.exec_replace("${folder}/${argv[0]}", argv, env)?
+        } catch {
+            std.os.Errno { code } => {
+                if code != std.os.ENOENT && code != std.os.ENOTDIR { last = code }
+            },
+        }
+    }
+    fail std.os.Errno { code: last }
+}

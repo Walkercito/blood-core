@@ -1,0 +1,9 @@
+namespace bc.session
+
+test "a socket brings its own holder and lock" {
+    assert beside("/run/e2e/core.sock", HOLDER) == "/run/e2e/holder.sock"
+    assert beside("/run/e2e/core.sock", LOCK) == "/run/e2e/core.lock"
+    assert beside("/run/mine.sock", HOLDER) == "/run/mine.holder.sock"
+    assert beside("/run/mine", HOLDER) == "/run/mine.holder.sock"
+    assert beside("/core.sock", HOLDER) == "/holder.sock"
+}

@@ -1,0 +1,67 @@
+/// Where members answered, so that `bc.quic` keeps places free for them while strangers use up the rest.
+namespace bc.net
+
+const MAX_SIGHTS: u64 = 512
+
+/// Home, work and two more. A hostile member can also bring no more than this.
+const MAX_SIGHTS_OF_ONE: u64 = 4
+const SIGHT_BYTES: u64 = 48
+
+@derive(Copy, Eq)
+priv struct Sight { key: bc.key.Key, place: [u8; 16] }
+
+/// Only a finished handshake with the key of a member of the own space gets an address in. The members of linked
+/// spaces do not count: their admins can make as many keys as they like. Order: the one seen last is the last.
+fn Node.note_sights(mut n: Node, now: u64) needs { bc.native.Quic } {
+    let before = n.sights.clone()
+    let sights = before.clone()
+    sights.retain(|s| n.logs[0].member(s.key) is .Some(_))
+    for p in n.peers {
+        if p.gone || p.stage != .Up || p.relay || n.logs[0].member(p.key) is .None { continue }
+        let .Some(place) = n.link.place(p.id) else { continue }
+        see(mut sights, Sight { key: p.key, place })
+    }
+    if sights == before { return }
+    n.sights = sights
+    n.expect_sights()
+    n.unsaved_sights = true
+    n.save_soon(now + SAVE_AFTER)
+}
+
+fn see(mut sights: Vec<Sight>, seen: Sight) {
+    let own = sights.filter(|s| s.key == seen.key)
+    if own.len() > 0 && own[own.len() - 1] == seen { return }
+    sights.retain(|s| s != seen)
+    if !own.contains(seen) && own.len() == MAX_SIGHTS_OF_ONE { sights.retain(|s| s != own[0]) }
+    if sights.len() == MAX_SIGHTS {
+        let _ = sights.remove(0) ?? seen
+    }
+    sights.push(seen)
+}
+
+fn Node.expect_sights(mut n: Node) {
+    let places: Vec<[u8; 16]> = []
+    for s in n.sights { places.push(s.place) }
+    n.link.expect(places)
+}
+
+fn pack_sights(sights: Vec<Sight>) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    for s in sights {
+        out.push_bytes(s.key.raw)
+        out.push_bytes(s.place)
+    }
+    out
+}
+
+fn unpack_sights(raw: [u8]) -> Vec<Sight> {
+    let out: Vec<Sight> = []
+    let r = std.bytes.Reader.new(raw)
+    while bc.space.array(mut r) is .Some(key) {
+        let .Some(rest) = r.take(16) else { break }
+        let place = [0u8; 16]
+        for i in 0..16 { place[i] = rest[i] }
+        out.push(Sight { key: bc.key.Key { raw: key }, place })
+    }
+    out
+}

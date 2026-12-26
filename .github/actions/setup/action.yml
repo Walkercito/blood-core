@@ -1,0 +1,31 @@
+name: Set up
+description: Installs Blood with the packages of bc, and builds or restores the native libraries.
+
+runs:
+  using: composite
+  steps:
+    - id: system
+      shell: bash
+      run: |
+        . /etc/os-release
+        echo "key=$VERSION_ID-$(uname -m)" >>"$GITHUB_OUTPUT"
+    - uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+      with:
+        path: .blood/native
+        key: native-${{ steps.system.outputs.key }}-${{ hashFiles('scripts/native.sh') }}
+    - shell: bash
+      env:
+        VERSION: 0.0.22
+        SHA256_x86_64: f2189452575967f00d754e8a9c67dc6a915f9d8e8110b65514dcf52547e20b7b
+        SHA256_arm64: 2a40114ff137097ea3910351f8859762712af567d5d4387ccf92ed15071da468
+      run: |
+        case "$(uname -m)" in aarch64) arch=arm64 ;; *) arch=x86_64 ;; esac
+        sum=SHA256_$arch
+        archive=$RUNNER_TEMP/blood.tar.gz
+        curl -fsSL -o "$archive" "https://github.com/anomalyco/blood/releases/download/v$VERSION/blood-$VERSION-linux-$arch.tar.gz"
+        echo "${!sum}  $archive" | sha256sum -c -
+        mkdir -p "$HOME/.blood/bin" "$HOME/.blood/toolchains/v$VERSION"
+        tar xzf "$archive" -C "$HOME/.blood/toolchains/v$VERSION"
+        ln -s "../toolchains/v$VERSION/blood" "$HOME/.blood/bin/blood"
+        "$HOME/.blood/bin/blood" pkg fetch
+        scripts/native.sh

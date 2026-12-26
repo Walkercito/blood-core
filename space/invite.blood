@@ -1,0 +1,246 @@
+namespace bc.space
+
+const INVITE: str = "bci1_"
+const CARD: str = "bcs1_"
+const CHECK: u64 = 4
+const SECRET: u64 = 16
+pub const MAX_PLACES: u64 = 8
+
+/// More relays than this would make the string too long to paste.
+const MAX_CARD_RELAYS: u64 = 2
+const MAX_CARD: u64 = 1536
+
+/// Seconds.
+pub const INVITE_LIFE: u64 = 600
+const MAX_INVITES: u64 = 64
+const INVITE_RECORD: u64 = 83
+
+/// Where to find a space and whom to expect there. With a secret it is an invite: whoever holds it can join once.
+/// Without one it holds nothing secret, and an admin of another space needs it to link the two. A log that does not meet
+/// `mark` is an old copy.
+pub struct Card {
+    pub space: [u8; 32],
+    pub key: bc.key.Key,
+    pub mark: Mark,
+    pub secret: Option<[u8; 16]>,
+    pub places: Vec<bc.native.Addr>,
+    pub relays: Vec<Relay>,
+}
+
+pub fn Card.text(c: Card) -> str needs { bc.native.Quic } {
+    let body = std.bytes.Bytes.new()
+    body.push_bytes(c.space)
+    body.push_bytes(c.key.raw)
+    if c.secret is .Some(s) { body.push_bytes(s) }
+    c.mark.push(mut body)
+    push_places(mut body, c.places)
+    let relays = std.num.min(c.relays.len(), MAX_CARD_RELAYS)
+    body.push_byte(relays.to_u8())
+    for r in c.relays[0..relays] {
+        body.push_bytes(r.key.raw)
+        push_text(mut body, r.at)
+    }
+    let check = bc.key.hash(body.view_of())
+    body.push_bytes(check[0..CHECK])
+    "${if c.secret is .Some(_) { INVITE } else { CARD }}${std.enc.base64_str(body.view_of(), .UrlNoPad)}"
+}
+
+/// The errors never repeat the text, because it can hold a secret.
+pub fn read_card(text: str) -> Card needs { bc.native.Quic } fails { Refusal } {
+    let invite = text.starts_with(INVITE)
+    if !invite && !text.starts_with(CARD) {
+        fail refuse(
+            "not_a_card",
+            "this is not an invite and not the card of a space; paste the whole string that bc printed",
+        )
+    }
+    let .Some(card) = decode_card(text, invite) else {
+        fail refuse(
+            "damaged_card",
+            "this string is damaged; paste it again, whole and without line breaks",
+        )
+    }
+    card
+}
+
+priv fn decode_card(text: str, invite: bool) -> Option<Card> needs { bc.native.Quic } {
+    if text.len() > MAX_CARD { return .None }
+    let raw = try {
+        std.enc.base64_decode_vec(std.bytes.of_str(text)[INVITE.len()..text.len()], .UrlNoPad)?
+    } catch { std.Malformed { .. } => return .None }
+    if raw.len() < CHECK { return .None }
+    let split = raw.len() - CHECK
+    if bc.key.hash(raw[0..split])[0..CHECK] != raw[split..raw.len()] { return .None }
+    let r = std.bytes.Reader.new(raw[0..split])
+    let space = array(mut r)?
+    let key = read_key(mut r)?
+    let secret: Option<[u8; 16]> = if invite { .Some(read_secret(mut r)?) } else { .None }
+    let mark = read_mark(mut r)?
+    let places = read_places(mut r)?
+    let relays: Vec<Relay> = []
+    let count = r.u8()?.to_u64()
+    if count > MAX_CARD_RELAYS { return .None }
+    for _ in 0..count {
+        let relay = read_key(mut r)?
+        let at = read_text(mut r)?
+        if !is_host(at) { return .None }
+        relays.push(Relay { key: relay, at })
+    }
+    if r.is_empty() { .Some(Card { space, key, mark, secret, places, relays }) } else { .None }
+}
+
+pub fn read_secret(mut r: std.bytes.Reader) -> Option<[u8; 16]> {
+    let raw = r.take(SECRET)?
+    let out = [0u8; 16]
+    for i in 0..SECRET { out[i] = raw[i] }
+    .Some(out)
+}
+
+/// Without the scope, which means nothing on another machine.
+pub fn push_places(mut out: std.bytes.Bytes, places: Vec<bc.native.Addr>) {
+    let count = std.num.min(places.len(), MAX_PLACES)
+    out.push_byte(count.to_u8())
+    for p in places[0..count] {
+        out.push_bytes(p.ip)
+        out.push_u16_be(p.port.to_u16())
+    }
+}
+
+pub fn read_places(mut r: std.bytes.Reader) -> Option<Vec<bc.native.Addr>> {
+    let count = r.u8()?.to_u64()
+    if count > MAX_PLACES { return .None }
+    let out: Vec<bc.native.Addr> = []
+    for _ in 0..count {
+        let raw = r.take(16)?
+        let ip = [0u8; 16]
+        for i in 0..16 { ip[i] = raw[i] }
+        let at = bc.native.Addr { ip, scope: 0, port: r.u16_be()?.to_u32(), near: bc.quic.ANY }
+        if bc.quic.is_place(at) { out.push(at) }
+    }
+    .Some(out)
+}
+
+/// What the one who joins gets. `by` is the key that used the invite.
+pub struct Invite {
+    pub hash: [u8; 32],
+    pub rights: Rights,
+    pub until: u64,
+    pub ends: u64,
+    pub by: Option<bc.key.Key>,
+}
+
+/// Safe to show: it comes from the hash and not from the secret.
+pub fn Invite.id(i: Invite) -> str {
+    let out = ""
+    std.enc.push_hex(mut out, i.hash, 4)
+    out
+}
+
+/// The open invites of this core. Only the hashes of the secrets are kept.
+pub struct Invites { pub all: Vec<Invite> }
+
+/// An invite ends with the membership it gives, or a late join would make a member that is over at once.
+pub fn Invites.make(
+    mut v: Invites,
+    rights: Rights,
+    until: u64,
+    clock: u64,
+) -> [u8; 16] needs { bc.native.Quic } fails { Refusal } {
+    v.forget_ended(clock)
+    in_time(until)?
+    if until != NEVER && until <= clock {
+        fail refuse("already_expired", "the member would expire before it joins; give a later time")
+    }
+    if v.all.len() >= MAX_INVITES {
+        fail refuse(
+            "too_many_invites",
+            "$MAX_INVITES invites are open; cancel some or wait until they end",
+        )
+    }
+    let secret = [0u8; 16]
+    bc.native.Quic.random(mut secret)
+    let ends = clock + INVITE_LIFE
+    v.all.push(
+        Invite {
+            hash: bc.key.hash(secret),
+            rights,
+            until,
+            ends: if until == NEVER { ends } else { std.num.min(ends, until) },
+            by: .None,
+        },
+    )
+    secret
+}
+
+/// The invite that this key may use. The key that took an invite can ask again, so a join that a crash cut off can
+/// finish; any other key is refused. The caller keeps `take` on the disk before it answers.
+pub fn Invites.find(
+    mut v: Invites,
+    secret: [u8; 16],
+    key: bc.key.Key,
+    clock: u64,
+) -> u64 needs { bc.native.Quic } fails { Refusal } {
+    v.forget_ended(clock)
+    let hash = bc.key.hash(secret)
+    let found: Option<u64> = .None
+    for i in 0..v.all.len() { if bc.key.same(v.all[i].hash, hash) { found = .Some(i) } }
+    let .Some(i) = found else {
+        fail refuse("invite_unknown", "this invite is wrong or has ended; ask for a new one")
+    }
+    if v.all[i].by is .Some(k) && k != key {
+        fail refuse(
+            "invite_used",
+            "another core used this invite; if that was not you, tell the admin and ask for a new one",
+        )
+    }
+    i
+}
+
+pub fn Invites.take(mut v: Invites, i: u64, key: bc.key.Key) { v.all[i].by = .Some(key) }
+
+pub fn Invites.cancel(mut v: Invites, id: str) fails { Refusal } {
+    let before = v.all.len()
+    v.all.retain(|i| i.id() != id)
+    if v.all.len() == before { fail refuse("no_invite", "there is no open invite with this id") }
+}
+
+/// A key that spent an invite may use it again to finish its join. After a `Recover` that would bring back whom it dropped.
+pub fn Invites.forget_spent(mut v: Invites) { v.all.retain(|i| i.by is .None) }
+
+priv fn Invites.forget_ended(mut v: Invites, clock: u64) { v.all.retain(|i| clock < i.ends) }
+
+pub fn Store.keep_invites(s: Store, v: Invites) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.new()
+    for i in v.all {
+        out.push_bytes(i.hash)
+        push_rights(mut out, i.rights)
+        out.push_u64_be(i.until)
+        out.push_u64_be(i.ends)
+        out.push_byte(if i.by is .Some(_) { 1 } else { 0 })
+        out.push_bytes(if i.by is .Some(k) { k.raw } else { [0u8; 32] })
+    }
+    bc.session.replace_private(s.path("invites"), out.view_of(), .Some(.Stable))?
+}
+
+/// A damaged file opens no invite.
+pub fn Store.invites(s: Store) -> Invites needs { std.sys.Fs } fails { std.sys.IoError } {
+    let v = Invites { all: [] }
+    if !std.sys.Fs.exists(s.path("invites"))? { return v }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(
+        s.path("invites"),
+        MAX_INVITES * INVITE_RECORD,
+    )?
+    let r = std.bytes.Reader.new(bytes.view_of())
+    while read_invite(mut r) is .Some(i) { v.all.push(i) }
+    v
+}
+
+priv fn read_invite(mut r: std.bytes.Reader) -> Option<Invite> {
+    let hash = array(mut r)?
+    let rights = read_rights(mut r)?
+    let until = r.u64_be()?
+    let ends = r.u64_be()?
+    let taken = r.u8()? != 0
+    let key = read_key(mut r)?
+    .Some(Invite { hash, rights, until, ends, by: if taken { .Some(key) } else { .None } })
+}

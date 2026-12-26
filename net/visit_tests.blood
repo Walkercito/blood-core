@@ -1,0 +1,88 @@
+namespace bc.net
+
+fn World.can_find(w: World, a: u64, b: u64) -> bool {
+    let key = w.cores[b].node[0].me
+    w.cores[a].node[0].book.find(key) is .Some(c) && c.places.len() > 0
+}
+
+test "a connection in use is not replaced by a call that was still looking for a way" {
+    provide { std.sys.Host, bc.native.Quic } {
+        let w = World.new()?
+        defer w.close()
+        w.gather(["b"])?
+        assert w.until(40, |w| w.can_find(0, 1) && w.can_find(1, 0))
+        let slow: u64 = if w.key(0).cmp(w.key(1)) == .Less { 0 } else { 1 }
+        let quick = 1 - slow
+        for i in 0..w.cores[quick].node[0].peers.len() {
+            w.cores[quick].node[0].end(i, bc.quic.CODE_DONE, "test", w.now)
+        }
+        assert w.until(1, |w| !w.one_way(slow, quick))
+        let there = w.key(quick)
+        let space = w.space(slow)
+        w.cores[slow].node[0].seek(there, space, false, true, w.now)
+        for t in 0..w.cores[slow].node[0].tries.len() {
+            w.cores[slow].node[0].tries[t].next = w.now + 2 * SECOND
+        }
+        let here = w.key(slow)
+        let _ = w.cores[quick].node[0].reach(here, w.now)?
+        assert w.until(1, |w| w.up(slow, quick))
+        w.pass(4)
+        assert w.up(slow, quick)
+        assert !w.told(slow, "down twice") && !w.told(quick, "down twice")
+    }
+}
+
+priv fn World.seeks(w: World, i: u64, key: bc.key.Key) -> bool {
+    w.cores[i].node[0].tries.any(|t| t.key == key && t.asked)
+}
+
+/// Lets a core look for a member that is away.
+priv fn World.want(
+    mut w: World,
+    i: u64,
+    key: bc.key.Key,
+) -> bool needs { std.sys.Host, bc.native.Quic } fails { bc.space.Refusal } {
+    for _ in 0..40 {
+        if w.cores[i].node[0].peers.any(|p| p.key == key && !p.gone) { w.pass(1) }
+    }
+    w.cores[i].node[0].tries.retain(|t| t.key != key)
+    let _ = w.cores[i].node[0].reach(key, w.now)?
+    w.pass(1)
+    w.seeks(i, key)
+}
+
+test "nobody but the member itself ends the search for it" {
+    provide { std.sys.Host, bc.native.Quic } {
+        let w = World.new()?
+        defer w.close()
+        w.gather(["b", "c"])?
+        assert w.until(40, |w| w.can_find(0, 1) && w.can_find(0, 2))
+        let away = w.key(1)
+        let member = bc.key.Seed.load("${w.cores[2].dir}/key")?
+        let hi = hello(w.space(0), false)
+        w.crash(1)?
+        w.crash(2)?
+        assert w.want(0, away)?
+        let _ = w.provoke(bc.key.Seed.new(), 0, hi.view_of())?
+        assert w.seeks(0, away)
+        assert w.want(0, away)?
+        let _ = w.provoke(member, 0, hi.view_of())?
+        assert w.seeks(0, away)
+    }
+}
+
+test "a key that is no member any more ends no connection" {
+    provide { std.sys.Host, bc.native.Quic } {
+        let w = World.new()?
+        defer w.close()
+        w.gather(["b", "c"])?
+        assert w.until(40, |w| w.can_find(0, 1) && w.up(0, 1) && w.up(0, 2))
+        let old = bc.key.Seed.load("${w.cores[2].dir}/key")?
+        w.crash(2)?
+        let _ = w.act(0, .Revoke { key: old.key() })?
+        w.pass(2)
+        let _ = w.provoke(old, 0, hello(w.space(0), false).view_of())?
+        assert w.up(0, 1) && !w.told(0, "down twice")
+        assert !w.cores[0].node[0].peers.any(|p| p.stage == .Up && p.key == old.key() && !p.gone)
+    }
+}

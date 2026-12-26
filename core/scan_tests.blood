@@ -1,0 +1,167 @@
+namespace bc.term
+
+priv fn shown(mut t: Term, output: str, size: u64) -> str {
+    let bytes = std.bytes.of_str(output)
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at < bytes.len() {
+        let to = std.num.min(at + size, bytes.len())
+        out.push_bytes(t.feed(bytes.view_range(at, to)).shown.view_of())
+        at = to
+    }
+    out.into_str_lossy()
+}
+
+test "a viewer gets everything but the questions answered here, wherever the output is cut" {
+    let said = "a\x1b[31mé€😀\x1b[6nb\x1b]0;t\x07\x1b[c\x1b]11;?\x1b\\c\x1b(B\x1b[?2048hd\x1bPq#0\x1b\\\x1b[1;2He"
+    for size in 1..60 {
+        let t = sample()
+        let got = shown(mut t, said, size)
+        assert !got.contains("\x1b[6n") && !got.contains("\x1b[c") && !got.contains("?2048")
+        for part in ["a\x1b[31mé€😀b", "\x1b]0;t\x07", "c\x1b(B", "d\x1bPq#0\x1b\\\x1b[1;2He"] {
+            assert got.contains(part)
+        }
+        assert bc.scan.text_of(std.bytes.of_str(got).view_of()).into_str_lossy() == "aé€😀bcde"
+    }
+}
+
+test "only the size mode is kept from viewers" {
+    for size in 1..20 {
+        assert shown(mut sample(), "a\x1b[?1049;2048;25hb", size) == "a\x1b[?1049;25hb"
+        assert shown(mut sample(), "a\x1b[?2048;1049lb", size) == "a\x1b[?2048;1049lb"
+    }
+}
+
+test "a program that asks for its size is told once, also when the mode was on" {
+    for asks in ["\x1b[?2048h", "\x1b[?1049;2048h", "\x1b[?2048;1049h"] {
+        let t = sample()
+        t.size_reports = .Core
+        for _ in 0..2 {
+            assert t.feed(std.bytes.of_str(asks).view_of()).replies.into_str_lossy()
+                == "\x1b[48;4;20;80;200t"
+        }
+        t.size_reports = .Viewer
+        assert t.feed(std.bytes.of_str(asks).view_of()).replies.is_empty()
+    }
+}
+
+test "a program that asks for its size without a viewer hears it from the next one, once" {
+    let t = sample()
+    let looks = bc.display.Display { cell: .Some([9, 18]) }
+    assert t.feed(b"\x1b[?2048h").replies.is_empty()
+    assert t.fit(4, 20, looks, true).into_str_lossy() == "\x1b[48;4;20;72;180t"
+    assert t.fit(4, 20, looks, true).is_empty()
+    assert t.fit(5, 20, looks, false).is_empty()
+    assert t.fit(4, 20, looks, true).into_str_lossy() == "\x1b[48;4;20;72;180t"
+    let _ = t.feed(b"\x1b[?2048l")
+    assert t.fit(5, 20, looks, true).is_empty()
+}
+
+test "a program hears of new colors only when they change" {
+    let t = sample()
+    let _ = t.feed(b"\x1b[?2031h")
+    let light = bc.display.Display { bg: .Some("#ffffff") }
+    assert t.fit(4, 20, light, false).into_str_lossy() == "\x1b[?997;2n"
+    assert t.fit(4, 20, light, false).is_empty()
+    assert t.fit(4, 20, bc.display.Display {}, false).into_str_lossy() == "\x1b[?997;1n"
+    assert t.feed(b"\x1b]11;?\x07").replies.into_str_lossy().contains("2828/2c2c/3434")
+}
+
+test "what a terminal says about its size is taken out of its answers" {
+    let said = b"a\x1b[48;24;80;1;2tb\x1b[48;5\x1b[48;1mc\x1b[I\x1b[48;1;2;3;4t"
+    assert bc.scan.without_reports(said).into_str_lossy() == "ab\x1b[48;5\x1b[48;1mc\x1b[I"
+}
+
+test "a painted line that wrapped is still one line" {
+    let t = sample()
+    let _ = t.feed(b"abcdefghijklmnopqrstuvwxyz")
+    let on = sample()
+    let paint = t.paint(50) ?? std.bytes.Bytes.new()
+    let _ = on.feed(paint.view_of())
+    let _ = on.fit(4, 40, bc.display.Display {}, false)
+    assert on.text(50).text.contains("abcdefghijklmnopqrstuvwxyz")
+}
+
+test "a sequence reaches viewers only when it is whole" {
+    let t = sample()
+    assert shown(mut t, "x\x1b[3", 100) == "x"
+    assert shown(mut t, "1", 100) == ""
+    assert shown(mut t, "my", 100) == "\x1b[31my"
+    assert shown(mut t, "a\x1bé_word", 100) == "a\x1bé_word"
+}
+
+/// Draws `t` over whatever `on` shows, and compares what a person and their keyboard would notice.
+priv fn same_after_paint(mut t: Term, mut on: vt.Terminal) -> bool {
+    let .Some(paint) = t.paint(50) else { return false }
+    let .Some(held) = t.screen else { return false }
+    let from = held.view()
+    on.feed(paint.view_of())
+    let (a, b) = (from.modes(), on.modes())
+    let modes = a.app_cursor == b.app_cursor && a.app_keypad == b.app_keypad
+        && a.bracketed_paste == b.bracketed_paste && a.insert_mode == b.insert_mode
+        && a.focus_events == b.focus_events && a.autowrap == b.autowrap && a.origin == b.origin
+        && a.cursor_visible == b.cursor_visible && a.sync_output == b.sync_output
+    let mouse = a.mouse_tracking == b.mouse_tracking && a.mouse_encoding == b.mouse_encoding
+    let keys = a.modify_other_keys == b.modify_other_keys
+        && from.kitty_flags().bits() == on.kitty_flags().bits()
+    let at = from.cursor().row == on.cursor().row && from.cursor().col == on.cursor().col
+    modes && mouse && keys && at && from.is_alt_screen() == on.is_alt_screen()
+        && from.format_plain(0) == on.format_plain(0) && a.reverse_video == b.reverse_video
+        && a.newline_mode == b.newline_mode && a.alt_scroll == b.alt_scroll
+}
+
+test "a paint gives any screen the same text, cursor and modes" {
+    let cases: Vec<str> = [
+        "",
+        "one\r\ntwo\r\nthree\r\nfour\r\nfive\r\nsix",
+        "12345678901234567890wrapped",
+        "\x1b[2;3r\x1b[?6hx\x1b[?25l",
+        "main\x1b[?1049h\x1b[2;4Halt\x1b[?1h\x1b=\x1b[?2004h\x1b[?1003h\x1b[?1006h\x1b[>5u",
+        "\x1b[4h\x1b[?7l\x1b[?1004h\x1b[>4;2m\x1b[?1000h\x1b[31mred",
+        "half \x1b[3",
+        "top\r\n\r\n\r\nlast",
+        "\x1b[44mone\x1b[K\r\n\x1b[K\x1b[m\r\n",
+        "\x1b[3g\x1b[1G\x1bH\x1b[2G\x1bH\x1b[20G\x1bH\x1b[?5h\x1b[20h\x1b[H",
+    ]
+    for said in cases {
+        let t = sample()
+        let _ = t.feed(std.bytes.of_str(said).view_of())
+        let clean = vt.Terminal.new(4, 20)
+        assert same_after_paint(mut t, mut clean)
+        assert t.screen is .Some(from) && from.view().format_vt(0) == clean.format_vt(0)
+        for dirt in cases {
+            let used = vt.Terminal.new(4, 20)
+            used.feed(std.bytes.of_str(dirt).view_of())
+            assert same_after_paint(mut t, mut used)
+        }
+    }
+}
+
+test "a paint of a screen that is nearly empty is short" {
+    let t = sample()
+    let _ = t.fit(40, 120, bc.display.Display {}, false)
+    let _ = t.feed(b"$ date\r\n$ ")
+    assert t.paint(100) is .Some(paint) && paint.len() < 400
+}
+
+test "a paint asks for focus events and win32 input in sequences of their own" {
+    for end in ["l", "h"] {
+        let t = sample()
+        let _ = t.feed(std.bytes.of_str("\x1b[?2004;1004;9001$end").view_of())
+        let text = if t.paint(0) is .Some(paint) { paint.into_str_lossy() } else { "" }
+        assert text.contains("\x1b[?1004$end") && text.contains("\x1b[?9001$end")
+    }
+}
+
+test "a paint carries the title and the last report" {
+    let t = sample()
+    say(mut t, "state=blocked:title=b2s=:app=x")
+    let _ = t.feed(std.bytes.of_str("\x1b]2;name\x07").view_of())
+    let seen = sample()
+    if t.paint(0) is .Some(paint) {
+        let _ = seen.feed(paint.view_of())
+    }
+    assert seen.info.title == "name"
+    assert seen.info.status is .Some(s) && s.state == "blocked" && s.title == .Some("ok")
+        && s.app == .Some("x")
+}

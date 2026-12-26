@@ -1,0 +1,59 @@
+namespace bc.core
+
+const RELAY_KEY: str = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+
+test "a duration is a whole number with a unit, up to a hundred years" {
+    assert seconds("7d")? == 604800 && seconds("90s")? == 90 && seconds("2h")? == 7200
+    for wrong in [
+        "",
+        "d",
+        "7",
+        "0d",
+        "-1d",
+        "1.5h",
+        "7w",
+        "7 d",
+        "36501d",
+        "99999999999999999999s",
+    ] {
+        let kind = try {
+            let _ = seconds(wrong)?
+            "ok"
+        } catch { bc.api.Refusal { kind, .. } => kind }
+        assert kind == "invalid_params"
+    }
+}
+
+test "a level is one of the four words" {
+    assert level("none")? == .Nothing && level("see")? == .See
+    assert level("talk")? == .Talk && level("full")? == .Full
+    for wrong in ["", "Full", "admin", "\u{1b}[31m"] {
+        let kind = try {
+            let _ = level(wrong)?
+            "ok"
+        } catch { bc.api.Refusal { kind, .. } => kind }
+        assert kind == "invalid_params"
+    }
+}
+
+test "a relay is a key and a host with a port, and is told as it was given" {
+    for url in ["${RELAY_KEY}@relay.example:4433", "${RELAY_KEY}@127.0.0.1:1"] {
+        assert relay_url(read_relay(url)?) == url
+    }
+    for wrong in [
+        "",
+        "relay.example:4433",
+        "${RELAY_KEY}@relay.example",
+        "${RELAY_KEY}@relay.example:0",
+        "${RELAY_KEY}@relay.example:65536",
+        "${RELAY_KEY}@:4433",
+        "abcd@relay.example:4433",
+        "${RELAY_KEY}@relay example:4433",
+    ] {
+        let kind = try {
+            let _ = read_relay(wrong)?
+            "ok"
+        } catch { bc.api.Refusal { kind, .. } => kind }
+        assert kind == "invalid_params"
+    }
+}

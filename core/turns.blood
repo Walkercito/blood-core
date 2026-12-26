@@ -1,0 +1,169 @@
+namespace bc.core
+
+/// How long output is drawn before the clients of the core have their turn.
+const DRAW_NS: u64 = 5000000
+
+/// How long nothing is drawn after a sequence that took that much longer: a client needs many short steps for one answer.
+const PAUSE_NS: u64 = 2000000
+
+/// How long the requests of one client are done before the others have their turn.
+const SERVE_NS: u64 = 1000000
+
+/// The least that one terminal gets of that while others wait too.
+const SHARE_NS: u64 = 1000000
+
+/// How long the end of a program waits until the last of its output is drawn, and how long if somebody ended it.
+const LAST_NS: u64 = 10000000000
+const LAST_OF_KILLED_NS: u64 = 1000000000
+
+/// How long clients of a new core wait for screens that cost much to draw.
+const REPLAY_NS: u64 = 100000000
+
+/// The holder leaves the output of a program unread from `MUCH` until it is down to `LITTLE`.
+const MUCH: u64 = 262144
+const LITTLE: u64 = 65536
+
+/// Where nothing is read any more from a holder that does not know `HOLD`.
+const TOO_MUCH: u64 = 4194304
+
+/// Until when this step of the core may draw. The time runs from the first output that it draws.
+priv fn draws_by(mut c: Core) -> u64 needs { std.sys.Clock } {
+    if c.draws_by == 0 { c.draws_by = std.sys.Clock.now() + DRAW_NS }
+    c.draws_by
+}
+
+/// Output has come from the program in terminal `i`. While one waits for its turn, all wait for theirs.
+priv fn printed(
+    mut c: Core,
+    i: u64,
+    output: [u8],
+) needs { std.sys.Clock, std.sys.Fs, std.os.Libc, std.sys.Process } {
+    let at = if c.behind || c.draws_from > std.sys.Clock.now() { 0 } else {
+        draw_some(mut c, i, output, draws_by(mut c))
+    }
+    if at == output.len() && !c.terms[i].repeats() { return }
+    c.terms[i].coming.push_bytes(output[at..output.len()])
+    c.behind = true
+    hold(mut c, i)
+}
+
+priv fn hold(mut c: Core, i: u64) {
+    let n = c.terms[i].coming.len()
+    let on = n > if c.terms[i].held { LITTLE } else { MUCH }
+    if on == c.terms[i].held { return }
+    c.terms[i].held = on
+    tell(mut c, c.terms[i].id, bc.holder.HOLD, bc.holder.Hold { on })
+}
+
+/// Gives each terminal that is behind its turn, and starts the next time with the one after the last.
+priv fn draw_due(
+    mut c: Core,
+) needs { std.sys.Clock, std.sys.Fs, std.os.Libc, std.sys.Process } {
+    if c.behind && std.sys.Clock.now() >= c.draws_from { draw_waiting(mut c) }
+    if c.draws_by == 0 { return }
+    let now = std.sys.Clock.now()
+    if now > c.draws_by + PAUSE_NS { c.draws_from = now + PAUSE_NS }
+}
+
+priv fn draw_waiting(
+    mut c: Core,
+) needs { std.sys.Clock, std.sys.Fs, std.os.Libc, std.sys.Process } {
+    let waiting: u64 = 0
+    for t in c.terms { if t.behind() { waiting += 1 } }
+    let by = draws_by(mut c)
+    let share = std.num.max(DRAW_NS / std.num.max(waiting, 1), SHARE_NS)
+    let first = c.drawn_last + 1
+    for k in 0..c.terms.len() {
+        let i = (first + k) % c.terms.len()
+        if !c.terms[i].behind() { continue }
+        let now = std.sys.Clock.now()
+        if now >= by { break }
+        c.drawn_last = i
+        catch_up(mut c, i, now + share)
+    }
+    c.behind = c.terms.any { t => t.behind() }
+}
+
+priv fn catch_up(
+    mut c: Core,
+    i: u64,
+    by: u64,
+) needs { std.sys.Clock, std.sys.Fs, std.os.Libc, std.sys.Process } {
+    let output = std.bytes.Bytes.new()
+    std.mem.swap(mut output, mut c.terms[i].coming)
+    let at = draw_some(mut c, i, output.view_of(), by)
+    if at < output.len() {
+        output.consume(at)
+        std.mem.swap(mut output, mut c.terms[i].coming)
+    }
+    hold(mut c, i)
+    if c.terms[i].whole is .Some(whole) && c.terms[i].seen >= whole && !c.terms[i].repeats() {
+        c.terms[i].whole = .None
+        resume_first(mut c, i)
+    }
+    if c.terms[i].ended is .Some((how, at)) {
+        let last = at + if c.terms[i].killed { LAST_OF_KILLED_NS } else { LAST_NS }
+        c.terms[i].ended = .None
+        if c.stop_by is .None && c.terms[i].behind() && std.sys.Clock.now() < last {
+            c.terms[i].ended = .Some((how, at))
+        } else { finish(mut c, i, how) }
+    }
+}
+
+/// The program in terminal `i` has ended. What it printed before that is drawn first.
+priv fn exited(
+    mut c: Core,
+    i: u64,
+    how: bc.holder.Exited,
+) needs { std.sys.Clock, std.os.Libc, std.sys.Fs } {
+    if c.stop_by is .Some(_) || !c.terms[i].behind() { return finish(mut c, i, how) }
+    c.terms[i].ended = .Some((how, std.sys.Clock.now()))
+}
+
+/// Draws the first of `output` until `by`, does what that asks, and gives how much it was.
+priv fn draw_some(
+    mut c: Core,
+    i: u64,
+    output: [u8],
+    by: u64,
+) -> u64 needs { std.sys.Clock, std.sys.Fs, std.os.Libc, std.sys.Process } {
+    let now = std.sys.Clock.now()
+    if now >= by || output.is_empty() && !c.terms[i].repeats() { return 0 }
+    c.terms[i].size_reports = size_reports(c, c.terms[i].id)
+    c.terms[i].crowded = crowded(c, i)
+    let heard = bc.term.Heard.new()
+    let at: u64 = 0
+    let end = std.num.min(output.len(), heard_before(c, c.terms[i]) ?? output.len())
+    loop {
+        at += c.terms[i].part(output[at..end], mut heard)
+        if at == end && !c.terms[i].repeats() || std.sys.Clock.now() >= by { break }
+    }
+    let new = if c.terms[i].whole is .Some(whole) { c.terms[i].seen > whole } else { true }
+    if new {
+        c.terms[i].heard_at = now
+        if c.terms[i].reader.take() is .Some(r) {
+            r.heard(now)
+            c.terms[i].reader = .Some(r)
+        }
+    }
+    answer_output(mut c, i, heard)
+    show(mut c, i, heard.shown.view_of())
+    listen(mut c, i, heard.shown.view_of())
+    if new && heard.news.any({ one => one is .Status(_, _) }) && c.terms[i].info.pid is .Some(pid) {
+        let front = in_front(pid)
+        c.terms[i].reporter = if front == c.terms[i].front { front } else { .None }
+    }
+    if c.terms[i].outran_its_record() { keep_soon(mut c) }
+    if !heard.news.is_empty() {
+        keep_news(mut c, heard.news)
+        emit_news(mut c, i, heard.news)
+    }
+    hear_reports(mut c, i, heard.reports)
+    if new { look_soon(mut c, i) }
+    at
+}
+
+/// Whether clients would find a screen that is not yet as the core before this one had it.
+priv fn half_drawn(c: Core) -> bool needs { std.sys.Clock } {
+    c.behind && (c.terms.any { t => t.whole is .Some(_) }) && std.sys.Clock.now() < c.opens_by
+}

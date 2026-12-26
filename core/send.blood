@@ -1,0 +1,140 @@
+namespace bc.core
+
+/// How long a program that reports its status has to show that it took a message.
+const START_NS: u64 = 5000 * MS
+
+/// Types a message for the program.
+priv fn send(
+    mut c: Core,
+    client: u64,
+    request: str,
+    a: bc.ask.Send,
+) needs { std.sys.Clock, std.os.Libc, std.sys.Fs } fails { bc.api.Refusal } {
+    let i = named(c, a.terminal)?
+    let hold = Hold {
+        whole: true,
+        force: a.force,
+        only_if: a.only_if.clone(),
+        settle: .Some(std.sys.Clock.now() + SETTLE_LIMIT_NS),
+    }
+    let caller = a.caller ?? ""
+    let deadline = if a.wait { patience(mut c, a.timeout)? } else { timeout(a.timeout)? }
+    if hold.only_if is .Some(want) && want != "idle" && want != "working" {
+        fail bc.api.refuse("invalid_params", "if is idle or working")
+    }
+    check_up(c, i)?
+    if a.text.len() > MAX_TEXT {
+        fail bc.api.refuse("invalid_params", "the text is longer than ${MAX_TEXT} bytes")
+    }
+    if objection(c.terms[i], hold) is .Some(why) { fail why }
+    if number(caller) is .Some(id) && find(c, id) is .Some(k) && parent_of(c, k) == .Some(i) {
+        c.terms[k].spoke = true
+        seen_by(mut c, k, c.terms[i].info.address.clone())
+    }
+    told_between(mut c, caller, c.terms[i].info.address.clone())
+    let from = sender(c, i, caller)
+    if from is .Some(_) { c.config.refresh() }
+    let by = author(c, client, a.force)
+    let said = said_by(c, i, by, a.text, caller)? ?? tagged(c, from, a.text, "")
+    let steps = message(c.terms[i], said)
+    check_room(c, i, weight_of_all(steps), by)?
+    let ticket = type_in(mut c, i, move steps, .Some(hold), by)
+    let wait = Wait.new(client, request, c.terms[i].id, .Typed(ticket), deadline)
+    wait.stay = a.wait
+    wait.caller = caller.clone()
+    c.waits.push(wait)
+}
+
+/// Who `caller` is to the program in terminal `i`, when both are agents: programs that report what they do. A person, a
+/// shell or a dialog gets the bare text.
+priv fn sender(c: Core, i: u64, caller: str) -> Option<str> {
+    let to = c.terms[i].info
+    if !to.reported || caller == to.address { return .None }
+    if std.text.contains(caller, bc.api.SCRIPT) { return .None }
+    if std.text.contains(caller, "/") { return .Some(in_tag(caller)) }
+    let .Some(k) = find(c, number(caller) ?? 0) else { return .None }
+    let from = c.terms[k].info
+    if !from.reported { return .None }
+    .Some(if from.name is .Some(n) { "${caller} ${in_tag(n)}" } else { caller.clone() })
+}
+
+/// `text` as it cannot end the attribute or the tag that it stands in.
+priv fn in_tag(text: str) -> str {
+    let out = ""
+    for ch in bc.api.clean(text).chars() {
+        if ch != '"' && ch != '<' && ch != '>' { std.text.push_scalar(mut out, ch) }
+    }
+    out
+}
+
+/// The text with a tag that says who sent it, and how to reach them if `reach` does. The person can turn that off with
+/// the notes.
+priv fn tagged(c: Core, from: Option<str>, text: str, reach: str) -> str {
+    let .Some(who) = from else { return text.clone() }
+    if !c.config.last.notes { return text.clone() }
+    tag(who, text, reach)
+}
+
+priv fn tag(who: str, text: str, reach: str) -> str {
+    let answer = if reach.is_empty() { "" } else {
+        " reach=\"bc send ${in_tag(reach)} when done or stuck\""
+    }
+    "<bc from=\"${who}\"${answer}>${text}</bc>"
+}
+
+/// Why a message must not be typed now.
+priv fn objection(t: bc.term.Term, hold: Hold) -> Option<bc.api.Refusal> {
+    let word = t.info.word()
+    let name = t.info.address.clone()
+    if !hold.force && word == .Some("blocked") {
+        let kind = if t.info.question() is .Some(k) { " ($k)" } else { "" }
+        return .Some(
+            bc.api.refuse(
+                "blocked",
+                "$name is blocked${kind}; read its question, then use force to answer it",
+            ),
+        )
+    }
+    if hold.only_if is .Some(want) && word != .Some(want.clone()) {
+        return .Some(
+            bc.api.refuse(
+                "status_mismatch",
+                "$name is ${word ?? "silent"}, not ${want}; nothing was typed",
+            ),
+        )
+    }
+    if !hold.force && word == .Some(bc.term.UNKNOWN) {
+        return .Some(
+            bc.api.refuse(
+                "blocked",
+                "the last report of $name may be lost, so it may be blocked on a question; read it, then use force",
+            ),
+        )
+    }
+    .None
+}
+
+/// What came of a message that was typed in turn `before`. The program has until `by` to react.
+priv fn sent(t: bc.term.Term, w: Wait, before: u64, by: u64, now: u64) -> Option<
+    bc.api.SendResult,
+> {
+    let late = if w.deadline is .Some(d) { now >= d } else { false }
+    let took = t.info.turn > before || t.info.word() != w.said || t.info.word() == .Some("working")
+    let started: Option<bool> = if !t.info.reported { .None } else { .Some(took) }
+    if started == .Some(false) && t.up() && now < by && !late { return .None }
+    let wait: Option<bc.api.WaitResult> = .None
+    if w.stay {
+        if started == .Some(false) && t.up() && now >= by {
+            wait = .Some(result_of(t.info, false, "not_started"))
+        } else {
+            let .Some(end) = outcome(
+                t,
+                w,
+                t.info.turn > before || started == .Some(true) && t.rests(),
+                late,
+            ) else { return .None }
+            wait = .Some(end)
+        }
+    }
+    .Some(bc.api.SendResult { ok: true, status: w.said.clone(), turn: before, started, wait })
+}

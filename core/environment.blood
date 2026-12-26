@@ -1,0 +1,155 @@
+namespace bc.core
+
+/// What only the shell or terminal that started the core had. A program would take that terminal for its own.
+const LOCAL: Vec<str> = [
+    "BC_TERMINAL_ID",
+    "BC_TERMINAL_SOCKET",
+    TOKEN,
+    bc.login.SELF,
+    bc.child.RUNTIME,
+    bc.child.SCOPE,
+    "SSH_CONNECTION",
+    "SSH_CLIENT",
+    "SSH_TTY",
+    "TERM",
+    "COLORTERM",
+    "TERM_PROGRAM",
+    "TERM_PROGRAM_VERSION",
+    "PWD",
+    "OLDPWD",
+]
+const TERM: str = "xterm-256color"
+const COLORS: str = "truecolor"
+
+/// The terminal whose answers the emulator gives.
+const EMULATED: str = "ghostty"
+
+/// Programs choose features by it, so it is that of the reference, whose answers the emulator is held to.
+const EMULATED_VERSION: str = "1.3.2-dev"
+const X_SOCKETS: str = "/tmp/.X11-unix"
+const MAX_SOCKETS: u64 = 4194304
+
+/// The environment of a new terminal: the core's own, with `extra` over it. `cwd` keeps a path through a link
+/// as it was asked for, which the system does not. Only `token` can name one: that of another terminal is of no use.
+priv fn environment(
+    address: str,
+    socket: str,
+    cwd: str,
+    extra: std.Map<str, str>,
+    token: Option<bc.resume.Resume>,
+    scope: str,
+    desktop: std.Map<str, str>,
+) -> Vec<bc.holder.EnvVar> needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    let env = inherited(desktop)
+    for (k, v) in [
+        ("TERM", TERM),
+        ("COLORTERM", COLORS),
+        ("TERM_PROGRAM", EMULATED),
+        ("PWD", cwd.clone()),
+    ] { env.insert(k.clone(), v.clone()) }
+    if !extra.contains("TERM_PROGRAM") {
+        env.insert("TERM_PROGRAM_VERSION", EMULATED_VERSION.clone())
+    }
+    for (k, v) in extra.entries() { env.insert(k.clone(), v.clone()) }
+    env.insert("BC_TERMINAL_ID", address.clone())
+    env.insert("BC_TERMINAL_SOCKET", socket.clone())
+    for name in [TOKEN, bc.child.RUNTIME] { env.remove(name) }
+    if token is .Some(r) { env.insert(TOKEN.clone(), r.token.clone()) }
+    env.insert(bc.child.SCOPE.clone(), scope.clone())
+    let all: Vec<bc.holder.EnvVar> = []
+    for (k, v) in env.entries() { all.push(bc.holder.EnvVar { name: k.clone(), value: v.clone() }) }
+    all
+}
+
+/// The terminal that a program with `extra` in its environment takes its own for. The version of ours goes only
+/// with our name.
+priv fn identity(extra: std.Map<str, str>) -> str {
+    let version = if extra.contains("TERM_PROGRAM") { "" } else { EMULATED_VERSION }
+    let name = extra.lookup("TERM_PROGRAM") ?? EMULATED
+    let whole = "${name} ${extra.lookup("TERM_PROGRAM_VERSION") ?? version}"
+    bc.api.clip(std.text.trim(whole), bc.term.MAX_FIELD)
+}
+
+/// The core's environment as its programs get it. A display that has gone since the core started is left out:
+/// a program that finds one tries it, and fails or waits. `desktop` goes over what the core has.
+priv fn inherited(desktop: std.Map<str, str>) -> std.Map<
+    str,
+    str,
+> needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    let env = std.Map<str, str>.new()
+    for (k, v) in std.sys.Env.vars() {
+        if !LOCAL.contains(k) && !bc.manager.SERVICE.contains(k) {
+            env.insert(k.clone(), v.clone())
+        }
+    }
+    for (k, v) in desktop.entries() { env.insert(k.clone(), v.clone()) }
+    if env.lookup("DISPLAY") is .Some(display) && x_socket(display) is .Some(path) && gone(path)
+        && !listed(path) {
+        env.remove("DISPLAY")
+        env.remove("XAUTHORITY")
+    }
+    if env.lookup("WAYLAND_DISPLAY") is .Some(display) {
+        let home = env.lookup("XDG_RUNTIME_DIR")
+        if (display.starts_with("/") || home is .Some(_))
+            && gone(if display.starts_with("/") { display } else { "${home ?? ""}/${display}" }) {
+            env.remove("WAYLAND_DISPLAY")
+        }
+    }
+    env
+}
+
+/// The socket of a display on this computer. One with a host name may come over TCP or ssh, and has none.
+priv fn x_socket(display: str) -> Option<str> {
+    let rest = std.text.strip_prefix(display, "unix:") ?? std.text.strip_prefix(display, ":") ?? ""
+    let number = std.num.parse_u32(std.text.split(rest, ".")[0]) catch {
+        std.Malformed { .. } => { return .None },
+        std.Overflow { .. } => { return .None },
+    }
+    .Some("${X_SOCKETS}/X${number}")
+}
+
+/// Only no socket, or nobody behind it, proves that a server is gone; a busy one is there.
+priv fn gone(path: str) -> bool needs { std.os.Libc, std.sys.Fs } {
+    let fd = std.os.unix_connect_nonblocking(path) catch {
+        std.os.Errno { code } => { return code == std.os.ENOENT || code == std.os.ECONNREFUSED },
+    }
+    std.sys.Fs.close_quiet(move fd)
+    false
+}
+
+/// An X server may listen without a file, under the same name.
+priv fn listed(path: str) -> bool needs { std.sys.Fs } {
+    let all = std.sys.Fs.read_regular_bounded("/proc/net/unix", MAX_SOCKETS) catch {
+        std.sys.IoError { .. } => { return true },
+    }
+    std.text.from_utf8_lossy(all.view_of()).contains(" @${path}\n")
+}
+
+/// `wanted` as the environment of the next core of this session. Without a `PATH` it would find no program.
+priv fn next_environment(wanted: std.Map<str, str>) -> Vec<
+    str,
+> needs { std.sys.Env } fails { bc.api.Refusal } {
+    if (wanted.lookup("PATH") ?? "").is_empty() {
+        fail bc.api.advise(
+            "invalid_params",
+            "the environment has no PATH",
+            "send the whole environment of a shell, or leave it out",
+        )
+    }
+    let all: Vec<str> = []
+    for (k, v) in wanted.entries() {
+        if k.is_empty() || k.contains("=") {
+            fail bc.api.refuse(
+                "invalid_params",
+                "${bc.api.clip(k, MAX_NAME)} is not a name for a variable",
+            )
+        }
+        let pair = "${k}=${v}"
+        no_nul(pair)?
+        if !bc.session.PLACES.contains(k) && k != TOKEN && k != bc.login.SELF { all.push(pair) }
+    }
+    for name in bc.session.PLACES {
+        if std.sys.Env.var(name) is .Some(v) { all.push("${name}=${v}") }
+    }
+    all
+}

@@ -1,0 +1,77 @@
+namespace bc.reach
+
+priv fn refused(r: Route) -> bool {
+    try {
+        r.check()?
+        false
+    } catch { bc.api.Refusal { .. } => true }
+}
+
+test "a target or a command that could be an option or a second line is refused" {
+    for bad in ["", "-oProxyCommand=x", "a b", "a\nb", "a\tb", "a\x1bb"] {
+        assert refused(Route { target: bad.clone() })
+    }
+    for bad in ["  ", "a\nb"] { assert refused(Route { via: bad.clone() }) }
+    assert refused(Route { target: "box", via: "docker exec c sh -c" })
+    assert refused(Route { target: "box", session: "a b" })
+    assert !refused(Route { target: "me@box:2222", session: "work" })
+    assert !refused(Route { via: "docker exec -i c sh -c" })
+}
+
+test "the host is what is left without user and port" {
+    for (target, host) in [
+        ("box", "box"),
+        ("me@box", "box"),
+        ("me@box:22", "box"),
+        ("ssh://me@box:22", "box"),
+        ("me@[::1]:22", "::1"),
+        ("fe80::1", "fe80::1"),
+    ] {
+        assert Route { target: target.clone() }.host() == host
+    }
+}
+
+test "ssh gets an address without brackets, and its port apart" {
+    for (target, goal) in [
+        ("box", "-- box"),
+        ("me@box", "-- me@box"),
+        ("me@box:22", "-p 22 -- me@box"),
+        ("ssh://me@box:22", "-- ssh://me@box:22"),
+        ("::1", "-- ::1"),
+        ("me@fe80::1", "-- me@fe80::1"),
+        ("[::1]", "-- ::1"),
+        ("me@[::1]", "-- me@::1"),
+        ("[::1]:2222", "-p 2222 -- ::1"),
+        ("me@[::1]:2222", "-p 2222 -- me@::1"),
+        ("ssh://me@[::1]:2222", "-p 2222 -- me@::1"),
+        ("ssh://[::1]", "-- ::1"),
+    ] {
+        let r = Route { target: target.clone() }
+        assert !refused(r) && std.text.join(r.goal(), " ") == goal
+    }
+    for bad in ["[]", "[-x]:1", "[::1", "[::1]x", "[::1]:", "[::1]:-1", "me@[::1]:1:2"] {
+        assert refused(Route { target: bad.clone() })
+    }
+}
+
+test "the target goes to ssh after the options" {
+    let argv = Route { target: "me@box:2222" }.command("true", "/run")
+    let n = argv.len()
+    assert argv[n - 3] == "--" && argv[n - 2] == "me@box" && argv[n - 4] == "2222"
+        && argv[n - 1] == "true"
+    assert argv.contains("BatchMode=yes")
+    let via = Route { via: "docker exec -i c sh -c" }.command("true", "/run")
+    assert via == ["/bin/sh", "-c", "docker exec -i c sh -c \"$$1\"", "sh", "true"]
+}
+
+test "the last words of the program say why the line closed" {
+    let box = Route { target: "box" }
+    assert explain(box, "motd\nblood-core is not installed here\n").kind == "bc_missing"
+    assert explain(box, "me@box: Permission denied (publickey,password).\n").kind == "needs_login"
+    assert explain(Route { via: "x" }, "Permission denied (publickey).").kind == "unreachable"
+    let far = explain(box, "ssh: connect to host box port 22: Connection timed out\r\n")
+    assert far.message == "cannot reach box: ssh: connect to host box port 22: Connection timed out"
+    let lost = explain(box, "one\n\x1b[31mNo route\x07\n\n")
+    assert lost.kind == "unreachable" && lost.message == "[31mNo route"
+    assert explain(box, "").message == "the connection closed"
+}

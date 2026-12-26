@@ -1,0 +1,275 @@
+/// The same log at every member. Who has more sends it; what comes in counts only after `bc.space` checked it.
+namespace bc.net
+
+fn Node.ask(mut n: Node, i: u64, h: u64) {
+    if n.peers[i].told.get(h) { return }
+    n.peers[i].told.set(h)
+    n.peers[i].owed.push(.Heads { held: h })
+}
+
+fn Peer.mark_of(p: Peer, h: u64) -> Option<bc.space.Mark> {
+    if p.named.find(|x| x.held == h) is .Some(x) { .Some(x.mark.clone()) } else { .None }
+}
+
+/// A linked space is asked for only after the entries that link it, because before them the peer does not know it.
+fn Node.ask_linked(mut n: Node, i: u64, h: u64) {
+    if h > 0 && n.shares(i, h) { n.ask(i, h) }
+}
+
+/// A peer names its heads once for each log, and again only after a better `Recover`: so it cannot make this core send a
+/// log again and again. A log that is not shared is no fault of a member: it may not have heard yet that the link ended.
+fn Node.answer(mut n: Node, i: u64, space: [u8; 32], move mark: bc.space.Mark) -> bool {
+    let .Some(h) = n.held(space) else { return n.peers[i].stage == .Up }
+    if !n.shares(i, h) { return n.peers[i].stage == .Up }
+    if n.peers[i].named.find_index(|x| x.held == h) is .Some(k) {
+        let ours = n.logs[h].rank()
+        let (before, after) = (n.peers[i].named[k].mark.rank, mark.rank)
+        if after <= before { return false }
+        n.peers[i].named[k].mark = mark
+        if after.cmp(ours) == before.cmp(ours) { return true }
+    } else { n.peers[i].named.push(Named { held: h, mark }) }
+    n.owe_log(i, h)
+    if n.peers[i].stage == .Up && n.logs[h].state is .Some(state) {
+        for m in state.members {
+            if m.key != n.peers[i].key { n.peers[i].owed.push(.Place { key: m.key }) }
+        }
+    }
+    if h == 0 && n.peers[i].stage == .Up { for other in 1..n.logs.len() { n.ask_linked(i, other) } }
+    true
+}
+
+/// What the peer lacks by what it named, and that this is all. Nobody needs its own log back from a linked space, apart
+/// from a better `Recover`.
+fn Node.owe_log(mut n: Node, i: u64, h: u64) {
+    let .Some(mark) = n.peers[i].mark_of(h) else { return }
+    if !n.logs[h].log.is_empty() && !(n.is_guest_at(i, h) && mark.rank == n.logs[h].rank()) {
+        for index in n.logs[h].log[0].lacking(mark) {
+            n.peers[i].owed.push(.Entry { held: h, index })
+        }
+    }
+    n.peers[i].owed.push(.Done { held: h })
+}
+
+/// This core is only a guest where the peer is a member.
+priv fn Node.is_guest_at(n: Node, i: u64, h: u64) -> bool {
+    h > 0 && n.logs[h].id == n.peers[i].space
+}
+
+/// An entry from a peer that is in. False when it is not a true entry of this log. A guest brings nothing to the log of
+/// this space: a removed admin could use it to bring what the members do not take from the admin any more.
+fn Node.learn(mut n: Node, i: u64, h: u64, raw: [u8], now: u64) -> bool needs { bc.native.Quic } {
+    if n.rescue(h, raw, now) { return true }
+    if h == 0 && n.peers[i].space != n.logs[0].id { return true }
+    let fresh = n.logs[h].take(raw) catch {
+        bc.space.BadEntry { why } => return why == .Gap && n.peers[i].mark_of(h) is .Some(m)
+            && m.rank != n.logs[h].rank(),
+    }
+    if fresh == .Old { return true }
+    let last = n.logs[h].log[0].len() - 1
+    n.pass_on(h, last, .Some(i), now)
+    if n.logs[h].log[0].removes(last) { n.save_soon(now) }
+    true
+}
+
+fn Node.pass_on(mut n: Node, h: u64, first: u64, from: Option<u64>, now: u64) {
+    n.save_soon(now + SAVE_AFTER)
+    let rank = n.logs[h].rank()
+    for i in 0..n.peers.len() {
+        if from is .Some(f) && f == i { continue }
+        if n.peers[i].gone || n.peers[i].stage != .Up || n.is_guest_at(i, h) { continue }
+        if !(n.peers[i].mark_of(h) is .Some(m) && m.rank == rank) { continue }
+        for index in first..n.logs[h].log[0].len() {
+            n.peers[i].owed.push(.Entry { held: h, index })
+        }
+    }
+}
+
+/// An entry from a stranger. It changes only the copy of that stranger, unless the recovery key vouches for it.
+fn Node.prove(mut n: Node, i: u64, h: u64, raw: [u8], now: u64) -> bool needs { bc.native.Quic } {
+    if n.logs[h].id != n.peers[i].space { return false }
+    if n.rescue(h, raw, now) { return true }
+    let known = !n.logs[h].log.is_empty()
+    if known && n.logs[h].log[0].knows(bc.key.hash(raw)) { return true }
+    n.peers[i].proved += 1
+    if known && n.peers[i].proved > MAX_PROOF {
+        n.end(i, CODE_REFUSED, "too_far_behind", now)
+        return true
+    }
+    if n.peers[i].trial.is_empty() {
+        if known {
+            let lacks = n.logs[h].log[0].lacks(raw) catch {
+                bc.space.BadEntry { why } => return why == .Gap,
+            }
+            if !lacks { return true }
+        }
+        if !n.make_place(i, now) {
+            n.end(i, bc.quic.CODE_BUSY, "busy", now)
+            return true
+        }
+        if !known {
+            let log = n.logs[h].begin(raw) catch { bc.space.BadEntry { .. } => return false }
+            n.peers[i].trial.push(move log)
+            return true
+        }
+        n.peers[i].trial.push(n.logs[h].log[0].clone())
+    }
+    let _ = n.peers[i].trial[0].take(raw) catch {
+        bc.space.BadEntry { why } => {
+            if n.peers[i].trial[0].await_past(raw) is .Some(copy) && copy.is_whole() {
+                n.outgrow(h, copy.rank, now)
+                return true
+            }
+            return why == .Gap
+        },
+    }
+    true
+}
+
+/// One address holds one copy at most. The holder of a place gives it up after a moment.
+priv fn Node.make_place(mut n: Node, i: u64, now: u64) -> bool needs { bc.native.Quic } {
+    let from = n.link.place(n.peers[i].id)
+    let (taken, oldest, same) = (0u64, i, i)
+    for j in 0..n.peers.len() {
+        if n.peers[j].trial.is_empty() || n.peers[j].gone { continue }
+        taken += 1
+        if from is .Some(_) && n.link.place(n.peers[j].id) == from { same = j }
+        if oldest == i || n.peers[j].since < n.peers[oldest].since { oldest = j }
+    }
+    let goes = if same != i { same } else { oldest }
+    if same == i && taken < MAX_TRIALS { return true }
+    if now < n.peers[goes].since + TRIAL_TIME { return false }
+    n.end(goes, bc.quic.CODE_BUSY, "busy", now)
+    true
+}
+
+/// The stranger brought all it has. What it brought counts only if it makes the stranger a member: otherwise a revoked
+/// admin could come with a new key and fill the log.
+fn Node.judge(mut n: Node, i: u64, h: u64, now: u64) -> bool needs { bc.native.Quic } {
+    if n.logs[h].id != n.peers[i].space { return false }
+    if n.out is .Some(_) {
+        n.end(i, CODE_REFUSED, "not_ready", now)
+        return true
+    }
+    if n.caller_at(i) is .Some(_) {
+        n.rise(i, now)
+        return true
+    }
+    if n.peers[i].trial.is_empty() {
+        n.end(i, CODE_REFUSED, n.why_not(i), now)
+        return true
+    }
+    let state = n.peers[i].trial[0].state()
+    let caller = if h == 0 { n.judged(state, n.peers[i].key, state) } else {
+        let .Some(home) = n.logs[0].state else { return false }
+        if !home.meets_marks(n.peers[i].trial[0]) {
+            n.end(i, CODE_REFUSED, "log_too_old", now)
+            return true
+        }
+        if n.peers[i].trial[0].rank() < n.logs[h].passed {
+            n.end(i, CODE_REFUSED, TOO_LONG, now)
+            return true
+        }
+        n.judged(home, n.peers[i].key, state)
+    }
+    if caller is .None {
+        n.end(i, CODE_REFUSED, n.why_not(i), now)
+        return true
+    }
+    let trial = std.mem.replace(mut n.peers[i].trial, [])
+    if n.logs[h].log.is_empty() {
+        n.logs[h].log = trial
+        n.logs[h].stale = true
+        n.logs[h].unsaved = true
+        n.pass_on(h, 0, .Some(i), now)
+    } else {
+        for index in trial[0].missing(n.logs[h].mark().heads) {
+            if !n.learn(i, h, trial[0].raw(index), now) { return false }
+        }
+    }
+    n.refresh()
+    n.rise(i, now)
+    true
+}
+
+/// The peer sent all that this core lacked. When its heads are not all here it named entries that it did not give.
+fn Node.done(mut n: Node, i: u64, h: u64, now: u64) needs { bc.native.Quic } {
+    let .Some(mark) = n.peers[i].mark_of(h) else { return }
+    if h == 0 && n.peers[i].space != n.logs[0].id || mark.rank < n.logs[h].rank() { return }
+    let whole = mark.rank == n.logs[h].rank()
+        && (n.logs[h].log.is_empty() || n.logs[h].log[0].is_sealed() || n.logs[h].knows(mark.heads))
+    if !whole && n.logs[h].is_outgrown() && mark.rank <= n.logs[h].passed {
+        n.end(i, CODE_REFUSED, TOO_LONG, now)
+        return
+    }
+    if !whole {
+        n.end(i, CODE_BROKEN, "log_incomplete", now)
+        return
+    }
+    let own = n.logs[h].id
+    if h == 0 && n.joining is .Some(_)
+        && n.doors.any(
+            |c| c.space == own && !n.logs[0].log.is_empty() && !n.logs[0].log[0].meets(c.mark),
+        ) {
+        n.end(i, CODE_REFUSED, "log_too_old", now)
+        return
+    }
+    n.peers[i].level_with.set(h)
+    n.refresh()
+    if n.is_here(h) {
+        if own == n.peers[i].space { n.peers[i].vouched = false }
+        n.doors.retain(|c| c.space != own)
+    }
+    if h == 0 && n.joining is .Some(_) && n.logs[0].member(n.me) is .Some(_) {
+        n.joining = .None
+        n.save_soon(now)
+        n.news.push(.Ready)
+        n.announce(now)
+    }
+    n.checked = 0
+}
+
+/// Recomputes what the logs say. A space that is linked now gets a place for its log and the peers are asked for it; one
+/// that is no longer linked is as if it had never been asked for.
+fn Node.refresh(mut n: Node) {
+    let before = if n.logs[0].state is .Some(home) { home.links.clone() } else { [] }
+    let relays = n.known_relays()
+    for h in 0..n.logs.len() {
+        if !n.logs[h].stale { continue }
+        n.logs[h].stale = false
+        n.version += 1
+        n.logs[h].state = .Some(n.logs[h].log[0].state())
+        n.checked = 0
+    }
+    for h in 1..n.logs.len() {
+        let passed = n.logs[h].is_outgrown()
+        if !passed && n.logs[h].passed != bc.space.UNBROKEN {
+            n.logs[h].passed = bc.space.UNBROKEN
+            n.unsaved_passed = true
+        }
+        let behind = passed
+            || n.logs[h].log.len() > 0 && n.logs[0].state is .Some(home)
+                && !home.meets_marks(n.logs[h].log[0])
+        n.logs[h].behind = behind
+    }
+    if n.known_relays() != relays { n.next_visit = n.last }
+    let after = if n.logs[0].state is .Some(home) { home.links.clone() } else { return }
+    for x in before {
+        if after.any(|y| y.space == x.space) { continue }
+        let .Some(h) = n.held(x.space) else { continue }
+        for p in mut n.peers {
+            p.told.clear(h)
+            p.level_with.clear(h)
+            p.named.retain(|a| a.held != h)
+        }
+    }
+    for x in after {
+        let there = n.held(x.space)
+        if there is .None {
+            n.logs.push(Held.empty(x.space, bc.space.LINKED_LIMITS))
+        } else if before.any(|y| y.space == x.space) { continue }
+        let h = there ?? n.logs.len() - 1
+        for i in 0..n.peers.len() {
+            if n.peers[i].stage == .Up && n.peers[i].mark_of(0) is .Some(_) { n.ask_linked(i, h) }
+        }
+    }
+}

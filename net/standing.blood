@@ -1,0 +1,160 @@
+/// Who may be here right now, and what they may do.
+namespace bc.net
+
+fn Node.synced(n: Node, h: u64) -> u64 {
+    if n.peers.any(|p| p.level_with.get(h) && !p.relay && !p.gone) { n.clock() } else {
+        n.logs[h].synced
+    }
+}
+
+fn Node.held(n: Node, space: [u8; 32]) -> Option<u64> { n.logs.find_index(|h| h.id == space) }
+
+fn Node.caller_at(n: Node, i: u64) -> Option<bc.space.Caller> {
+    let home = n.logs[0].state?
+    let h = n.held(n.peers[i].space)?
+    if !n.counts(h) { return .None }
+    n.judged(home, n.peers[i].key, n.logs[h].state?)
+}
+
+/// What an admin does so that whom this connection belongs to may do more.
+pub fn Node.remedy(n: Node, id: bc.quic.Id, needed: bc.space.Level) -> Option<str> {
+    let i = n.peers.find_index(|p| p.id == id && !p.gone)?
+    let home = n.logs[0].state?
+    let h = n.held(n.peers[i].space)?
+    .Some(home.remedy(n.me, n.peers[i].key, n.logs[h].state?, needed))
+}
+
+fn Node.judged(n: Node, home: bc.space.State, key: bc.key.Key, theirs: bc.space.State) -> Option<
+    bc.space.Caller,
+> {
+    if n.serves { home.client(key, theirs, n.clock()) } else {
+        home.caller(n.me, key, theirs, n.clock())
+    }
+}
+
+/// The members of this space hear about every space it is linked with, a guest only about its own and this one.
+fn Node.shares(n: Node, i: u64, h: u64) -> bool {
+    if h == 0 || n.logs[h].id == n.peers[i].space { return true }
+    if n.peers[i].space != n.logs[0].id { return false }
+    n.is_linked(n.logs[h].id)
+}
+
+fn Node.is_linked(n: Node, space: [u8; 32]) -> bool {
+    n.logs[0].state is .Some(home) && home.links.any(|x| x.space == space)
+}
+
+/// The log of a space stays here after its link ended, so that a new link does not bring back whom it revoked.
+fn Node.counts(n: Node, h: u64) -> bool { h == 0 || !n.logs[h].behind && n.is_linked(n.logs[h].id) }
+
+fn Node.is_here(n: Node, h: u64) -> bool { n.logs[h].state is .Some(_) && !n.logs[h].behind }
+
+/// The log where this key is a member now.
+fn Node.found_in(n: Node, key: bc.key.Key) -> Option<u64> {
+    for h in 0..n.logs.len() {
+        if n.logs[h].member(key) is .Some(_) { if n.counts(h) { return .Some(h) } }
+    }
+    .None
+}
+
+fn Node.why_not(n: Node, i: u64) -> str {
+    let p = n.peers[i]
+    if p.space != n.logs[0].id && !n.is_linked(p.space) { return "not_linked" }
+    if n.logs[0].revokes(p.key) || n.logs.any(|h| h.id == p.space && h.revokes(p.key)) {
+        return "key_revoked"
+    }
+    if n.logs.any(|h| h.id == p.space && h.is_outgrown()) { return TOO_LONG }
+    if n.logs.any(|h| h.id == p.space && h.behind) { return "log_too_old" }
+    if n.logs.any(|h| h.id == p.space && h.member(p.key) is .Some(m) && m.is_over(n.clock())) {
+        return "expired"
+    }
+    "not_member"
+}
+
+/// Runs after every change and every second: who is no longer a member loses the connection, and who may do less is
+/// reported.
+fn Node.review(mut n: Node, now: u64) needs { bc.native.Quic } {
+    n.refresh()
+    n.forget_waiting(now)
+    if n.checked == n.clock() { return }
+    n.checked = n.clock()
+    if n.joining is .None && !n.serves && n.logs[0].state is .Some(home) {
+        let mine = home.member(n.me)
+        let why = if home.sealed { "space_sealed" } else if home.revoked.contains(n.me) {
+            "key_revoked"
+        } else if mine is .Some(m) { if m.is_over(n.clock()) { "expired" } else { "" } } else {
+            "not_member"
+        }
+        if why.len() > 0 { if !n.is_done() { n.set_out(why) } } else if (n.out is .Some(_)
+            || n.told_out)
+            && !n.leaving {
+            n.out = .None
+            n.bears = false
+            if n.told_out {
+                n.told_out = false
+                n.news.push(.Ready)
+            }
+        }
+    }
+    for i in 0..n.peers.len() {
+        if n.peers[i].gone { continue }
+        if n.peers[i].stage != .Up {
+            if n.peers[i].knocked && n.caller_at(i) is .Some(_) { n.rise(i, now) } else if now
+                >= n.peers[i].since + GREETING { n.end(i, bc.quic.CODE_SLOW, "slow", now) }
+            continue
+        }
+        let .Some(caller) = n.caller_at(i) else {
+            if n.is_done() {
+                n.part(i, now)
+                continue
+            }
+            if n.peers[i].level is .Some(_) || !n.may_stay(i) {
+                n.end(i, CODE_REFUSED, n.why_not(i), now)
+            }
+            continue
+        }
+        let id = n.peers[i].id
+        if n.peers[i].level is .Some(old) {
+            if old != caller.level { n.news.push(.Level { id, level: caller.level }) }
+        } else { n.news.push(.Up { id, caller: caller.clone() }) }
+        n.peers[i].level = .Some(caller.level)
+    }
+    n.note_sights(now)
+    if n.out is .Some(why) && !n.told_out && !n.peers.any(|p| !p.gone) {
+        n.told_out = true
+        n.news.push(.Out { why: why.clone() })
+    }
+}
+
+fn Node.part(mut n: Node, i: u64, now: u64) needs { bc.native.Quic } {
+    if n.peers[i].until is .Some(t) {
+        if t <= now { n.end(i, bc.quic.CODE_DONE, "left", now) }
+        return
+    }
+    n.peers[i].until = .Some(now + PARTING)
+    if n.peers[i].level is .Some(_) {
+        n.news.push(.Down { id: n.peers[i].id, key: n.peers[i].key, why: "left" })
+    }
+    n.peers[i].level = .None
+    n.peers[i].asked = false
+}
+
+fn Node.set_out(mut n: Node, why: str) {
+    if (n.out ?? "") == why { return }
+    n.out = .Some(why.clone())
+    n.told_out = false
+    n.checked = 0
+    if n.is_done() {
+        n.tries = []
+        n.next_visit = n.last + if n.bears { VISIT_EVERY } else { RETURN_EVERY }
+    }
+}
+
+/// No caller, and yet the connection has a purpose.
+fn Node.may_stay(n: Node, i: u64) -> bool { n.is_vouched(i) || n.may_help(i) || n.is_my_relay(i) }
+
+/// A core that is out still asks members for the log: an admin may have given it more time, its clock was wrong, or the
+/// recovery key brought it back. It can do nothing else with them.
+fn Node.may_help(n: Node, i: u64) -> bool {
+    n.out is .Some(_) && n.peers[i].dialed && n.peers[i].space == n.logs[0].id
+        && n.logs[0].member(n.peers[i].key) is .Some(_)
+}

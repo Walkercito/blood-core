@@ -1,0 +1,86 @@
+namespace bc.core
+
+test "a kill and the losses in a row outlive the core" {
+    let kept = Kept {
+        info: bc.term.sample().info.clone(),
+        seen: 0,
+        killed: true,
+        losses: 3,
+        started_ms: 7,
+    }
+    let saved = std.json.decode<Saved>(std.json.encode(Saved { next: 2, terminals: [kept] }))?
+    let (_, terms) = repair(saved)
+    assert (terms[0].killed, terms[0].losses, terms[0].started_ms) == (true, 3, 7)
+}
+
+test "a state from before has no kill, and an absurd one is bounded" {
+    let info = std.json.encode(bc.term.sample().info)
+    let (_, old) = repair(
+        std.json.decode<Saved>("{\"next\":2,\"terminals\":[{\"info\":${info},\"seen\":0}]}")?,
+    )
+    assert (old[0].killed, old[0].losses) == (false, 0)
+    let most: u64 = 18446744073709551615
+    let (_, odd) = repair(
+        std.json.decode<Saved>(
+            "{\"next\":2,\"terminals\":[{\"info\":${info},\"seen\":0,\"losses\":${most},\"started_ms\":${most}}]}",
+        )?,
+    )
+    assert (odd[0].losses, odd[0].started_ms) == (PAUSES_MS.len(), MAX_PRINTED)
+}
+
+test "what programs ask for leaves room for the records and can always be read again" {
+    assert has_room(0, MAX_WISHED) && !has_room(1, MAX_WISHED) && !has_room(MAX_WISHED, 1)
+    assert MAX_WISHED + MAX_RECORDS < MAX_STATE
+}
+
+test "what a killed writer left unfinished goes, also in the folder of a space" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new_in("/tmp", "bc")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let space = "${spaces(dir.path())}/one"
+        std.sys.Fs.make_dir_all(space)?
+        for folder in [dir.path(), space] {
+            std.sys.Fs.write("${folder}/whole", std.bytes.of_str("stays"))?
+            let half = std.sys.AtomicFile.create("${folder}/half", 384)?
+            defer std.sys.AtomicFile.abort(move half)
+            assert std.sys.Fs.list(folder)?.any({ one => std.text.contains(one.name, STAGED) })
+            sweep_staged(dir.path())?
+            assert !std.sys.Fs.list(folder)?.any({ one => std.text.contains(one.name, STAGED) })
+            assert std.sys.Fs.exists("${folder}/whole")?
+        }
+    }
+}
+
+test "a stop that asks for no writer passes over no kill and no wish that was forgotten" {
+    provide { std.sys.Host, bc.native.Quic, std.os.Libc, std.sys.ProcSys } {
+        let home = std.r#test.TempDir.new_in("/tmp", "bc")?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let dir = "${home.path()}/own"
+        std.sys.Fs.create_dir_mode(dir, bc.session.PRIVATE)?
+        let shared = "${home.path()}/shared"
+        std.sys.Fs.create_dir_mode(shared, 488)?
+        let holder = bc.local.listen("${dir}/h")?
+        defer bc.local.Door.close(move holder)
+        let c = Core.open(
+            bc.local.listen("${dir}/c")?,
+            bc.conn.Conn.new(std.sys.Unix.connect("${dir}/h")?),
+            [],
+            Past.read(dir, dir)?,
+            "${dir}/config",
+            "${dir}/c",
+            .None,
+        )?
+        defer Core.close(move c)
+        assert untouched(c) && resumes(mut c) && untouched(c)
+        c.shelf.dir = shared
+        assert !resumes(mut c) && !untouched(c)
+        c.shelf.save_at = .None
+        c.terms.push(bc.term.sample())
+        assert !untouched(c)
+        kill(mut c, 0)
+        c.terms[0].info.state = "finished"
+        assert !untouched(c)
+        c.shelf.dirty = false
+        assert untouched(c)
+    }
+}

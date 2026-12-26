@@ -1,0 +1,424 @@
+/// The connections of a core, and the frames that come and go over the first stream of each.
+namespace bc.net
+
+fn Node.end(mut n: Node, i: u64, code: u64, why: str, now: u64) needs { bc.native.Quic } {
+    n.link.close(n.peers[i].id, code, why, now)
+    n.lost(i, why, now)
+}
+
+fn Node.lost(mut n: Node, i: u64, why: str, now: u64) needs { bc.native.Quic } {
+    if n.peers[i].relay { n.lost_relay(i, now) } else {
+        for h in 0..n.logs.len() {
+            if n.peers[i].level_with.get(h) { n.logs[h].synced = n.clock() }
+        }
+    }
+    n.peers[i].gone = true
+    let p = n.peers[i]
+    let key = p.key
+    if p.level is .Some(_) {
+        n.news.push(.Down { id: p.id, key: p.key, why: why.clone() })
+    } else if p.asked && !n.peers.any(|o| o.key == key && o.stage == .Up && !o.gone) {
+        n.news.push(.Unreachable { key: p.key, why: why.clone() })
+    }
+}
+
+fn Node.on(mut n: Node, e: bc.quic.Event, now: u64) needs { bc.native.Quic } {
+    match e {
+        .Arrived { id, key, from } => n.arrived(id, key, from, now),
+        .Connected { id } => n.connected(id, now),
+        .Stream { id, stream, fresh, read, write } => {
+            if stream != CONTROL {
+                if n.at(id) is .Some(i) {
+                    if n.serves || n.peers[i].relay {
+                        n.end(i, CODE_BROKEN, "protocol", now)
+                        return
+                    }
+                    n.peers[i].used = true
+                }
+                n.lines.push(.Line { id, stream, fresh, read, write })
+                return
+            }
+            if read && n.at(id) is .Some(i) { n.peers[i].readable = true }
+        },
+        .Closed { id, end } => {
+            let why = if end.reason.len() > 0 { end.reason.clone() } else { name_of(end.by) }
+            if n.at(id) is .Some(i) {
+                let refused = end.by == .Peer && end.code == CODE_REFUSED
+                if refused && !n.peers[i].relay && n.joining is .Some(_) && !PASSING.contains(why)
+                    && n.doors.any(|d| d.key == n.peers[i].key) {
+                    n.doors = []
+                    n.refused = .Some(why.clone())
+                }
+                if n.leaving && refused && why == "key_revoked"
+                    && n.logs[0].member(n.peers[i].key) is .Some(m) && m.admin { n.set_out(why) }
+                if refused && n.peers[i].relay {
+                    if n.peers[i].space == n.logs[0].id { n.turned_away = .Some(why.clone()) }
+                    n.end_riders(id, why, now)
+                }
+                n.lost(i, why, now)
+                return
+            }
+            for t in 0..n.tries.len() {
+                let before = n.tries[t].ids.len()
+                n.tries[t].ids.retain(|x| x != id)
+                if n.tries[t].ids.len() < before {
+                    n.tries[t].next = now
+                    n.tries[t].why = why.clone()
+                }
+            }
+        },
+    }
+}
+
+priv fn name_of(by: bc.quic.Closer) -> str {
+    match by {
+        .Protocol => "protocol",
+        .Silence => "silence",
+        .SlowHandshake => "no_answer",
+        .Reset => "restarted",
+        .WrongKey => "wrong_key",
+        .Nobody => "closed",
+        .Me => "closed",
+        .Peer => "closed",
+    }
+}
+
+fn Node.at(n: Node, id: bc.quic.Id) -> Option<u64> { n.peers.find_index(|p| p.id == id && !p.gone) }
+
+fn Node.greet(
+    mut n: Node,
+    id: bc.quic.Id,
+    key: bc.key.Key,
+    from: bc.native.Addr,
+    space: [u8; 32],
+    dialed: bool,
+    vouched: bool,
+    asked: bool,
+    relay: bool,
+    share: u64,
+    now: u64,
+) {
+    n.peers.push(
+        Peer {
+            id,
+            key,
+            from,
+            dialed,
+            vouched,
+            asked,
+            relay,
+            used: false,
+            since: now,
+            stage: .Greeting,
+            space,
+            share,
+            inbox: std.bytes.Bytes.new(),
+            readable: false,
+            busy: false,
+            outbox: std.bytes.Bytes.new(),
+            owed: [],
+            paid: 0,
+            told: std.BitSet.new(),
+            named: [],
+            level_with: std.BitSet.new(),
+            trial: [],
+            proved: 0,
+            level: .None,
+            doors: [],
+            knocked: false,
+            ways: no_ways(),
+            until: .None,
+            gone: false,
+        },
+    )
+}
+
+/// Members do not take the places of guests, so a crowd of strangers cannot keep them out. A removed member is a guest:
+/// it can bring the news that the recovery key put it back.
+fn Node.arrived(
+    mut n: Node,
+    id: bc.quic.Id,
+    key: bc.key.Key,
+    from: bc.native.Addr,
+    now: u64,
+) needs { bc.native.Quic } {
+    let share = n.found_in(key)
+    let has_place = n.peers.count(|p| p.key == key && !p.gone) < MAX_SAME_KEY
+        && if share is .Some(h) { n.has_share(h) } else { n.link.host(id) }
+    if !has_place {
+        n.link.close(id, bc.quic.CODE_BUSY, "busy", now)
+        return
+    }
+    if share is .Some(_) { n.link.admit(id) }
+    n.greet(id, key, from, n.logs[0].id, false, false, false, false, share ?? 0, now)
+}
+
+priv fn Node.has_share(n: Node, h: u64) -> bool {
+    h == 0
+        || n.peers.count(|p| p.share == h && !p.gone) < LINKED_SHARE
+            && n.peers.count(|p| p.share > 0 && !p.gone) < LINKED_SHARES
+}
+
+fn Node.connected(mut n: Node, id: bc.quic.Id, now: u64) needs { bc.native.Quic } {
+    let .Some(t) = n.tries.find_index(|t| t.ids.contains(id)) else { return }
+    let won = n.tries.swap_remove(t) catch { std.NotFound { .. } => return }
+    for other in won.ids { if other != id { n.link.close(other, bc.quic.CODE_DONE, "", now) } }
+    let from = if n.link.peer(id) is .Some(p) { p.1 } else { return }
+    let _ = n.link.start(id)
+    n.greet(id, won.key, from, won.space, true, won.vouched, won.asked, won.relay, 0, now)
+    let i = n.peers.len() - 1
+    push_frame(
+        mut n.peers[i].outbox,
+        .Hello { version: VERSION, space: n.logs[0].id, joining: n.joining is .Some(_) },
+    )
+    if won.relay {
+        n.link.trust_relay(id)
+        if n.joining is .Some(j) {
+            for d in n.doors {
+                push_frame(mut n.peers[i].outbox, .Door { hash: bc.key.hash(j.secret), key: d.key })
+            }
+        }
+    } else if n.joining is .Some(j) {
+        push_frame(mut n.peers[i].outbox, .Join { secret: j.secret, name: j.name.clone() })
+    }
+}
+
+fn Node.hear(mut n: Node, i: u64, now: u64) needs { std.sys.Fs, bc.native.Quic } {
+    if n.peers[i].readable {
+        let id = n.peers[i].id
+        let inbox = std.mem.replace(mut n.peers[i].inbox, std.bytes.Bytes.new())
+        let room = MAX_INBOX - inbox.len()
+        let got = n.link.recv(id, CONTROL, mut inbox, room)
+        n.peers[i].readable = inbox.len() == MAX_INBOX
+        n.peers[i].inbox = inbox
+        if got != .More {
+            n.end(i, CODE_BROKEN, "protocol", now)
+            return
+        }
+    } else if !n.peers[i].busy { return }
+    n.peers[i].busy = true
+    for _ in 0..FRAMES_A_STEP {
+        let pulled = pull_frame(mut n.peers[i].inbox) catch {
+            Broken { .. } => {
+                n.end(i, CODE_BROKEN, "protocol", now)
+                return
+            },
+        }
+        let .Some(frame) = pulled else {
+            n.peers[i].busy = n.peers[i].readable
+            return
+        }
+        if !n.take(i, frame, now) { n.end(i, CODE_BROKEN, "protocol", now) }
+        if n.peers[i].gone { return }
+    }
+}
+
+/// False: this frame has no place here, so the peer is broken or hostile.
+fn Node.take(mut n: Node, i: u64, f: Frame, now: u64) -> bool needs { std.sys.Fs, bc.native.Quic } {
+    let (dialed, stage, at) = (n.peers[i].dialed, n.peers[i].stage, n.peers[i].space)
+    let up = stage == .Up
+    match f {
+        .Hello { version, space, joining } => {
+            if dialed || stage != .Greeting { return false }
+            n.meet(i, version, space, joining, now)
+        },
+        .Join { secret, name } => {
+            if up && !dialed { return true }
+            if dialed || stage != .Proving || at != n.logs[0].id { return false }
+            n.let_in(i, secret, name, now) catch {
+                bc.space.Refusal { code, .. } => {
+                    n.end(i, CODE_REFUSED, code, now)
+                    return true
+                },
+            }
+            n.rise(i, now)
+        },
+        .Welcome { seen } => {
+            if !dialed || stage != .Greeting { return false }
+            if seen is .Some(a) && (at == n.logs[0].id || n.peers[i].relay) { n.saw(a, now) }
+            n.rise(i, now)
+        },
+        .Heads { space, mark } => {
+            if !up && !dialed { return false }
+            n.refresh()
+            return n.answer(i, space, mark.clone())
+        },
+        .Entry { space, raw } => {
+            let .Some(h) = n.held(space) else { return false }
+            if !n.shares(i, h) { return up }
+            if n.logs[h].passed.id == bc.key.hash(raw.view_of()) {
+                n.end(i, CODE_REFUSED, TOO_LONG, now)
+                return true
+            }
+            n.checks += 1
+            if up { return n.learn(i, h, raw.view_of(), now) }
+            return stage == .Proving && n.prove(i, h, raw.view_of(), now)
+        },
+        .Done { space } => {
+            n.refresh()
+            let .Some(h) = n.held(space) else { return false }
+            if stage == .Proving { return n.judge(i, h, now) }
+            if !up { return false }
+            n.done(i, h, now)
+        },
+        .Place { raw } => {
+            if !up { return false }
+            n.checks += 1
+            let .Some(c) = read_place(raw.view_of()) else { return false }
+            n.learn_place(move c, .Some(i), now)
+        },
+        .Leave => {
+            if !up { return false }
+            n.release(i, now)
+        },
+        .Open { key } => {
+            if !n.serves || !up { return false }
+            n.open_way(i, key, now)
+        },
+        .Door { hash, key } => return n.serves && n.show_door(i, hash, key, now),
+        .Opened { key, channel } => {
+            if !n.peers[i].relay { return false }
+            n.answered(i, key, .Some(channel), now)
+        },
+        .Shut { key } => {
+            if !n.peers[i].relay { return false }
+            n.answered(i, key, .None, now)
+        },
+        .Direct { places } => {
+            if !up || n.serves || n.peers[i].relay { return false }
+            n.found_ways(i, places, now)
+        },
+        .Other => {},
+    }
+    true
+}
+
+fn Node.meet(
+    mut n: Node,
+    i: u64,
+    version: u8,
+    space: [u8; 32],
+    joining: bool,
+    now: u64,
+) needs { bc.native.Quic } {
+    if version != VERSION {
+        n.end(i, CODE_REFUSED, "version", now)
+        return
+    }
+    let .Some(h) = n.held(space) else {
+        n.end(i, CODE_REFUSED, if n.serves { "space_not_served" } else { "not_linked" }, now)
+        return
+    }
+    if h > 0 && !n.is_linked(space) {
+        n.end(i, CODE_REFUSED, "not_linked", now)
+        return
+    }
+    n.peers[i].space = space
+    let out = n.out is .Some(_)
+    if n.logs[0].state is .None && !n.serves || out && (h > 0 || joining) {
+        n.end(i, CODE_REFUSED, "not_ready", now)
+        return
+    }
+    if !out && n.caller_at(i) is .Some(_) {
+        n.rise(i, now)
+        return
+    }
+    n.peers[i].stage = .Proving
+    if !joining { push_frame(mut n.peers[i].outbox, .Heads { space, mark: n.logs[h].mark() }) }
+}
+
+fn Node.is_vouched(n: Node, i: u64) -> bool {
+    n.peers[i].vouched && (n.peers[i].space == n.logs[0].id || n.is_linked(n.peers[i].space))
+}
+
+/// Both sides are sure of each other. Two cores that dial each other at once keep the connection that the smaller key
+/// dialed, so that they do not close one each.
+fn Node.rise(mut n: Node, i: u64, now: u64) needs { bc.native.Quic } {
+    if n.caller_at(i) is .None && !n.may_stay(i) {
+        n.end(i, CODE_REFUSED, n.why_not(i), now)
+        return
+    }
+    let key = n.peers[i].key
+    let dialed = n.peers[i].dialed
+    let ours = n.me.cmp(key) == .Less
+    if n.peers.find_index(|p| p.key == key && p.stage == .Up && !p.gone) is .Some(old) {
+        if n.peers[old].dialed != dialed && now < n.peers[old].since + SAME_TIME && dialed != ours {
+            n.end(i, CODE_TWICE, "twice", now)
+            return
+        }
+        n.end(old, CODE_TWICE, "twice", now)
+    }
+    n.stop_seeking(key, now)
+    if !dialed {
+        n.link.admit(n.peers[i].id)
+        let from = n.peers[i].from
+        push_frame(
+            mut n.peers[i].outbox,
+            .Welcome { seen: if bc.quic.is_made_up(from) { .None } else { .Some(from) } },
+        )
+    } else if bc.quic.is_made_up(n.peers[i].from) {
+        n.peers[i].ways = Ways { places: [], left: 0, at: .Some(now) }
+    }
+    if n.peers[i].relay && n.peers[i].space == n.logs[0].id {
+        n.turned_away = .None
+        for v in n.invites.all.clone() { n.name_door(i, v) }
+    }
+    n.peers[i].stage = .Up
+    n.peers[i].since = now
+    n.peers[i].trial = []
+    n.peers[i].told = std.BitSet.new()
+    n.peers[i].named = []
+    n.ask(i, 0)
+    if n.held(n.peers[i].space) is .Some(h) { n.ask(i, h) }
+    n.checked = 0
+}
+
+/// Moves what the peer waits for into the stream, as far as the stream takes it.
+fn Node.say(mut n: Node, i: u64, now: u64) needs { bc.native.Quic } {
+    if n.peers[i].outbox.len() > MAX_OUTBOX || n.peers[i].owed.len() - n.peers[i].paid > MAX_OWED {
+        n.end(i, bc.quic.CODE_SLOW, "slow", now)
+        return
+    }
+    while true {
+        while n.peers[i].outbox.len() < FILL_BELOW && n.peers[i].paid < n.peers[i].owed.len() {
+            match n.peers[i].owed[n.peers[i].paid] {
+                .Heads { held } => push_frame(
+                    mut n.peers[i].outbox,
+                    .Heads { space: n.logs[held].id, mark: n.logs[held].mark() },
+                ),
+                .Entry { held, index } => push_entry(
+                    mut n.peers[i].outbox,
+                    n.logs[held].id,
+                    n.logs[held].log[0].raw(index),
+                ),
+                .Done { held } => push_frame(
+                    mut n.peers[i].outbox,
+                    .Done { space: n.logs[held].id },
+                ),
+                .Place { key } => if n.book.find(key) is .Some(c) && c.time > 0 {
+                    push_frame(mut n.peers[i].outbox, .Place { raw: c.raw.clone() })
+                },
+            }
+            n.peers[i].paid += 1
+        }
+        if n.peers[i].paid == n.peers[i].owed.len() {
+            n.peers[i].owed.clear()
+            n.peers[i].paid = 0
+        }
+        if n.peers[i].outbox.len() == 0 { return }
+        let sent = n.link.send(n.peers[i].id, CONTROL, n.peers[i].outbox.view_of()) ?? 0
+        if sent == 0 { return }
+        n.peers[i].outbox.consume(sent)
+    }
+}
+
+/// Streams that opened together with the connection are told after it.
+fn Node.pass_lines(mut n: Node) {
+    for line in std.mem.replace(mut n.lines, []) {
+        let id = match line { .Line { id, .. } => id, _ => continue }
+        let .Some(i) = n.at(id) else { continue }
+        if n.peers[i].level is .Some(_) { n.news.push(line.clone()) } else {
+            n.lines.push(line.clone())
+        }
+    }
+}

@@ -1,0 +1,405 @@
+/// Relays: what one does for its clients, and how a core gets to another one through them and then past them.
+namespace bc.net
+
+/// From the first question to a relay until a member counts as out of reach.
+const RELAY_TIME: u64 = 15 * SECOND
+
+/// Invites that one client can have open at a relay; as many as a core keeps.
+const MAX_CLIENT_DOORS: u64 = 64
+
+/// A relay of a linked space is only for calls to that space.
+const UNUSED_RELAY: u64 = 60 * SECOND
+
+/// A relay that ends connections at once must not be called again and again.
+const STABLE: u64 = 10 * SECOND
+
+/// How long one direct place has to prove itself.
+const WAY_TIME: u64 = SECOND
+const PUNCHES: u64 = 5
+
+/// Longer than an answer from the other side of the world, and one that was lost and sent again.
+const CARRY_AFTER: u64 = 1500000000
+
+/// This core looks up and dials what a linked space names here.
+const MAX_LINKED_RELAYS: u64 = 4
+
+/// TCP connections in one search for a relay.
+const MAX_CARRY: u64 = 4
+const UDP_AGAIN: u64 = 30 * SECOND
+const PUNCH_EVERY: u64 = 200000000
+
+/// Between two requests of a peer to send packets to places that it names.
+const PUNCH_PAUSE: u64 = 5 * SECOND
+
+/// The search for a path without the relay. The dialing side tries `places` one by one; the other side sends a packet
+/// to each of them, so that its router lets the answers in. No `at`: nothing to do.
+priv struct Ways { places: Vec<bc.native.Addr>, left: u64, at: Option<u64> }
+
+fn no_ways() -> Ways { Ways { places: [], left: 0, at: .None } }
+
+/// Members of two linked spaces do not meet at the relay of a third one.
+fn Node.open_way(mut n: Node, i: u64, key: bc.key.Key, now: u64) needs { bc.native.Quic } {
+    let home = n.logs[0].id
+    let space = n.peers[i].space
+    let there = n.peers.find_index(
+        |p| p.key == key && p.stage == .Up && !p.gone && (space == home || p.space == home),
+    )
+    n.join_ways(i, there, key, now)
+}
+
+priv fn Node.join_ways(
+    mut n: Node,
+    i: u64,
+    there: Option<u64>,
+    key: bc.key.Key,
+    now: u64,
+) needs { bc.native.Quic } {
+    let channel: Option<u64> = if there is .Some(t) {
+        if t == i { .None } else { n.link.pipe(n.peers[i].id, n.peers[t].id, now) }
+    } else { .None }
+    push_frame(
+        mut n.peers[i].outbox,
+        if channel is .Some(c) { .Opened { key, channel: c } } else { .Shut { key } },
+    )
+}
+
+/// A member names its open invites here, and a stranger who shows one gets a way to that member and to nobody else.
+fn Node.show_door(
+    mut n: Node,
+    i: u64,
+    hash: [u8; 32],
+    key: bc.key.Key,
+    now: u64,
+) -> bool needs { bc.native.Quic } {
+    let clock = n.clock()
+    if n.peers[i].stage == .Up {
+        n.peers[i].doors.retain(|d| clock < d.1)
+        if n.peers[i].space == n.logs[0].id && n.peers[i].doors.len() < MAX_CLIENT_DOORS {
+            n.peers[i].doors.push((hash, clock + bc.space.INVITE_LIFE))
+        }
+        return true
+    }
+    if n.peers[i].stage != .Proving || n.peers[i].knocked { return false }
+    n.peers[i].knocked = true
+    let there = n.peers.find_index(
+        |p| p.key == key && p.stage == .Up && !p.gone
+            && p.doors.any(|d| clock < d.1 && bc.key.same(d.0, hash)),
+    )
+    n.join_ways(i, there, key, now)
+    true
+}
+
+fn Node.name_door(mut n: Node, i: u64, v: bc.space.Invite) {
+    if v.by is .None { push_frame(mut n.peers[i].outbox, .Door { hash: v.hash, key: n.me }) }
+}
+
+/// The relays without a connection, and the proxy to them, that have a name instead of an address. The owner looks the names up,
+/// because that can block, and gives the result to `resolve`; it does so again from time to time.
+pub fn Node.relay_names(n: Node) -> Vec<str> {
+    let out: Vec<str> = []
+    let proxied = false
+    for r in n.known_relays() {
+        if n.peers.any(|p| p.key == r.key && p.stage == .Up && !p.gone) { continue }
+        if literal(r.at) is .None && !out.contains(r.at) { out.push(r.at.clone()) }
+        if n.proxy is .Some(p) && p.serves(r.at) { proxied = true }
+    }
+    if proxied && n.proxy is .Some(p) && literal(p.at) is .None && !out.contains(p.at) {
+        out.push(p.at.clone())
+    }
+    out
+}
+
+pub fn Node.set_proxy(mut n: Node, proxy: Option<Proxy>) { n.proxy = proxy.clone() }
+
+pub fn Node.resolve(mut n: Node, at: str, places: Vec<bc.native.Addr>) {
+    n.resolved.insert(at.clone(), places.clone())
+    n.next_visit = n.last
+}
+
+fn Node.known_relays(n: Node) -> Vec<bc.space.Relay> {
+    let out: Vec<bc.space.Relay> = []
+    for h in 0..n.logs.len() {
+        if n.counts(h) && n.logs[h].state is .Some(s) {
+            let most = if h == 0 { s.relays.len() } else {
+                std.num.min(s.relays.len(), MAX_LINKED_RELAYS)
+            }
+            for r in s.relays[0..most] { out.push(r.clone()) }
+        }
+    }
+    for d in n.doors { for r in d.relays { out.push(r.clone()) } }
+    out
+}
+
+priv fn literal(at: str) -> Option<bc.native.Addr> {
+    let a = std.sys.SocketAddr.parse(at) catch { std.Malformed { .. } => return .None }
+    .Some(bc.quic.to_native(a))
+}
+
+fn Node.is_my_relay(n: Node, i: u64) -> bool {
+    let p = n.peers[i]
+    p.relay && n.held(p.space) is .Some(h) && n.counts(h) && n.logs[h].state is .Some(s)
+        && s.relays.any(|r| r.key == p.key)
+}
+
+/// The relays where a member of this space can be: its own ones, and those that its card names.
+fn Node.relays_for(n: Node, key: bc.key.Key, space: [u8; 32]) -> Vec<bc.key.Key> {
+    let out: Vec<bc.key.Key> = []
+    if n.held(space) is .Some(h) && n.logs[h].state is .Some(s) {
+        for r in s.relays { out.push(r.key) }
+    }
+    for d in n.doors {
+        if d.key == key { for r in d.relays { if !out.contains(r.key) { out.push(r.key) } } }
+    }
+    out
+}
+
+/// False when there is no address for it.
+priv fn Node.seek_relay(mut n: Node, key: bc.key.Key, space: [u8; 32], now: u64) -> bool {
+    if n.tries.any(|t| t.key == key) { return true }
+    if key == n.me || n.logs.any(|h| h.member(key) is .Some(_)) { return false }
+    let places = n.relay_places(key)
+    let blind = places.is_empty()
+    if blind && !(n.proxy is .Some(p) && n.known_relays().any(|r| r.key == key && p.serves(r.at))) {
+        return false
+    }
+    let vouched = n.doors.any(|d| d.relays.any(|r| r.key == key))
+    n.tries.push(
+        Try {
+            key,
+            space,
+            places,
+            ids: [],
+            next: now,
+            vouched,
+            asked: false,
+            relay: true,
+            via: [],
+            waiting: [],
+            until: now,
+            why: "no_address_known",
+            carry_at: .Some(if blind { now } else { now + CARRY_AFTER }),
+        },
+    )
+    true
+}
+
+priv fn Node.relay_places(n: Node, key: bc.key.Key) -> Vec<bc.native.Addr> {
+    let out: Vec<bc.native.Addr> = []
+    for r in n.known_relays() {
+        if r.key == key { for a in n.places_of(r.at) { if !out.contains(a) { out.push(a) } } }
+    }
+    out
+}
+
+priv fn Node.places_of(n: Node, at: str) -> Vec<bc.native.Addr> { n.in_reach(n.places_told(at)) }
+
+priv fn Node.places_told(n: Node, at: str) -> Vec<bc.native.Addr> {
+    if literal(at) is .Some(a) { return [a] }
+    if n.resolved.lookup(at) is .Some(found) { found.clone() } else { [] }
+}
+
+/// A relay that is only at addresses to which this core sends nothing, such as those of this computer. A name counts once it
+/// was looked up.
+pub fn Node.shuns(n: Node, at: str) -> bool {
+    !n.places_told(at).is_empty() && n.places_of(at).is_empty()
+}
+
+pub fn Node.shunned_relays(n: Node) -> Vec<str> {
+    let out: Vec<str> = []
+    for r in n.known_relays() { if n.shuns(r.at) && !out.contains(r.at) { out.push(r.at.clone()) } }
+    out
+}
+
+/// UDP gives no answer, so the same packets go over TCP, to the same port. A proxy gets the name of the relay, because
+/// the names of such a network often mean something only there.
+fn Node.carry(mut n: Node, t: u64, now: u64) needs { bc.native.Quic } {
+    let key = n.tries[t].key
+    let ways: Vec<(bc.native.Addr, str, str)> = []
+    for r in n.known_relays() {
+        if r.key != key { continue }
+        let name = relay_host(r.at)
+        if n.proxy is .Some(p) && p.serves(r.at) {
+            for a in n.places_of(p.at) { ways.push((a, p.request(r.at), name.clone())) }
+        } else { for a in n.places_of(r.at) { ways.push((a, "", name.clone())) } }
+    }
+    ways.truncate(MAX_CARRY)
+    for (at, ask, name) in ways {
+        if n.link.carry(key, at, ask, name, now) is .Some(to)
+            && n.link.dial(key, to, now) is .Some(id) { n.tries[t].ids.push(id) }
+    }
+}
+
+/// Every packet that is late holds up the ones behind it on TCP, so a relay is asked by UDP again and again.
+priv fn Node.leave_carrier(mut n: Node, i: u64, now: u64) needs { bc.native.Quic } {
+    if n.peers[i].ways.left == 0 {
+        n.peers[i].ways = Ways { places: n.relay_places(n.peers[i].key), left: 1, at: .None }
+    }
+    if n.peers[i].ways.places.is_empty() {
+        n.peers[i].ways = Ways { places: [], left: 0, at: .Some(now + UDP_AGAIN) }
+        return
+    }
+    let to = n.peers[i].ways.places.remove(0) ?? n.peers[i].ways.places[0]
+    let _ = n.link.redirect(n.peers[i].id, to, now)
+    n.peers[i].ways.at = .Some(now + WAY_TIME)
+}
+
+/// Where UDP works again, a direct path can work too.
+priv fn Node.left_carrier(mut n: Node, i: u64, now: u64) needs { bc.native.Quic } {
+    n.peers[i].ways = no_ways()
+    for rider in n.link.riders(n.peers[i].id) {
+        if n.at(rider) is .Some(j) && n.peers[j].dialed && n.peers[j].ways.at is .Some(_) {
+            n.peers[j].ways.at = .Some(now)
+        }
+    }
+}
+
+/// Asks the relays for a way to this member when all its places were called. The one who joins said its invite when the
+/// connection to the relay began, and can say it once on each.
+fn Node.ask_relays(mut n: Node, t: u64, now: u64) needs { bc.native.Quic } {
+    if now >= n.tries[t].until {
+        n.tries[t].via = []
+        n.tries[t].waiting = []
+        return
+    }
+    if n.tries[t].via.is_empty() || now < n.tries[t].next { return }
+    let (key, space) = (n.tries[t].key, n.tries[t].space)
+    let joins = n.joining is .Some(_)
+    let later: Vec<bc.key.Key> = []
+    for r in std.mem.replace(mut n.tries[t].via, []) {
+        if n.peers.find_index(|p| p.key == r && p.relay && !p.gone) is .Some(i) {
+            if joins { n.end(i, bc.quic.CODE_DONE, "again", now) } else {
+                if n.peers[i].stage != .Up {
+                    later.push(r)
+                    continue
+                }
+                push_frame(mut n.peers[i].outbox, .Open { key })
+                n.tries[t].waiting.push(r)
+                continue
+            }
+        }
+        if !n.seek_relay(r, space, now) { continue }
+        if joins { n.tries[t].waiting.push(r) } else { later.push(r) }
+    }
+    n.tries[t].via = later
+    n.tries[t].next = now + NEXT_PLACE
+}
+
+fn Node.answered(
+    mut n: Node,
+    i: u64,
+    key: bc.key.Key,
+    channel: Option<u64>,
+    now: u64,
+) needs { bc.native.Quic } {
+    let relay = n.peers[i].key
+    let .Some(t) = n.tries.find_index(|t| t.key == key && t.waiting.contains(relay)) else { return }
+    n.tries[t].waiting.retain(|r| r != relay)
+    let .Some(c) = channel else {
+        n.tries[t].why = "not_connected"
+        return
+    }
+    if n.link.dial(key, bc.quic.through(n.peers[i].id, c), now) is .Some(id) {
+        n.tries[t].ids.push(id)
+    }
+}
+
+fn Node.forget_relay(mut n: Node, relay: bc.key.Key) {
+    for t in mut n.tries {
+        t.via.retain(|r| r != relay)
+        t.waiting.retain(|r| r != relay)
+    }
+}
+
+/// What went through this relay is dead, and only silence would show it later.
+fn Node.lost_relay(mut n: Node, i: u64, now: u64) needs { bc.native.Quic } {
+    let (id, key) = (n.peers[i].id, n.peers[i].key)
+    n.peers[i].gone = true
+    n.forget_relay(key)
+    if n.peers[i].stage == .Up && now >= n.peers[i].since + STABLE {
+        n.next_visit = std.num.min(n.next_visit, now + SECOND)
+    }
+    n.end_riders(id, "relay_lost", now)
+}
+
+fn Node.end_riders(mut n: Node, relay: bc.quic.Id, why: str, now: u64) needs { bc.native.Quic } {
+    for rider in n.link.riders(relay) {
+        if n.at(rider) is .Some(j) {
+            n.end(j, bc.quic.CODE_DONE, why, now)
+            continue
+        }
+        n.link.close(rider, bc.quic.CODE_DONE, "", now)
+        for t in 0..n.tries.len() {
+            if n.tries[t].ids.contains(rider) {
+                n.tries[t].ids.retain(|x| x != rider)
+                n.tries[t].why = why.clone()
+            }
+        }
+    }
+}
+
+/// A core that cannot be reached must be at its relays before anybody wants to reach it.
+fn Node.keep_relays(mut n: Node, now: u64) needs { bc.native.Quic } {
+    let .Some(home) = n.logs[0].state.clone() else { return }
+    for r in home.relays {
+        if !n.peers.any(|p| p.key == r.key && !p.gone) {
+            let _ = n.seek_relay(r.key, home.id, now)
+        }
+    }
+    for i in 0..n.peers.len() {
+        let p = n.peers[i]
+        if !p.relay || p.gone || p.space == home.id || now < p.since + UNUSED_RELAY { continue }
+        if n.link.riders(p.id).is_empty() { n.end(i, CODE_IDLE, "idle", now) }
+    }
+}
+
+/// The peer says where it could be reached directly. A core that did not ask answers with its own places.
+fn Node.found_ways(
+    mut n: Node,
+    i: u64,
+    places: Vec<bc.native.Addr>,
+    now: u64,
+) needs { bc.native.Quic } {
+    let places = n.in_reach(places)
+    if n.peers[i].dialed {
+        if n.peers[i].ways.at is .Some(_) {
+            n.peers[i].ways = Ways { places: places.clone(), left: 0, at: .Some(now) }
+        }
+        return
+    }
+    if n.peers[i].ways.at is .Some(_) { return }
+    n.peers[i].ways = Ways { places: places.clone(), left: PUNCHES, at: .Some(now) }
+    push_frame(mut n.peers[i].outbox, .Direct { places: n.places() })
+}
+
+/// A core that joins through a relay is up with the peer before the relay says from which address it sees this core.
+/// Without that address the peer opens the wrong door, so the search waits for the relay.
+fn Node.look_for_ways(mut n: Node, now: u64) needs { bc.native.Quic } {
+    let asked = n.peers.any(|p| p.relay && !p.gone && p.stage != .Up)
+    for i in 0..n.peers.len() {
+        if n.peers[i].gone || (n.peers[i].ways.at ?? now + 1) > now { continue }
+        let id = n.peers[i].id
+        let at = if n.link.peer(id) is .Some(p) { p.1 } else { bc.quic.NOWHERE }
+        if bc.quic.is_carried(at) && n.peers[i].dialed {
+            n.leave_carrier(i, now)
+        } else if !bc.quic.is_relayed(at) { n.left_carrier(i, now) } else if n.peers[i].dialed
+            && asked { n.peers[i].ways.at = .Some(now + PUNCH_EVERY) } else if n.peers[i].dialed {
+            n.next_way(i, now)
+        } else if n.peers[i].ways.left == 0 { n.peers[i].ways = no_ways() } else {
+            for to in n.peers[i].ways.places { n.link.punch(to) }
+            n.peers[i].ways.left -= 1
+            n.peers[i].ways.at = .Some(
+                now + if n.peers[i].ways.left == 0 { PUNCH_PAUSE } else { PUNCH_EVERY },
+            )
+        }
+    }
+}
+
+priv fn Node.next_way(mut n: Node, i: u64, now: u64) needs { bc.native.Quic } {
+    if n.peers[i].ways.places.len() > 0 {
+        let to = n.peers[i].ways.places[0]
+        n.peers[i].ways.places.retain(|p| p != to)
+        let _ = n.link.redirect(n.peers[i].id, to, now)
+    } else { push_frame(mut n.peers[i].outbox, .Direct { places: n.places() }) }
+    let more = n.peers[i].ways.places.len() > 0
+    n.peers[i].ways.at = .Some(now + if more { WAY_TIME } else { ROTATE_EVERY })
+}

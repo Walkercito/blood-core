@@ -1,0 +1,51 @@
+/// Runs the package in real processes, for `scripts/proof.sh` and `scripts/measure.sh`. It is not part of the package.
+namespace bc.lab
+
+const USAGE: str = "lab found DIR AT SPACE NAME | open DIR AT | join DIR AT INVITE NAME | serve DIR AT CARD | idle COUNT DIR | host quic|unix echo|pour SEED AT | drive quic|unix echo|pour, drive quic typing|many SEED AT COUNT"
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, bc.native.Quic } {
+        std.sys.Process.ignore_sigpipe()
+        let args = std.os.args()
+        while args.len() < 6 { args.push("") }
+        try {
+            match args[0] {
+                "found" | "open" | "join" | "serve" => live(
+                    args[0],
+                    args[1],
+                    args[2],
+                    args[3],
+                    args[4],
+                )?,
+                "idle" => idle(count(args[1])?, args[2])?,
+                "host" => host(args[1], args[2], args[3], args[4])?,
+                "drive" => drive(args[1], args[2], args[3], args[4], count(args[5])?)?,
+                _ => fail bc.space.refuse("usage", USAGE),
+            }
+            0
+        } catch {
+            bc.space.Refusal { code, message } => {
+                say("refused ${code}: ${message}")
+                1
+            },
+            std.sys.IoError { kind, path } => {
+                say("failed ${path}: ${kind}")
+                1
+            },
+        }
+    }
+}
+
+fn say(text: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(std.bytes.of_str("${text}\n").view_of()) ?? ()
+}
+
+fn count(text: str) -> u64 fails { bc.space.Refusal } {
+    std.text.parse_u64(text) catch { _ => fail bc.space.refuse("usage", "${text} is not a number") }
+}
+
+fn address(text: str) -> std.sys.SocketAddr fails { bc.space.Refusal } {
+    std.sys.SocketAddr.parse(text) catch {
+        std.Malformed { .. } => fail bc.space.refuse("usage", "${text} is not an address"),
+    }
+}

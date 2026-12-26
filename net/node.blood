@@ -1,0 +1,384 @@
+namespace bc.net
+
+/// The stream for the frames of `Frame`: the first one that the dialing side opens.
+const CONTROL: i64 = 0
+pub const CODE_REFUSED: u64 = 3
+pub const CODE_BROKEN: u64 = 4
+
+/// Refusals of a join that end by themselves, so the core asks again.
+const PASSING: Vec<str> = ["disk", "not_ready"]
+
+/// A second connection between the same two cores.
+pub const CODE_TWICE: u64 = 5
+pub const CODE_IDLE: u64 = 6
+
+const SECOND: u64 = 1000000000
+const DAY: u64 = 86400 * SECOND
+const MAX_INBOX: u64 = 65536
+const MAX_OUTBOX: u64 = 1048576
+const MAX_OWED: u64 = 131072
+
+/// Entries wait as numbers until less than this is waiting as bytes.
+const FILL_BELOW: u64 = 16384
+
+/// Frames of one peer in one step: an entry can cost a millisecond, and the programs of the core wait for this loop.
+const FRAMES_A_STEP: u64 = 16
+
+/// Signatures of all peers together in one step. One takes a seventh of a millisecond.
+const CHECKS_A_STEP: u64 = 48
+
+/// Strangers whose copy of a log is being checked at once; each one can hold the memory of a whole log.
+const SPREAD_EVERY: u64 = SECOND
+const MAX_TRIALS: u64 = 4
+
+/// After this a stranger must give its place to the next one: a single valid entry is enough to take a place.
+const TRIAL_TIME: u64 = 2 * SECOND
+
+/// Connections that the members of one linked space hold at once, and of all of them. The rest is for the own space.
+const LINKED_SHARE: u64 = 32
+const LINKED_SHARES: u64 = 384
+
+/// What a stranger may bring that this core does not know yet, when it knows the log.
+const MAX_PROOF: u64 = 256
+const SAVE_AFTER: u64 = SECOND
+const SAVE_AGAIN: u64 = 10 * SECOND
+
+/// How far a clock that jumps back while this core is down can bring back an expired member.
+const CLOCK_EVERY: u64 = 600 * SECOND
+const VISIT_EVERY: u64 = 30 * SECOND
+
+/// How often a core that is out asks a member whether the recovery key brought it back.
+const RETURN_EVERY: u64 = 600 * SECOND
+
+/// Connections that a core keeps so that a revocation reaches it: in its own space, and in each linked one.
+const COMPANY: u64 = 3
+const LINKED_COMPANY: u64 = 1
+
+/// Members with few connections must not end up in groups that never hear of each other, so each core goes on to others.
+const ROTATE_EVERY: u64 = 300 * SECOND
+const NEXT_PLACE: u64 = 250000000
+const MAX_SEEN: u64 = 2
+const PARTING: u64 = 5 * SECOND
+
+/// From the handshake until both sides are sure of each other. Longer than the time that `bc.quic` gives a guest.
+const GREETING: u64 = 20 * SECOND
+
+/// Connections that one key can hold at once. Two are normal for a moment, when both sides dial.
+const MAX_SAME_KEY: u64 = 4
+
+/// Two cores that dial each other at once do it within this time. Later, a second connection means that the first is dead.
+const SAME_TIME: u64 = 5 * SECOND
+
+pub enum News {
+    Up { id: bc.quic.Id, caller: bc.space.Caller },
+    /// What this caller may do changed; what is open and needs more must end.
+    Level { id: bc.quic.Id, level: bc.space.Level },
+    /// `why` is a code of a refusal, or how the connection ended.
+    Down { id: bc.quic.Id, key: bc.key.Key, why: str },
+    /// A stream that the machine layer uses, never the one of this package.
+    Line { id: bc.quic.Id, stream: i64, fresh: bool, read: bool, write: bool },
+    /// Someone used an invite of this core.
+    Joined { name: str, key: bc.key.Key },
+    /// The recovery key took the space back to an earlier state. Calls, rights and links are judged again already.
+    Recovered { space: [u8; 32], round: u64, change: bc.space.Change },
+    /// A linked space was recovered with more entries than this core holds of one. Nobody from there has access here until
+    /// it is recovered from an older point. It comes again at each start.
+    Outgrown { space: [u8; 32], why: bc.space.Refusal },
+    /// This core is now a member of the space it joined.
+    Ready,
+    /// This core is no longer a member: revoked, expired, or the space is sealed. It comes after the last connection
+    /// ended, so that a core which leaves by itself is not shut before the others know.
+    Out { why: str },
+    /// Nobody answered at any address, or the other side said no.
+    Unreachable { key: bc.key.Key, why: str },
+}
+
+@derive(Copy, Eq)
+enum Stage { Greeting, Proving, Up }
+
+@derive(Copy)
+enum Owed {
+    Heads { held: u64 },
+    Entry { held: u64, index: u64 },
+    Done { held: u64 },
+    Place { key: bc.key.Key },
+}
+
+struct Named { held: u64, mark: bc.space.Mark }
+
+struct Peer {
+    id: bc.quic.Id,
+    key: bc.key.Key,
+    from: bc.native.Addr,
+    dialed: bool,
+    /// The key came with a card, and the log that can confirm it is not here yet.
+    vouched: bool,
+    /// Somebody waits for this connection, so its failure is told.
+    asked: bool,
+    /// The peer is a relay and no member: it has the logs and passes packets on, and nothing else.
+    relay: bool,
+    /// It carries or carried calls, so it is not closed to make place.
+    used: bool,
+    stage: Stage,
+    since: u64,
+    /// The space that the peer speaks for.
+    space: [u8; 32],
+    /// The log where the key was found when it arrived; its connections count for that space.
+    share: u64,
+    inbox: std.bytes.Bytes,
+    readable: bool,
+    busy: bool,
+    outbox: std.bytes.Bytes,
+    owed: Vec<Owed>,
+    paid: u64,
+    /// Logs whose heads this core named to the peer.
+    told: std.BitSet,
+    /// What the peer has. It gets what it lacks when it names that, and new entries follow.
+    named: Vec<Named>,
+    /// Logs that are the same here and there.
+    level_with: std.BitSet,
+    /// The log as a stranger would have it, kept apart until it makes the stranger a member. Empty or one.
+    trial: Vec<bc.space.Log>,
+    proved: u64,
+    /// What `News.Up` or `News.Level` said last.
+    level: Option<bc.space.Level>,
+    /// At a relay: the open invites of this member, and until when.
+    doors: Vec<([u8; 32], u64)>,
+    /// At a relay: this stranger showed an invite. It can do so once.
+    knocked: bool,
+    ways: Ways,
+    /// This core is out of the space. The peer still gets the entry that says so, and closes the connection itself.
+    until: Option<u64>,
+    gone: bool,
+}
+
+priv struct Try {
+    key: bc.key.Key,
+    space: [u8; 32],
+    places: Vec<bc.native.Addr>,
+    ids: Vec<bc.quic.Id>,
+    next: u64,
+    vouched: bool,
+    asked: bool,
+    /// The one that is called is a relay itself.
+    relay: bool,
+    /// Relays to ask when no place is left, and those that did not answer yet.
+    via: Vec<bc.key.Key>,
+    waiting: Vec<bc.key.Key>,
+    /// The relays have time until then.
+    until: u64,
+    why: str,
+    /// When to call a relay by TCP too.
+    carry_at: Option<u64>,
+}
+
+priv struct Joining { secret: [u8; 16], name: str }
+
+/// One space that this core is in, with its own key, its own socket and its own directory.
+///
+/// The owner polls `link.fd()`, calls `link.readable`, then `step`, and sleeps until `deadline`. The streams of the
+/// machine layer go through `link` itself; after writing there call `link.flush` or `step`.
+pub linear struct Node {
+    pub me: bc.key.Key,
+    pub link: bc.quic.Link,
+    /// The last save failed with this; it is tried again.
+    pub trouble: Option<str>,
+    /// Linked spaces whose log is still on the disk only.
+    unread: Vec<[u8; 32]>,
+    checks: u64,
+    /// The peer that the last step had no time for.
+    first: u64,
+    /// This core is a relay of the space and no member.
+    priv serves: bool,
+    priv seed: bc.key.Seed,
+    priv store: bc.space.Store,
+    priv logs: Vec<Held>,
+    priv peers: Vec<Peer>,
+    priv tries: Vec<Try>,
+    priv invites: bc.space.Invites,
+    priv book: Book,
+    priv unsaved_book: bool,
+    priv sights: Vec<Sight>,
+    priv unsaved_sights: bool,
+    priv unsaved_passed: bool,
+    priv bound: std.sys.SocketAddr,
+    /// Members with a new address that the peers do not know yet.
+    priv moved: Vec<bc.key.Key>,
+    priv spread_at: u64,
+    /// Places that go before all others. Only tests fill it, to be a core that nobody can reach.
+    priv given: Vec<bc.native.Addr>,
+    priv seen: Vec<bc.native.Addr>,
+    /// What the owner found for the relays that have a name instead of an address.
+    priv resolved: std.Map<str, Vec<bc.native.Addr>>,
+    /// The way out of a network that blocks the rest.
+    priv proxy: Option<Proxy>,
+    /// Cards of spaces whose log is not here yet: the one to join, or linked ones.
+    priv doors: Vec<bc.space.Card>,
+    priv joining: Option<Joining>,
+    /// Why the core that made the invite does not let this one in, however often it asks.
+    priv refused: Option<str>,
+    priv leaving: bool,
+    /// Why this core has no part in the space any more.
+    priv out: Option<str>,
+    priv told_out: bool,
+    /// This core signed a `Recover` and is no member, so nobody will call it to ask.
+    priv bears: bool,
+    /// Why the last relay of the own space that answered did not let this core in.
+    priv turned_away: Option<str>,
+    priv unsaved_invites: bool,
+    priv news: Vec<News>,
+    priv lines: Vec<News>,
+    /// Nanoseconds since 1970, and it never goes back.
+    priv clock: u64,
+    priv last: u64,
+    priv checked: u64,
+    priv next_visit: u64,
+    priv version: u64,
+    priv next_rotation: u64,
+    priv save_at: Option<u64>,
+    priv save_clock_at: u64,
+}
+
+pub fn Node.clock(n: Node) -> u64 { n.clock / SECOND }
+
+/// Another number after every change of what a log here says.
+pub fn Node.version(n: Node) -> u64 { n.version }
+
+/// The space of this core as its log says it; `None` while it is still joining.
+pub fn Node.home(n: Node) -> Option<bc.space.State> { n.logs[0].state.clone() }
+
+pub fn Node.id(n: Node) -> [u8; 32] { n.logs[0].id }
+
+/// Entries in the log of the own space.
+pub fn Node.rev(n: Node) -> u64 {
+    if n.logs[0].log.is_empty() { 0 } else { n.logs[0].log[0].len() }
+}
+
+/// Why this core has no part in the space any more.
+pub fn Node.why_out(n: Node) -> Option<str> { n.out.clone() }
+
+/// The word of the core that made the invite, proved by its key. No relay and no stranger can end a join.
+pub fn Node.refused(n: Node) -> Option<str> { n.refused.clone() }
+
+/// The word of one relay, so it is only shown: a new relay may know an old log.
+pub fn Node.turned_away(n: Node) -> Option<str> { n.turned_away.clone() }
+
+pub fn Node.is_connected(n: Node) -> bool {
+    n.peers.any(|p| !p.relay && !p.gone && p.stage == .Up)
+}
+
+/// Whom this connection belongs to and what it may do right now. Ask for every call.
+pub fn Node.caller(n: Node, id: bc.quic.Id) -> Option<bc.space.Caller> {
+    let i = n.peers.find_index(|p| p.id == id && !p.gone)?
+    if n.peers[i].stage != .Up { return .None }
+    n.caller_at(i)
+}
+
+/// Opens a line for the machine layer.
+pub fn Node.start(mut n: Node, id: bc.quic.Id) -> Option<i64> needs { bc.native.Quic } {
+    let i = n.at(id)?
+    if n.peers[i].level is .None { return .None }
+    n.peers[i].used = true
+    n.link.start(id)
+}
+
+pub struct View { pub state: bc.space.State, pub synced: u64 }
+
+/// Every space whose log is here, the own one first, and when each was last the same as at another member.
+/// A revocation that is newer than this can be missing here.
+pub fn Node.spaces(n: Node) -> Vec<View> {
+    let out: Vec<View> = []
+    for h in 0..n.logs.len() {
+        if n.logs[h].state is .Some(state) {
+            if n.counts(h) { out.push(View { state: state.clone(), synced: n.synced(h) }) }
+        }
+    }
+    out
+}
+
+pub fn Node.invites(n: Node) -> Vec<bc.space.Invite> { n.invites.all.clone() }
+
+pub fn Node.step(mut n: Node, now: u64, wall: u64) -> Vec<
+    News,
+> needs { std.sys.Fs, bc.native.Quic } {
+    n.pass_time(now, wall)
+    if n.unread.len() > 0 {
+        n.read_linked()
+        return []
+    }
+    n.link.tick(now)
+    while n.link.next(now) is .Some(e) { n.on(e, now) }
+    n.checks = 0
+    let count = n.peers.len()
+    for k in 0..count {
+        let i = (n.first + k) % count
+        if n.checks >= CHECKS_A_STEP {
+            n.first = i
+            break
+        }
+        if !n.peers[i].gone { n.hear(i, now) }
+    }
+    n.review(now)
+    n.visit(now)
+    n.look_for_ways(now)
+    n.spread(now)
+    for i in 0..n.peers.len() { if !n.peers[i].gone { n.say(i, now) } }
+    n.peers.retain(|p| !p.gone)
+    n.save(now)
+    n.link.flush(now)
+    n.pass_lines()
+    std.mem.replace(mut n.news, [])
+}
+
+/// True: this space ran at a later time than the clock of this computer shows. It goes on from that later time, because
+/// a clock that is set back must not bring back rights that ended. If the later time was the wrong one, stop the core and
+/// remove the file `seen`.
+pub fn Node.is_clock_behind(n: Node, wall: u64) -> bool { n.clock > wall + DAY }
+
+/// When `step` has work, if nothing arrives before.
+pub fn Node.deadline(n: Node, now: u64) -> u64 {
+    if n.news.len() > 0 || n.unread.len() > 0 || n.peers.any(|p| p.busy || p.readable)
+        || n.logs.any(|h| h.stale) { return now }
+    let at = std.num.min(n.next_visit, n.save_clock_at)
+    if n.link.deadline(now) is .Some(t) { at = std.num.min(at, t) }
+    if n.save_at is .Some(t) { at = std.num.min(at, t) }
+    if n.moved.len() > 0 { at = std.num.min(at, n.spread_at) }
+    for p in n.peers {
+        if p.until is .Some(t) { at = std.num.min(at, t) }
+        if p.stage != .Up { at = std.num.min(at, p.since + GREETING) }
+        if p.ways.at is .Some(t) { at = std.num.min(at, t) }
+    }
+    for t in n.tries {
+        if t.places.len() + t.via.len() > 0 { at = std.num.min(at, t.next) } else if t.waiting.len()
+            > 0 { at = std.num.min(at, t.until) }
+        if t.carry_at is .Some(c) { at = std.num.min(at, c) }
+    }
+    if n.next_expiry() is .Some(t) { at = std.num.min(at, now + t.saturating_sub(n.clock)) }
+    at
+}
+
+priv fn Node.next_expiry(n: Node) -> Option<u64> {
+    let first: Option<u64> = .None
+    for i in 0..n.peers.len() {
+        if n.caller_at(i) is .Some(c) && c.until != bc.space.NEVER {
+            first = .Some(std.num.min(first ?? c.until, c.until))
+        }
+    }
+    if n.logs[0].member(n.me) is .Some(m) && m.until != bc.space.NEVER {
+        first = .Some(std.num.min(first ?? m.until, m.until))
+    }
+    if n.out is .Some(_) { return .None }
+    .Some((first?).saturating_mul(SECOND))
+}
+
+priv fn Node.pass_time(mut n: Node, now: u64, wall: u64) {
+    n.clock = std.num.max(wall, n.clock + (now - n.last))
+    n.last = now
+}
+
+fn Node.save_soon(mut n: Node, at: u64) { n.save_at = .Some(std.num.min(n.save_at ?? at, at)) }
+
+/// Whether `Node.act` would take `act` now.
+pub fn Node.may_act(n: Node, act: bc.space.Act) fails { bc.space.Refusal } {
+    n.logs[0].log[0].allows(n.me, act)?
+}

@@ -1,0 +1,486 @@
+/// What each method takes. Requests are decoded into these records and `rpc.discover` is made of them, so their
+/// docstrings are what an agent reads about a param.
+namespace bc.ask
+
+@derive(std.Json, bc.schema.Described)
+@std.Json(deny_unknown_fields)
+pub struct Nothing {}
+
+@derive(std.Json, bc.schema.Described)
+@std.Json(deny_unknown_fields)
+pub struct Restart {
+    /// The whole environment for the next core and the programs it starts, with PATH. Without it, that of this core. The session stays the same.
+    environment: Option<std.Map<str, str>>,
+}
+
+@derive(std.Json, bc.schema.Described)
+@std.Json(deny_unknown_fields)
+pub struct Discover {
+    on: Option<str>,
+    /// Only this method and the records it needs.
+    method: Option<str>,
+}
+
+@derive(std.Json, bc.schema.Described)
+@std.Json(deny_unknown_fields)
+pub struct Target {
+    /// An address (t7, box/t7) or a name.
+    terminal: str,
+    /// A parent that looks at its child knows its news, so it gets no note.
+    caller: Option<str>,
+}
+
+@derive(std.Json, bc.schema.Described)
+@std.Json(deny_unknown_fields)
+pub struct Run {
+    on: Option<str>,
+    /// The program and its arguments, or the name of a template and its task. Without argv and line it is a shell.
+    argv: Vec<str> = [],
+    /// A line for sh, instead of argv.
+    line: Option<str>,
+    /// Unique among live terminals; works wherever an address does.
+    name: Option<str>,
+    /// The setting `headless` when left out.
+    size: Option<bc.holder.Size>,
+    /// Of the caller's terminal, for the time until a viewer brings its own.
+    display: Option<bc.display.Display>,
+    /// The home folder when left out.
+    cwd: Option<str>,
+    labels: std.Map<str, str> = std.Map<str, str>.new(),
+    /// The caller when left out. With `on` it is a terminal of that machine.
+    parent: Option<str>,
+    no_parent: bool = false,
+    /// Do not end with the parent.
+    outlive_parent: bool = false,
+    /// Do not tell the parent when it ends or asks something.
+    no_notify: bool = false,
+    /// Give it a new shell when its program is lost.
+    keep: bool = false,
+    /// Remove it when it has ended and nobody waits for its result.
+    rm: bool = false,
+    /// Over the environment of the core. It is not saved.
+    env: std.Map<str, str> = std.Map<str, str>.new(),
+    /// Answer when the program has ended, or a template's agent has done its task.
+    wait: bool = false,
+    /// Answer when the program has printed this, or has ended. It counts from the first byte.
+    output: Option<str>,
+    /// The terminal that the request comes from: BC_TERMINAL_ID there.
+    caller: Option<str>,
+    /// Seconds.
+    timeout: Option<f64>,
+}
+
+@derive(std.Json, bc.schema.Described)
+@std.Json(deny_unknown_fields)
+pub struct List {
+    on: Option<str>,
+    /// Finished ones too.
+    all: bool = false,
+    /// Only those that have all of these.
+    labels: std.Map<str, str> = std.Map<str, str>.new(),
+}
+
+@derive(std.Json, bc.schema.Described)
+@std.Json(deny_unknown_fields)
+pub struct Read {
+    terminal: str,
+    /// This many lines of history above the screen.
+    lines: u64 = 0,
+    caller: Option<str>,
+}
+
+@derive(std.Json, bc.schema.Described)
+@std.Json(deny_unknown_fields)
+pub struct Wait {
+    /// With children it is the parent, by default the caller.
+    terminal: Option<str>,
+    /// Text that must appear from now on, instead of the end of the work.
+    output: Option<str>,
+    /// any: until a child has news. all: until none works.
+    children: Option<str>,
+    /// With output: a name of its own for this wait, which then outlives its line for ten minutes, and its core too.
+    mark: Option<str>,
+    /// Go on with the wait `mark` over a new line. It fails with lost when that is not here any more.
+    again: bool = false,
+    /// exit or turn: the answer has the output too, as that of a run with wait.
+    whole: Option<str>,
+    caller: Option<str>,
+    /// Seconds, after which it answers with the reason timeout; the setting wait_timeout when left out, or 180.
+    timeout: Option<f64>,
+}
+
+@derive(std.Json, bc.schema.Described)
+@std.Json(deny_unknown_fields)
+pub struct Send {
+    terminal: str,
+    text: str,
+    /// Also when the program is blocked on a question, or a person has a draft there.
+    force: bool = false,
+    /// idle or working: type only when the program reports this.
+    @std.Json(rename: "if")
+    @bc.schema.Described(rename: "if")
+    only_if: Option<str>,
+    /// Answer when the work that the message starts is done.
+    wait: bool = false,
+    caller: Option<str>,
+    /// Seconds.
+    timeout: Option<f64>,
+}
+
+@derive(std.Json, bc.schema.Described)
+@std.Json(deny_unknown_fields)
+pub struct Keys {
+    terminal: str,
+    /// Such as enter, esc, tab, up, f5, ctrl+c, alt+x or a.
+    keys: Vec<str>,
+    caller: Option<str>,
+}
+
+@derive(std.Json, bc.schema.Described)
+@std.Json(deny_unknown_fields)
+pub struct Interrupt {
+    terminal: str,
+    /// Seconds to watch what comes of it; 10 when left out.
+    timeout: Option<f64>,
+}
+
+@derive(std.Json, bc.schema.Described)
+@std.Json(deny_unknown_fields)
+pub struct Kill { terminal: str, caller: Option<str> }
+
+@derive(std.Json, bc.schema.Described)
+@std.Json(deny_unknown_fields)
+pub struct Label {
+    terminal: str,
+    /// An empty value removes the label.
+    labels: std.Map<str, str>,
+}
+
+@derive(std.Json, bc.schema.Described)
+@std.Json(deny_unknown_fields)
+pub struct Keep { terminal: str, keep: bool }
+
+@derive(std.Json, bc.schema.Described)
+@std.Json(deny_unknown_fields)
+pub struct Attach {
+    terminal: str,
+    rows: u16,
+    cols: u16,
+    /// Lines of history before the first screen.
+    history: u64 = 0,
+    /// Only look: input and sizes of this viewer do nothing.
+    observe: bool = false,
+    /// Join without taking the size. It takes it only when nobody else has it and it changes nothing, or when
+    /// nobody chose a size yet.
+    resumed: bool = false,
+    /// Tell an observer the size of the terminal in RESIZE frames.
+    resize_notifications: bool = false,
+    /// Tell the size and whether this viewer sets it in SIZE_CONTROL frames.
+    size_control: bool = false,
+    display: Option<bc.display.Display>,
+    caller: Option<str>,
+}
+
+@derive(std.Json, bc.schema.Described)
+@std.Json(deny_unknown_fields)
+pub struct Put {
+    terminal: str,
+    name: str,
+    /// base64.
+    data: str,
+}
+
+@derive(std.Json, bc.schema.Described)
+@std.Json(deny_unknown_fields)
+pub struct PutBegin {
+    /// 16 to 64 hex digits that the caller makes up.
+    transfer: str,
+    terminal: str,
+    name: str,
+    /// The size of the whole file.
+    bytes: u64,
+}
+
+@derive(std.Json, bc.schema.Described)
+@std.Json(deny_unknown_fields)
+pub struct PutChunk {
+    transfer: str,
+    /// How many bytes came before this piece.
+    offset: u64,
+    /// base64, at most 1 MiB of bytes.
+    data: str,
+}
+
+@derive(std.Json, bc.schema.Described)
+@std.Json(deny_unknown_fields)
+pub struct PutEnd { transfer: str }
+
+@derive(std.Json, bc.schema.Described)
+@std.Json(deny_unknown_fields)
+pub struct Subscribe {
+    /// Only what happens on this machine. The core here answers, by what it hears of that one.
+    on: Option<str>,
+    /// Only events of this terminal.
+    terminal: Option<str>,
+    /// Only events of the children of this terminal.
+    children_of: Option<str>,
+    /// Only events of terminals with all of these.
+    labels: std.Map<str, str> = std.Map<str, str>.new(),
+    /// Changes of these documents, and nothing else unless terminal, children_of or labels ask for terminals too.
+    docs: Vec<str> = [],
+    /// Put the whole record of the terminal into each event.
+    records: bool = false,
+}
+
+@derive(std.Json, bc.schema.Described)
+@std.Json(deny_unknown_fields)
+pub struct Exec {
+    on: Option<str>,
+    /// The program and its arguments.
+    argv: Vec<str> = [],
+    /// A line for /bin/sh, instead of argv.
+    line: Option<str>,
+    /// The home folder when left out.
+    cwd: Option<str>,
+    env: std.Map<str, str> = std.Map<str, str>.new(),
+    /// base64, for its standard input.
+    input: Option<str>,
+    /// Seconds; 60 when left out, at most 600.
+    timeout: Option<f64>,
+}
+
+@derive(std.Json, bc.schema.Described)
+@std.Json(deny_unknown_fields)
+pub struct FileRead {
+    on: Option<str>,
+    path: str,
+    /// The folder where a relative path starts: the home folder when left out.
+    cwd: Option<str>,
+    /// The first line, counted from 1.
+    offset: u64 = 1,
+    /// The most lines.
+    limit: Option<u64>,
+}
+
+@derive(std.Json, bc.schema.Described)
+@std.Json(deny_unknown_fields)
+pub struct FileWrite {
+    on: Option<str>,
+    path: str,
+    cwd: Option<str>,
+    /// base64.
+    data: str,
+}
+
+@derive(std.Json, bc.schema.Described)
+@std.Json(deny_unknown_fields)
+pub struct FileEdit {
+    on: Option<str>,
+    path: str,
+    cwd: Option<str>,
+    /// All apply to the text as it was, so their order does not matter; all or none.
+    edits: Vec<Edit>,
+}
+
+@derive(std.Json, bc.schema.Described)
+@std.Json(deny_unknown_fields)
+pub struct Edit {
+    /// Text that is in the file exactly once.
+    old: str,
+    new: str,
+}
+
+@derive(std.Json, bc.schema.Described)
+@std.Json(deny_unknown_fields)
+pub struct DocGet { on: Option<str>, name: str }
+
+@derive(std.Json, bc.schema.Described)
+@std.Json(deny_unknown_fields)
+pub struct DocSet {
+    on: Option<str>,
+    name: str,
+    value: bc.schema.Any,
+    /// The version that was read, 0 for a new document. Another one is a conflict.
+    version: u64,
+}
+
+@derive(std.Json, bc.schema.Described)
+@std.Json(deny_unknown_fields)
+pub struct On {
+    /// The machine to ask instead of this one.
+    on: Option<str>,
+}
+
+@derive(std.Json, bc.schema.Described)
+@std.Json(deny_unknown_fields)
+pub struct MachineAdd {
+    /// As for ssh: box, user@host, user@host:2222 or ssh://...
+    target: str = "",
+    /// Instead of target: a shell line that gets the remote line as its last argument.
+    via: str = "",
+    /// The BC_SESSION there.
+    session: str = "",
+    /// 1 to 32 of a-z 0-9 - _ . and not like t7. Made of the target when left out.
+    name: Option<str> = .None,
+    /// A mark for clients: it is there for a short time only.
+    temporary: bool = false,
+    /// Forget it again when this connection ends before the machine has answered once.
+    tentative: bool = false,
+}
+
+@derive(std.Json, bc.schema.Described)
+@std.Json(deny_unknown_fields)
+pub struct StreamCheck { on: str }
+
+@derive(std.Json, bc.schema.Described)
+@std.Json(deny_unknown_fields)
+pub struct StreamOpen {
+    on: Option<str>,
+    /// tcp or exec.
+    kind: str,
+    /// For tcp: a port of the loopback address there.
+    port: Option<u16>,
+    /// For exec: the program and its arguments.
+    argv: Vec<str> = [],
+    /// For exec: a line for /bin/sh, instead of argv.
+    line: Option<str>,
+    /// The home folder when left out. A relative one starts there.
+    cwd: Option<str>,
+    /// What stream.check answered. It is refused when the line is another one by now.
+    session: Option<str>,
+}
+
+@derive(std.Json, bc.schema.Described)
+@std.Json(deny_unknown_fields)
+pub struct MachineConnect {
+    machine: str,
+    /// End the line that is there first.
+    again: bool = false,
+    /// `false` starts nothing: it only says what came of the last try, as after `machine.add`.
+    dial: bool = true,
+}
+
+@derive(std.Json, bc.schema.Described)
+@std.Json(deny_unknown_fields)
+pub struct MachineRename { machine: str, new_name: str }
+
+@derive(std.Json, bc.schema.Described)
+@std.Json(deny_unknown_fields)
+pub struct MachineRm { machine: str }
+
+@derive(std.Json, bc.schema.Described)
+@std.Json(deny_unknown_fields)
+pub struct Cancel {
+    /// The id of the request to give up.
+    id: bc.schema.Any,
+    /// Do not give it up: end the wait with an answer now, because this terminal sent its caller a message.
+    message: Option<str> = .None,
+    /// Do not give up a wait that has a mark: its caller lost a line further back, and may ask for it again.
+    keep: bool = false,
+}
+
+@derive(std.Json, bc.schema.Described)
+@std.Json(deny_unknown_fields)
+pub struct NetworkOf {
+    /// The name of a space or the start of its id. Needed only by a core that is in more than one.
+    space: Option<str>,
+}
+
+@derive(std.Json, bc.schema.Described)
+@std.Json(deny_unknown_fields)
+pub struct NetworkNew {
+    name: str,
+    /// The name of this core in the space. Missing: the name of the computer.
+    own_name: Option<str>,
+    /// The UDP port. Missing: any free one, which then stays.
+    port: Option<u64>,
+    /// The public half of the recovery key. The core never sees the other half.
+    recovery: str,
+}
+
+@derive(std.Json, bc.schema.Described)
+@std.Json(deny_unknown_fields)
+pub struct NetworkJoin { invite: str, own_name: Option<str>, port: Option<u64> }
+
+@derive(std.Json, bc.schema.Described)
+@std.Json(deny_unknown_fields)
+pub struct InviteCreate {
+    space: Option<str>,
+    /// Always refused when true.
+    admin: bool = false,
+    /// What the others may do on the new member: none, see, talk or full. Missing: see.
+    inbound: Option<str>,
+    /// What the new member may do on the others. Missing: see.
+    outbound: Option<str>,
+    /// How long the membership lasts, for example 7d. The invite itself ends after ten minutes, or with it.
+    ttl: Option<str>,
+}
+
+@derive(std.Json, bc.schema.Described)
+@std.Json(deny_unknown_fields)
+pub struct InviteCancel { space: Option<str>, id: Option<str> }
+
+@derive(std.Json, bc.schema.Described)
+@std.Json(deny_unknown_fields)
+pub struct RelayUrl { url: str }
+
+@derive(std.Json, bc.schema.Described)
+@std.Json(deny_unknown_fields)
+pub struct NetworkRelays {
+    space: Option<str>,
+    /// The whole new list. Missing: only tell the list.
+    relays: Option<Vec<RelayUrl>>,
+    /// The `rev` that the list was read at; a newer one refuses the change.
+    rev: Option<u64>,
+}
+
+@derive(std.Json, bc.schema.Described)
+@std.Json(deny_unknown_fields)
+pub struct MachineAccess {
+    machine: str,
+    /// What the others may do on it: none, see, talk or full.
+    inbound: Option<str>,
+    /// What it may do on the others.
+    outbound: Option<str>,
+    admin: Option<bool>,
+    extend: Option<str>,
+    no_expiry: bool = false,
+}
+
+@derive(std.Json, bc.schema.Described)
+@std.Json(deny_unknown_fields)
+pub struct MachineBlock { machine: str, off: bool = false }
+
+@derive(std.Json, bc.schema.Described)
+@std.Json(deny_unknown_fields)
+pub struct NetworkLink {
+    space: Option<str>,
+    card: str,
+    /// What the members of the other space may do here: none, see, talk or full.
+    gets: str,
+}
+
+@derive(std.Json, bc.schema.Described)
+@std.Json(deny_unknown_fields)
+pub struct NetworkUnlink { space: Option<str>, link: str }
+
+@derive(std.Json, bc.schema.Described)
+@std.Json(deny_unknown_fields)
+pub struct NetworkPlan {
+    space: Option<str>,
+    /// Ids of entries to take back, with all that was built on them.
+    undo: Vec<str> = [],
+    /// Members to leave out.
+    out: Vec<str> = [],
+}
+
+@derive(std.Json, bc.schema.Described)
+@std.Json(deny_unknown_fields)
+pub struct NetworkRecover {
+    space: str,
+    round: u64,
+    base: Vec<str>,
+    out: Vec<str>,
+    /// Made with the recovery key over the plan.
+    signature: str,
+}

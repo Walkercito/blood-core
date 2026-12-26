@@ -1,0 +1,6 @@
+{
+  "blood": {},
+  "includes": ["**/*.blood"],
+  "excludes": [".blood"],
+  "plugins": ["https://plugins.dprint.dev/blood-0.2.1.wasm@de83d259db0f056955dc90b7f43aa2456db4bdef0910861424854670182814be"]
+}

@@ -1,0 +1,382 @@
+namespace bc.holder
+
+priv struct Seen { kind: u8, id: u32, payload: Vec<u8> }
+
+priv fn until(mut h: Holder, mut core: bc.conn.Conn, id: u32, kind: u8) -> Vec<
+    Seen,
+> needs { std.sys.Poll, std.sys.Net, std.sys.Clock, pty.PtySys, std.os.Libc, bc.pidfd.Sys, bc.group.Sys, std.sys.ProcSys, bc.native.Quic } fails { std.sys.IoError, bc.frame.TooLong } {
+    let seen: Vec<Seen> = []
+    let deadline = std.sys.Clock.now() + 5000000000
+    while std.sys.Clock.now() < deadline {
+        core.flush()
+        h.step(.Some(20000000))?
+        core.fill()
+        while bc.frame.next(core.rx, 0)? is .Some(head) {
+            let done = head.kind == kind && head.channel == id
+            seen.push(
+                Seen {
+                    kind: head.kind,
+                    id: head.channel,
+                    payload: core.rx.view_range(head.from, head.to).to_vec(),
+                },
+            )
+            core.rx.consume(head.to)
+            if done { return seen }
+        }
+    }
+    assert false
+    seen
+}
+
+priv fn text(seen: [Seen], kind: u8) -> str {
+    let all = std.bytes.Bytes.new()
+    for s in seen { if s.kind == kind { all.push_bytes(s.payload) } }
+    std.text.from_utf8_lossy(all.view_of())
+}
+
+priv fn shell(script: str) -> str {
+    std.json.encode(
+        Spawn {
+            program: "/bin/sh",
+            args: ["-c", script.clone()],
+            cwd: "/",
+            env: [EnvVar { name: "WHO", value: "holder" }],
+            rows: 24,
+            cols: 80,
+        },
+    )
+}
+
+test "programs outlive the core and the next core gets their output and exit" {
+    provide {
+        std.sys.Host,
+        std.sys.ProcSys,
+        bc.native.Quic,
+        std.os.Libc,
+        pty.PtySys,
+        bc.pidfd.Sys,
+        bc.group.Sys,
+    } {
+        let dir = std.test.TempDir.with_prefix("bc")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = "${dir.path()}/holder.sock"
+        let h = Holder.open(bc.local.listen(path)?)?
+        defer Holder.close(move h)
+        let first = bc.conn.Conn.new(std.sys.Unix.connect(path)?)
+        defer bc.conn.Conn.close(move first)
+        until(mut h, mut first, 0, WELCOME)?
+
+        send(mut first.tx, 7, SPAWN, shell("echo hi $$WHO; read line; echo got $$line; exit 3"))
+        send(
+            mut first.tx,
+            8,
+            SPAWN,
+            std.json.encode(
+                Spawn { program: "/nonexistent", args: [], cwd: "/", env: [], rows: 24, cols: 80 },
+            ),
+        )
+        until(mut h, mut first, 8, SPAWN_FAILED)?
+
+        let second = bc.conn.Conn.new(std.sys.Unix.connect(path)?)
+        defer bc.conn.Conn.close(move second)
+        let welcome = std.json.decode<Welcome>(
+            text(until(mut h, mut second, 0, WELCOME)?, WELCOME),
+        )?
+        assert welcome.terminals.len() == 1
+        assert welcome.terminals[0].id == 7
+        bc.frame.push(mut second.tx, 7, INPUT, std.bytes.of_str("there\n").view_of())
+        let seen = until(mut h, mut second, 7, EXITED)?
+        let out = "${text(seen, TAIL)}${text(seen, OUTPUT)}"
+        assert out.contains("hi holder")
+        assert out.contains("got there")
+        assert std.json.decode<Exited>(text(seen, EXITED))?
+            == Exited { code: .Some(3), signal: .None }
+
+        send(mut second.tx, 0, GOODBYE, std.json.encode(Goodbye { shutdown: true }))
+        second.flush()
+        while h.step(.Some(20000000))? {}
+    }
+}
+
+test "output printed just before the exit survives a core that is slow to read" {
+    provide {
+        std.sys.Host,
+        std.sys.ProcSys,
+        bc.native.Quic,
+        std.os.Libc,
+        pty.PtySys,
+        bc.pidfd.Sys,
+        bc.group.Sys,
+    } {
+        let dir = std.test.TempDir.with_prefix("bc")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = "${dir.path()}/holder.sock"
+        let h = Holder.open(bc.local.listen(path)?)?
+        defer Holder.close(move h)
+        let core = bc.conn.Conn.new(std.sys.Unix.connect(path)?)
+        defer bc.conn.Conn.close(move core)
+        until(mut h, mut core, 0, WELCOME)?
+        send(mut core.tx, 1, SPAWN, shell("read x; echo LAST"))
+        until(mut h, mut core, 1, SPAWNED)?
+
+        let filler = std.bytes.Bytes.new()
+        for _ in 0..1048576 { filler.push_byte(0) }
+        for _ in 0..6 { bc.frame.push(mut h.core[0].tx, 0, 0, filler.view_of()) }
+        bc.frame.push(mut core.tx, 1, INPUT, std.bytes.of_str("go\n").view_of())
+        core.flush()
+        let deadline = std.sys.Clock.now() + 2 * EXIT_DRAIN_NS
+        while std.sys.Clock.now() < deadline { h.step(.Some(20000000))? }
+        assert text(until(mut h, mut core, 1, EXITED)?, OUTPUT).contains("LAST")
+    }
+}
+
+/// Reads until nothing comes for `quiet_ns`, so that what would come too late is seen too.
+priv fn rest(mut h: Holder, mut core: bc.conn.Conn, quiet_ns: u64) -> Vec<
+    Seen,
+> needs { bc.native.Quic, std.sys.Poll, std.sys.Net, std.sys.Clock, pty.PtySys, std.os.Libc, bc.pidfd.Sys, bc.group.Sys, std.sys.ProcSys } fails { std.sys.IoError, bc.frame.TooLong } {
+    let seen: Vec<Seen> = []
+    let deadline = std.sys.Clock.now() + quiet_ns
+    while std.sys.Clock.now() < deadline {
+        h.step(.Some(20000000))?
+        core.fill()
+        while bc.frame.next(core.rx, 0)? is .Some(head) {
+            seen.push(
+                Seen {
+                    kind: head.kind,
+                    id: head.channel,
+                    payload: core.rx.view_range(head.from, head.to).to_vec(),
+                },
+            )
+            core.rx.consume(head.to)
+        }
+    }
+    seen
+}
+
+priv fn of(seen: [Seen], id: u32) -> Vec<Seen> {
+    let its: Vec<Seen> = []
+    for s in seen { if s.id == id { its.push(s.clone()) } }
+    its
+}
+
+test "a program that ends while another floods gives all its output, then its exit" {
+    provide {
+        bc.native.Quic,
+        std.sys.Host,
+        std.sys.ProcSys,
+        std.os.Libc,
+        pty.PtySys,
+        bc.pidfd.Sys,
+        bc.group.Sys,
+    } {
+        let dir = std.test.TempDir.with_prefix("bc")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = "${dir.path()}/holder.sock"
+        let h = Holder.open(bc.local.listen(path)?)?
+        defer Holder.close(move h)
+        let core = bc.conn.Conn.new(std.sys.Unix.connect(path)?)
+        defer bc.conn.Conn.close(move core)
+        send(mut core.tx, 1, SPAWN, shell("yes"))
+        send(
+            mut core.tx,
+            2,
+            SPAWN,
+            shell("head -c 524288 /dev/zero | tr '\\0' B; printf sentinel"),
+        )
+        let its = of(until(mut h, mut core, 2, EXITED)?, 2)
+        assert its[0].kind == SPAWNED
+        let out = text(its, OUTPUT)
+        assert out.len() == 524288 + 8
+        assert out == "${"B".repeat(524288)}sentinel"
+        assert std.json.decode<Exited>(text(its, EXITED))?
+            == Exited { code: .Some(0), signal: .None }
+    }
+}
+
+test "a program has its input in the step that hears it" {
+    provide {
+        std.sys.Host,
+        std.sys.ProcSys,
+        bc.native.Quic,
+        std.os.Libc,
+        pty.PtySys,
+        bc.pidfd.Sys,
+        bc.group.Sys,
+    } {
+        let dir = std.test.TempDir.with_prefix("bc")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = "${dir.path()}/holder.sock"
+        let h = Holder.open(bc.local.listen(path)?)?
+        defer Holder.close(move h)
+        let core = bc.conn.Conn.new(std.sys.Unix.connect(path)?)
+        defer bc.conn.Conn.close(move core)
+        send(mut core.tx, 1, SPAWN, shell("stty -echo; echo up; read line; echo got $$line"))
+        until(mut h, mut core, 1, OUTPUT)?
+        send(mut core.tx, 1, INPUT, "you\n")
+        core.flush()
+        h.step(.Some(1000000000))?
+        assert h.live[0].input.is_empty()
+        assert text(until(mut h, mut core, 1, OUTPUT)?, OUTPUT).contains("got you")
+    }
+}
+
+test "a program that outlives the first one of its terminal adds nothing after the exit" {
+    provide {
+        bc.native.Quic,
+        std.sys.Host,
+        std.sys.ProcSys,
+        std.os.Libc,
+        pty.PtySys,
+        bc.pidfd.Sys,
+        bc.group.Sys,
+    } {
+        let dir = std.test.TempDir.with_prefix("bc")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = "${dir.path()}/holder.sock"
+        let h = Holder.open(bc.local.listen(path)?)?
+        defer Holder.close(move h)
+        let core = bc.conn.Conn.new(std.sys.Unix.connect(path)?)
+        defer bc.conn.Conn.close(move core)
+        let tried = "${dir.path()}/tried"
+        send(
+            mut core.tx,
+            1,
+            SPAWN,
+            shell(
+                "trap '' HUP; (sleep 0.5; printf AFTER; touch ${tried}) & printf BEFORE",
+            ),
+        )
+        let began = std.sys.Clock.now()
+        assert text(until(mut h, mut core, 1, EXITED)?, OUTPUT) == "BEFORE"
+        assert std.sys.Clock.now() - began >= EXIT_DRAIN_NS
+        assert rest(mut h, mut core, 600000000)?.is_empty()
+        assert std.sys.Fs.exists(tried)?
+
+        let next = bc.conn.Conn.new(std.sys.Unix.connect(path)?)
+        defer bc.conn.Conn.close(move next)
+        assert output_of(until(mut h, mut next, 1, TAIL)?).0 == "BEFORE"
+    }
+}
+
+/// The text of the one `TAIL` in `seen`, and how much the program had printed in all.
+priv fn output_of(seen: [Seen]) -> (str, u64) {
+    for s in seen {
+        if s.kind == TAIL {
+            let printed: u64 = 0
+            for i in 0..8 { printed += s.payload[i].to_u64() << (8 * i) }
+            return (std.text.from_utf8_lossy(s.payload[8..]), printed)
+        }
+    }
+    ("", 0)
+}
+
+test "a core that stops reading does not hold up the next one, which gets the last output" {
+    provide {
+        bc.native.Quic,
+        std.sys.Host,
+        std.sys.ProcSys,
+        std.os.Libc,
+        pty.PtySys,
+        bc.pidfd.Sys,
+        bc.group.Sys,
+    } {
+        let dir = std.test.TempDir.with_prefix("bc")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = "${dir.path()}/holder.sock"
+        let h = Holder.open(bc.local.listen(path)?)?
+        defer Holder.close(move h)
+        for goodbye in [false, true] {
+            let id: u32 = if goodbye { 2 } else { 1 }
+            let stuck = bc.conn.Conn.new(std.sys.Unix.connect(path)?)
+            defer bc.conn.Conn.close(move stuck)
+            let script = "printf start; head -c 8388608 /dev/zero | tr '\\0' X; printf recovered; sleep 30"
+            send(mut stuck.tx, id, SPAWN, shell(script))
+            until(mut h, mut stuck, id, SPAWNED)?
+            let full = std.sys.Clock.now() + 5000000000
+            while h.core[0].backlog() < CORE_BACKLOG && std.sys.Clock.now() < full {
+                h.step(.Some(20000000))?
+            }
+            if goodbye {
+                send(mut stuck.tx, 0, GOODBYE, std.json.encode(Goodbye { shutdown: false }))
+                stuck.flush()
+            }
+
+            let next = bc.conn.Conn.new(std.sys.Unix.connect(path)?)
+            defer bc.conn.Conn.close(move next)
+            let (early, printed) = output_of(of(until(mut h, mut next, id, TAIL)?, id))
+            assert early.starts_with("X") && printed > early.len()
+            let later = 5 + 8388608 + 9 - printed
+            let out = std.bytes.Bytes.new()
+            while out.len() < later {
+                for s in until(mut h, mut next, id, OUTPUT)? {
+                    if s.kind == OUTPUT { out.push_bytes(s.payload) }
+                }
+            }
+            assert out.len() == later
+            assert std.text.from_utf8_lossy(out.view_of()).ends_with("Xrecovered")
+        }
+    }
+}
+
+test "what a replaced core still says does not reach the holder" {
+    provide {
+        bc.native.Quic,
+        std.sys.Host,
+        std.sys.ProcSys,
+        std.os.Libc,
+        pty.PtySys,
+        bc.pidfd.Sys,
+        bc.group.Sys,
+    } {
+        let dir = std.test.TempDir.with_prefix("bc")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = "${dir.path()}/holder.sock"
+        let h = Holder.open(bc.local.listen(path)?)?
+        defer Holder.close(move h)
+        for _ in 0..10 {
+            let old = bc.conn.Conn.new(std.sys.Unix.connect(path)?)
+            defer bc.conn.Conn.close(move old)
+            until(mut h, mut old, 0, WELCOME)?
+            let new = bc.conn.Conn.new(std.sys.Unix.connect(path)?)
+            defer bc.conn.Conn.close(move new)
+            until(mut h, mut new, 0, WELCOME)?
+            send(mut old.tx, 0, GOODBYE, std.json.encode(Goodbye { shutdown: true }))
+            old.flush()
+            assert rest(mut h, mut new, 40000000)?.is_empty()
+            assert h.running && !h.alone()
+        }
+    }
+}
+
+test "the next core learns how much a program printed, also when the holder has cut the beginning" {
+    provide {
+        bc.native.Quic,
+        std.sys.Host,
+        std.sys.ProcSys,
+        std.os.Libc,
+        pty.PtySys,
+        bc.pidfd.Sys,
+        bc.group.Sys,
+    } {
+        let dir = std.test.TempDir.with_prefix("bc")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = "${dir.path()}/holder.sock"
+        let h = Holder.open(bc.local.listen(path)?)?
+        defer Holder.close(move h)
+        let core = bc.conn.Conn.new(std.sys.Unix.connect(path)?)
+        defer bc.conn.Conn.close(move core)
+        let total = 3 * TAIL_KEPT + 5
+        send(mut core.tx, 1, SPAWN, shell("head -c ${total} /dev/zero | tr '\\0' x; sleep 100"))
+        let got: u64 = 0
+        while got < total {
+            got += text(until(mut h, mut core, 1, OUTPUT)?, OUTPUT).len()
+            assert h.live[0].tail.len() <= TAIL_KEPT + TAIL_SLACK
+        }
+        assert got == total
+
+        let next = bc.conn.Conn.new(std.sys.Unix.connect(path)?)
+        defer bc.conn.Conn.close(move next)
+        let (kept, printed) = output_of(until(mut h, mut next, 1, TAIL)?)
+        assert kept.len() == TAIL_KEPT && printed == total
+    }
+}

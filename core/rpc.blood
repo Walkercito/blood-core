@@ -1,0 +1,179 @@
+namespace bc.core
+
+const REFUSED: i64 = -32000
+const NO_REQUEST: i64 = -32600
+const NO_METHOD: i64 = -32601
+const NOT_VALID: i64 = -32602
+const NO_JSON: i64 = -32700
+
+const A_REQUEST: str = "a request"
+
+/// Nested deeper than any request needs.
+const MAX_DEPTH: u64 = 64
+const MAX_REQUEST_ID: u64 = 256
+
+priv fn request(
+    mut c: Core,
+    i: u64,
+    line: [u8],
+) needs { std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Fs, std.os.Libc, std.sys.ProcSys, std.sys.Net, std.sys.Random, std.sys.Unix, bc.native.Quic } {
+    let framed = c.clients[i].framed
+    let side = c.clients[i].side
+    if side != .Local {
+        let asks = try {
+            check(line)?
+            std.json.Cursor.new(line).get_field("method")? is .Some(_)
+        } catch { std.json.Bad { .. } => side == .Peer || side.member() is .Some(_) }
+        if !asks && side.member() is .None {
+            let .Some(m) = c.links.behind(c.clients[i].id) else { return }
+            answered(mut c, m, line) catch { std.json.Bad { .. } => { c.clients[i].gone = true } }
+            return
+        }
+    }
+    let id = "null"
+    let said: Option<str> = try {
+        is_request(line)?
+        let doc = std.json.Cursor.new(line)
+        if doc.get_field("id")? is .Some(raw) { id = request_id(raw)? }
+        let method = doc.str_or("method", "")?
+        let params = doc.get_field("params")? ?? std.json.Cursor.new(
+            std.bytes.of_str("{}").view_of(),
+        )
+        let own = match side {
+            .Peer => peer_params(c, c.clients[i].id, params)?,
+            .Machine => guest_params(c, c.clients[i].id, method_named(method)?, params)?,
+            .Member(from) => member_params(c, from, method_named(method)?, params)?,
+            .Local => "",
+            .Dialing => "",
+        }
+        if side != .Local { params = std.json.Cursor.new(std.bytes.of_str(own).view_of()) }
+        done(mut c, i, id, method, params)
+    } catch {
+        bc.api.Refusal { kind, message, hint } => .Some(
+            refusal_line(id, bc.api.Refusal { kind, message, hint }),
+        ),
+        std.json.Bad { field, expected, found, .. } => .Some(
+            refusal_line(id, misfit(field, expected, found)),
+        ),
+    }
+    if said is .Some(answer) { reply(mut c, i, framed, id, answer) }
+}
+
+priv fn reply(mut c: Core, i: u64, framed: bool, id: str, answer: str) {
+    news_first(mut c, i)
+    say_as(mut c.clients[i], framed, id, std.bytes.of_str(answer).view_of())
+}
+
+/// The answer to one request, when it has one now.
+priv fn done(mut c: Core, i: u64, id: str, method: str, params: std.json.Cursor) -> Option<
+    str,
+> needs { std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Fs, std.os.Libc, std.sys.ProcSys, std.sys.Net, std.sys.Random, std.sys.Unix, bc.native.Quic } {
+    try { dispatch(mut c, i, id, method, params)?.map { move r => result_line(id, r) } } catch {
+        bc.api.Refusal { kind, message, hint } => .Some(
+            refusal_line(id, bc.api.Refusal { kind, message, hint }),
+        ),
+        std.json.Bad { field, expected, found, .. } => .Some(
+            refusal_line(id, misfit(field, expected, found)),
+        ),
+    }
+}
+
+/// Does the requests that waited to know the desktop.
+priv fn do_held(
+    mut c: Core,
+) needs { std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Fs, std.os.Libc, std.sys.ProcSys, std.sys.Net, std.sys.Random, std.sys.Unix, bc.native.Quic } {
+    if c.desktop.asking && !c.stopping { return }
+    for one in std.mem.take(mut c.desktop.held) {
+        let .Some(i) = seat(c, one.client) else { continue }
+        let framed = c.clients[i].framed
+        let params = std.json.Cursor.new(one.params)
+        if done(mut c, i, one.request, one.method, params) is .Some(answer) {
+            reply(mut c, i, framed, one.request, answer)
+        }
+    }
+}
+
+/// The cursor that reads a request looks only at what it is asked for, so the whole line is checked first.
+priv fn check(line: [u8]) fails { std.json.Bad } {
+    let doc = std.json.Doc.parse_bytes_with(line, std.json.ParseOptions { max_depth: MAX_DEPTH })?
+    if doc.root().kind() != .Object { fail not_valid() }
+}
+
+/// The same for a caller, who hears whether the line was no JSON or no request.
+priv fn is_request(line: [u8]) fails { bc.api.Refusal } {
+    check(line) catch {
+        std.json.Bad { expected, .. } => if expected == A_REQUEST {
+            fail bc.api.refuse("invalid_request", "the request is not valid")
+        } else { fail bc.api.refuse("parse_error", "the line is not valid JSON") },
+    }
+}
+
+priv fn request_id(raw: std.json.Cursor) -> str fails { std.json.Bad } {
+    let kind = raw.kind()?
+    let text = std.text.from_utf8_lossy(raw.raw()?)
+    if kind == .Array || kind == .Object || kind == .Bool || text.len() > MAX_REQUEST_ID {
+        fail not_valid()
+    }
+    text
+}
+
+priv fn not_valid() -> std.json.Bad { std.json.Bad { at: 0, expected: A_REQUEST, found: .Null } }
+
+/// Which param is wrong, for a reader that has only the message.
+priv fn misfit(field: Option<str>, expected: str, found: std.json.Token) -> bc.api.Refusal {
+    let .Some(name) = field else {
+        return bc.api.refuse("invalid_params", "the request is not valid")
+    }
+    let name = bc.api.clip(bc.api.clean(name), MAX_NAME)
+    bc.api.refuse(
+        "invalid_params",
+        match found {
+            .Missing => "${name} is missing",
+            _ => if expected == "a known field" { "there is no param ${name}" } else {
+                "${name} is not what it must be: ${expected}"
+            },
+        },
+    )
+}
+
+priv fn result_line(id: str, result: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":${id},\"result\":${result}}"
+}
+
+priv fn refusal_line(id: str, why: bc.api.Refusal) -> str {
+    error_line(
+        id,
+        match why.kind {
+            "invalid_params" => NOT_VALID,
+            "unknown_method" => NO_METHOD,
+            "invalid_request" => NO_REQUEST,
+            "parse_error" => NO_JSON,
+            _ => REFUSED,
+        },
+        why.message,
+        std.json.encode(why),
+    )
+}
+
+priv fn error_line(id: str, code: i64, message: str, data: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":${id},\"error\":{\"code\":${code},\"message\":${std.json.encode(message)},\"data\":${data}}}"
+}
+
+priv fn say(mut one: Client, request: str, line: [u8]) {
+    say_as(mut one, one.framed, request, line)
+}
+
+/// The answer to the `hello` that switches a connection still goes out as a line.
+priv fn say_as(mut one: Client, framed: bool, request: str, line: [u8]) {
+    if !framed {
+        if !one.takes_more() { return }
+        one.conn.tx.push_bytes(line)
+        one.conn.tx.push_byte('\n')
+    } else if line.len() <= bc.frame.MAX_PAYLOAD { one.put(0, bc.wire.DATA, line) } else {
+        let short = refusal_line(
+            request,
+            bc.api.refuse("unavailable", "the answer is too long for a frame"),
+        )
+        one.put(0, bc.wire.DATA, std.bytes.of_str(short).view_of())
+    }
+}

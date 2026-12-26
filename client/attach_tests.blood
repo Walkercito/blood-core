@@ -1,0 +1,43 @@
+namespace bc.attach
+
+priv fn finds(typed: str) -> Option<u64> {
+    detach_at(std.bytes.of_str(typed).view_of(), 0x1c, mut Paste {})
+}
+
+test "the detach key is found in each encoding, and nothing else is taken for it" {
+    assert finds("ab\x1c") == .Some(2)
+    assert finds("a\x1b[92;5u") == .Some(1)
+    assert finds("\x1b[92::92;69:1u") == .Some(0)
+    assert finds("\x1b[27;5;92~") == .Some(0)
+    let wrong: Vec<str> = []
+    for typed in [
+        "\\",
+        "\x1b[92;1u",
+        "\x1b[92;5:3u",
+        "\x1b[92;7u",
+        "\x1b[27;5;13~",
+        "\x1b[5~",
+        "\x1b[99999999999999999999;5u",
+        "\x1b[92;5",
+    ] {
+        if finds(typed) is .Some(_) { wrong.push(typed.clone()) }
+    }
+    assert wrong == []
+}
+
+test "another detach key is found in each encoding, and ctrl+\\ is then only typed" {
+    for typed in ["\x11", "\x1b[113;5u", "\x1b[27;5;113~"] {
+        assert detach_at(std.bytes.of_str(typed).view_of(), 0x11, mut Paste {}) == .Some(0)
+    }
+    assert detach_at(std.bytes.of_str("\x1c\x1b[92;5u").view_of(), 0x11, mut Paste {}) is .None
+}
+
+test "what is pasted never detaches, wherever the paste is cut" {
+    let typed = std.bytes.of_str("a\x1b[200~b\x1c\x1b[92;5u\x1b[201~c\x1cd")
+    for cut in 0..typed.len() - 2 {
+        let paste = Paste {}
+        assert detach_at(typed.view_range(0, cut), 0x1c, mut paste) is .None
+        assert detach_at(typed.view_range(cut, typed.len()), 0x1c, mut paste)
+            == .Some(typed.len() - 2 - cut)
+    }
+}

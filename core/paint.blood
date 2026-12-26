@@ -1,0 +1,221 @@
+namespace bc.term
+
+/// Ends a sequence that was cut off and a frame being drawn, and undoes what `format_vt` expects to be unset.
+const PAINT_START: str = "\x18\x1b[?2026;1049l\x1b[!p"
+const PAINT_CLEAR: str = "\x1b[r\x1b[?69;6l\x1b[?7;2027h\x1b[m\x1b[2J"
+
+/// What `format_vt` puts after the last row of a screen without margins.
+const NO_SIDES: str = "\x1b[?69l"
+const MOUSE_OFF: str = "9;1000;1002;1003;1005;1006;1015;1016"
+
+/// Bytes that draw this terminal on any screen, whatever that showed before: up to `history` lines, the
+/// screen, and the modes that decide what a viewer's keys and mouse send. `None` once it has finished.
+pub fn Term.paint(mut t: Term, history: u64) -> Option<std.bytes.Bytes> {
+    t.draw()
+    let .Some(held) = t.screen else { return .None }
+    let screen = held.view()
+    let alt = screen.is_alt_screen()
+    let out = std.bytes.Bytes.new()
+    out.push_str(PAINT_START)
+    if alt { out.push_str("\x1b[?1049h") }
+    side(screen, if alt { 0 } else { history }, mut out)
+    out.push_str("\x1b]2;${t.info.title}\x07")
+    if t.info.reported { status("", t.info.status, mut out) }
+    for (id, part) in t.info.records.entries() { status(id, .Some(part.clone()), mut out) }
+    .Some(out)
+}
+
+/// What the next core needs to go on with a screen: `paint` draws it, both sides, as it was after `seen` bytes of
+/// output.
+@derive(std.Json)
+pub struct Shot {
+    seen: u64,
+    started_ms: u64,
+    rows: u16,
+    cols: u16,
+    cut: bool,
+    folder: Option<str>,
+    /// Not known of a core that did not say so.
+    pastes: Option<bool> = .None,
+    light: Option<bool> = .None,
+    paint: str,
+}
+
+/// It takes the screen, so only a core that ends may ask. `None` in the middle of a sequence that was too long to
+/// remember. A terminal that nobody looked at gets no screen for it: what an earlier core drew goes on to the next, and
+/// while the holder has all of its output, that is enough.
+pub fn Term.last_shot(mut t: Term) -> Option<Shot> {
+    let .Some(held) = t.scan.pending() else { return .None }
+    if t.unmade && (t.painted > 0 || !t.cut && t.seen == t.undrawn.len()) {
+        let paint = std.text.from_utf8_lossy(t.undrawn.view_range(0, t.painted))
+        return .Some(t.shot(t.seen - (t.undrawn.len() - t.painted), t.cut, paint))
+    }
+    t.draw()
+    let shot = t.shot(t.seen - std.num.min(t.seen, held), t.lost(std.u64.MAX), "")
+    let .Some(taken) = t.screen.take() else { return .None }
+    let screen = taken.take()
+    let above = std.bytes.Bytes.new()
+    if screen.is_alt_screen() {
+        above.push_str("\x1b[?1049h\x1b(B\x1b)B\x0f")
+        side(screen, 0, mut above)
+        screen.feed(b"\x1b[?1049l")
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str(PAINT_START)
+    side(screen, std.u64.MAX, mut out)
+    out.push_bytes(above.view_of())
+    if screen.modes().in_band_resize { out.push_str("\x1b[?2048h") }
+    shot.paint = out.into_str_lossy()
+    .Some(shot)
+}
+
+priv fn Term.shot(t: Term, seen: u64, cut: bool, move paint: str) -> Shot {
+    Shot {
+        seen,
+        started_ms: t.started_ms,
+        rows: t.info.rows,
+        cols: t.info.cols,
+        cut,
+        folder: t.said_folder.clone(),
+        pastes: .Some(t.pastes()),
+        light: .Some(t.light),
+        paint,
+    }
+}
+
+/// The side that a program writes on, with the modes and the colors.
+priv fn side(screen: vt.Terminal, history: u64, mut out: std.bytes.Bytes) {
+    colors(screen.palette, mut out)
+    out.push_str(PAINT_CLEAR)
+    tab_stops(
+        if screen.is_alt_screen() { screen.alt } else { screen.primary },
+        screen.cols(),
+        mut out,
+    )
+    let above = std.num.min(history, screen.scrollback_len())
+    let drawn = screen.format_vt(above)
+    if above == 0 { without_empty_rows(std.bytes.of_str(drawn).view_of(), mut out) } else {
+        out.push_str(drawn)
+    }
+    input_modes(screen, mut out)
+}
+
+/// One jump in place of the last run of line ends, after its first, and nothing if no text follows: the cursor gets its
+/// place later. Only for a clear screen without margins where nothing has to scroll.
+fn without_empty_rows(drawn: [u8], mut out: std.bytes.Bytes) {
+    let end = drawn.len()
+    while end > 0 && drawn[end - 1] != '\n' { end -= 1 }
+    let start = end
+    let after = drawn[end..drawn.len()]
+    if std.bytes.starts_with(after, NO_SIDES) {
+        while start > 0 && (drawn[start - 1] == '\n' || drawn[start - 1] == '\r') { start -= 1 }
+        out.push_bytes(drawn[0..start])
+        out.push_bytes(after[NO_SIDES.len()..after.len()])
+        return
+    }
+    while start > 3 && drawn[start - 3] == '\n' && drawn[start - 4] == '\r' { start -= 2 }
+    out.push_bytes(drawn[0..start])
+    if start < end { out.push_str("\x1b[${(end - start) / 2}B") }
+    out.push_bytes(drawn[end..drawn.len()])
+}
+
+/// The colors that the program defined; the viewer keeps its own for the rest.
+priv fn colors(p: vt.Palette, mut out: std.bytes.Bytes) {
+    out.push_str("\x1b]104\x07")
+    for i in 0..p.overrides.len() {
+        if p.overrides[i] is .Some(rgb) { out.push_str("\x1b]4;${i};${spec(rgb)}\x07") }
+    }
+    let kinds: Vec<(u64, Option<vt.Rgb>)> = [
+        (10, p.fg_override),
+        (11, p.bg_override),
+        (12, p.cursor_override),
+    ]
+    for (code, color) in kinds {
+        out.push_str(
+            if color is .Some(rgb) { "\x1b]${code};${spec(rgb)}\x07" } else { "\x1b]1${code}\x07" },
+        )
+    }
+}
+
+priv fn spec(c: vt.Rgb) -> str { "rgb:${hex(c.r)}/${hex(c.g)}/${hex(c.b)}" }
+
+priv fn hex(n: u8) -> str {
+    let digits = "0123456789abcdef"
+    let (high, low) = ((n / 16).to_u64(), (n % 16).to_u64())
+    "${digits[high..high + 1]}${digits[low..low + 1]}"
+}
+
+pub fn Term.in_alt(t: Term) -> bool {
+    if t.screen is .Some(s) { s.view().is_alt_screen() } else { false }
+}
+
+/// Sets every stop, because the viewer may still have those of what it showed before.
+priv fn tab_stops(side: vt.Screen, cols: u64, mut out: std.bytes.Bytes) {
+    out.push_str("\x1b[3g\r")
+    let from: u64 = 0
+    for col in 0..cols {
+        if !side.has_tab(col) { continue }
+        if col > from { out.push_str("\x1b[${col - from}C") }
+        out.push_str("\x1bH")
+        from = col
+    }
+    out.push_str("\x1b[H")
+}
+
+/// Focus events and win32 input go in sequences of their own: viewers look for these requests in the bytes.
+priv fn input_modes(screen: vt.Terminal, mut out: std.bytes.Bytes) {
+    let m = screen.modes()
+    out.push_str("\x1b[4;20l")
+    if m.insert_mode { out.push_str("\x1b[4h") }
+    if m.newline_mode { out.push_str("\x1b[20h") }
+    out.push_str(if m.focus_events { "\x1b[?1004h" } else { "\x1b[?1004l" })
+    out.push_str(if m.win32_input { "\x1b[?9001h" } else { "\x1b[?9001l" })
+    let switches: Vec<(str, bool)> = [
+        ("1", m.app_cursor),
+        ("2004", m.bracketed_paste),
+        ("1007", m.alt_scroll),
+        ("2031", m.color_scheme_reports),
+        ("5", m.reverse_video),
+    ]
+    let (set, unset) = ("", "$MOUSE_OFF")
+    for (mode, on) in switches { if on { set.push(";$mode") } else { unset.push(";$mode") } }
+    out.push_str("\x1b[?${unset}l")
+    if set != "" { out.push_str("\x1b[?${set[1..set.len()]}h") }
+    out.push_str(if m.app_keypad { "\x1b=" } else { "\x1b>" })
+    let tracking = match m.mouse_tracking {
+        .None => "",
+        .X10 => "9",
+        .Normal => "1000",
+        .Button => "1002",
+        .Any => "1003",
+    }
+    if tracking != "" { out.push_str("\x1b[?${tracking}h") }
+    let encoding = match m.mouse_encoding {
+        .X10 => "",
+        .Utf8 => "1005",
+        .Sgr => "1006",
+        .Urxvt => "1015",
+        .SgrPixel => "1016",
+    }
+    if encoding != "" { out.push_str("\x1b[?${encoding}h") }
+    let other: u64 = match m.modify_other_keys { .Off => 0, .Other => 1, .All => 2 }
+    out.push_str("\x1b[=${screen.kitty_flags().bits()};1u\x1b[>4;${other}m")
+}
+
+/// A viewer that joins late learns the last report the way the program made it.
+priv fn status(id: str, now: Option<bc.api.Report>, mut out: std.bytes.Bytes) {
+    if now is .Some(r) && r.state == UNKNOWN { return }
+    out.push_str("\x1b]7501;state=")
+    if now is .Some(r) {
+        out.push_str(r.state)
+        if r.title is .Some(v) { out.push_str(":title=${encoded(v)}") }
+        if r.msg is .Some(v) { out.push_str(":msg=${encoded(v)}") }
+        if r.app is .Some(v) { out.push_str(":app=$v") }
+        if r.kind is .Some(v) { out.push_str(":kind=$v") }
+        if r.progress is .Some(v) { out.push_str(":progress=$v") }
+    } else { out.push_str("clear") }
+    if !id.is_empty() { out.push_str(":id=$id") }
+    out.push_str("\x1b\\")
+}
+
+priv fn encoded(v: str) -> str { std.enc.base64_str(std.bytes.of_str(v).view_of(), .Standard) }

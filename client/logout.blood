@@ -1,0 +1,64 @@
+namespace bc.logout
+
+const PROBE_S: u64 = 5
+
+/// How long a core that has just started may take to ask systemd.
+const TRIES: u64 = 20
+const RETRY_MS: i64 = 50
+
+/// Asks systemd there whether it ends what the login that started bc leaves behind, also for a user who lingers.
+/// The tests lead it to false tools, or away from all of them.
+const PROBE: str = "case $${BC_TEST_ISOLATED-} in /*) PATH=$$BC_TEST_ISOLATED/bin:$$PATH ;; ?*) exit 0 ;; esac
+u=$$(id -un); ask() { busctl --timeout=1 get-property org.freedesktop.login1 /org/freedesktop/login1 org.freedesktop.login1.Manager $$1; }
+case $$(cat /proc/self/cgroup) in */user@*) exit 0 ;; */session-*) ;; *) exit 0 ;; esac
+[ \"$$(ask KillUserProcesses)\" = 'b true' ] || exit 0
+case $$(ask KillExcludeUsers) in *'\"'$$u'\"'*) exit 0 ;; esac
+case $$(ask KillOnlyUsers) in 'as 0'|*'\"'$$u'\"'*) echo $$u ;; esac"
+
+/// Warns when the programs on `machine` end with its last login, or with the one that started bc there. Silent when
+/// that is not known: not every machine has systemd.
+pub fn warn(
+    mut l: bc.link.Link,
+    machine: str,
+) needs { std.sys.Net, std.sys.Stdio, std.sys.Clock } fails { std.json.Bad, bc.api.Refusal } {
+    for _ in 0..TRIES {
+        let now = bc.machine.find(mut l, machine)?
+        if now.keeps_running_after_logout == .Some(false) {
+            bc.work.note(at_logout(machine, now.logout_linger_user))
+            return
+        }
+        if now.keeps_running_after_logout is .Some(_) || now.logout_linger_user is .None { break }
+        std.sys.Clock.sleep(std.time.millis(RETRY_MS))
+    }
+    let r = try {
+        std.json.decode<bc.api.Exec>(
+            l.call(
+                "machine.exec",
+                "{\"on\":${std.json.encode(machine)},\"line\":${std.json.encode(PROBE)},\"timeout\":${PROBE_S}}",
+            )?,
+        )?
+    } catch { bc.api.Refusal { .. } => return, std.json.Bad { .. } => return }
+    let said = std.enc.base64_decode_vec(std.bytes.of_str(r.stdout).view_of(), .Standard) catch {
+        std.Malformed { .. } => return,
+    }
+    if at_end_of_login(machine, std.text.from_utf8_lossy(said.view_of())) is .Some(text) {
+        bc.work.note(text)
+    }
+}
+
+/// `user` comes from another machine and goes into a command that a person copies.
+priv fn enable(user: str) -> str {
+    "sudo loginctl enable-linger -- ${if bc.manager.plain(user) { user } else { "<user>" }}"
+}
+
+priv fn at_logout(machine: str, user: Option<str>) -> str {
+    "programs on ${machine} end when your last login there ends\n  to keep them, run this there once: ${enable(user ?? "")}"
+}
+
+priv fn at_end_of_login(machine: str, said: str) -> Option<str> {
+    let words = std.text.split_whitespace(said)
+    if words.len() != 1 || !bc.manager.plain(words[0]) { return .None }
+    .Some(
+        "programs on ${machine} end with the login that started bc there\n  to keep them, run this there, before you start programs: ${enable(words[0])} && bc server stop && systemd-run --user --scope bc server start",
+    )
+}

@@ -1,0 +1,120 @@
+namespace bc.core
+
+const MAX_DOC: u64 = 1048576
+
+/// All of them together: each change writes the whole file.
+const MAX_DOCS: u64 = 33554432
+
+/// JSON may write a byte as `\u001b`.
+const MAX_DOCS_FILE: u64 = 7 * MAX_DOCS
+
+/// JSON readers keep integers exact only up to here.
+const MAX_VERSION: u64 = 1 << 53
+
+/// A deleted document stays with `null` as its value, so its versions never start again.
+@derive(std.Json)
+struct Doc {
+    version: u64,
+    /// JSON, as the client wrote it but on one line.
+    value: str,
+}
+
+priv fn docs_path(dir: str) -> str { "${dir}/docs.json" }
+
+priv fn load_docs(dir: str) -> std.Map<
+    str,
+    Doc,
+> needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let docs = recall<std.Map<str, Doc>>(docs_path(dir), MAX_DOCS_FILE)? ?? std.Map<str, Doc>.new()
+    for (_, doc) in docs.entries() {
+        if doc.sound() { continue }
+        set_aside(docs_path(dir), "is broken")?
+        return std.Map<str, Doc>.new()
+    }
+    docs
+}
+
+/// Its value goes into answers as it is, so a file that somebody edited must not break them.
+fn Doc.sound(d: Doc) -> bool {
+    try {
+        std.json.Doc.parse_bytes_with(
+            std.bytes.of_str(d.value).view_of(),
+            std.json.ParseOptions { max_depth: MAX_DEPTH },
+        )?
+        d.version <= MAX_VERSION && !d.value.contains("\n")
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+}
+
+priv fn get_doc(c: Core, a: bc.ask.DocGet) -> str fails { bc.api.Refusal } {
+    let doc = c.docs.get_cloned(doc_name(a.name)?) ?? Doc { version: 0, value: "null" }
+    "{\"value\":${doc.value},\"version\":${doc.version}}"
+}
+
+/// The documents with those that are on their way to the disk.
+priv fn wanted_docs(c: Core) -> std.Map<str, Doc> {
+    let all = c.docs.clone()
+    for one in c.owed { if one.then is .Doc(name, doc) { all.insert(name.clone(), doc.clone()) } }
+    all
+}
+
+/// Answered once it is on disk; nobody reads it before.
+priv fn set_doc(
+    mut c: Core,
+    client: u64,
+    request: str,
+    a: bc.ask.DocSet,
+) needs { std.sys.Clock } fails { bc.api.Refusal } {
+    let name = doc_name(a.name)?
+    let value = on_one_line(std.bytes.of_str(a.value.text).view_of())
+    let version = a.version
+    if value.len() > MAX_DOC {
+        fail bc.api.refuse("invalid_params", "a document has at most ${MAX_DOC} bytes")
+    }
+    let docs = wanted_docs(c)
+    let current = if docs.get_view(name) is .Some(d) { d.version } else { 0 }
+    if version != current {
+        fail bc.api.refuse(
+            "conflict",
+            "${name} is at version ${current}, not ${version}; read it again",
+        )
+    }
+    if current == MAX_VERSION { fail bc.api.refuse("unavailable", "${name} has no versions left") }
+    let size = name.len() + value.len()
+    for (other, doc) in docs.entries() {
+        if other != name { size += other.len() + doc.value.len() }
+    }
+    if size > MAX_DOCS {
+        fail bc.api.refuse("unavailable", "all documents together have at most ${MAX_DOCS} bytes")
+    }
+
+    c.shelf.docs = true
+    c.shelf.dirty = true
+    let then: Then = .Doc(name, Doc { version: version + 1, value })
+    owe(mut c, Owed { client, request: request.clone(), then })
+}
+
+priv fn doc_name(name: str) -> str fails { bc.api.Refusal } {
+    if !good_name(name) {
+        fail bc.api.refuse(
+            "invalid_params",
+            "a document has a name of 1 to ${MAX_MACHINE_NAME} characters of a-z, 0-9, -, _ and ., that starts with a letter or digit and is no terminal address",
+        )
+    }
+    name.clone()
+}
+
+/// JSON without the white space between its parts. An answer is one line, whatever a frame brought.
+priv fn on_one_line(json: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(json.len())
+    let quoted = false
+    let escaped = false
+    for b in json {
+        if !quoted && (b == ' ' || b == '\n' || b == '\r' || b == '\t') { continue }
+        if b == '"' && !escaped { quoted = !quoted }
+        escaped = quoted && b == '\\' && !escaped
+        out.push_byte(b)
+    }
+    out.into_str_lossy()
+}

@@ -1,0 +1,82 @@
+namespace bc.quic
+
+/// Handshakes that run or that started in the last second. A handshake costs about half a millisecond of
+/// work, so this also bounds what strangers can make this core do.
+const MAX_KNOCKS: u64 = 64
+
+/// A V4 address or a V6 /64 is what one stranger can have for free.
+const MAX_FROM_ONE: u64 = 4
+
+@derive(Copy, Eq)
+priv enum Standing { Stranger, Relayed, Known }
+
+@derive(Copy)
+priv struct Place { ip: [u8; 16], standing: Standing }
+
+/// Of a connection that this side dialed.
+const NOBODY: Place = Place { ip: ANY, standing: .Stranger }
+
+@derive(Copy)
+priv struct Knock {
+    from: Place,
+    /// The client uses it until our first answer arrives, so it is how a repeated first packet is known.
+    dcid: [u8; 20],
+    id: Id,
+    at: u64,
+}
+
+priv fn knock_of(knocks: Vec<Knock>, dcid: [u8; 20]) -> Option<Id> {
+    for k in knocks { if k.dcid == dcid { return .Some(k.id) } }
+    .None
+}
+
+/// Strangers get half of the places, however many addresses they have. All relays together get a quarter, because a
+/// hostile one can make up as many channels as it likes. The rest is always free for the addresses of members.
+priv fn has_room(max: u64, taken: Vec<Place>, p: Place) -> bool {
+    let alike = taken.count(|t| t.standing == p.standing)
+    let same = taken.count(|t| t.standing == p.standing && t.ip == p.ip)
+    taken.len() < max
+        && match p.standing {
+            .Stranger => alike < max / 2 && same < MAX_FROM_ONE,
+            .Relayed => alike < max / 4,
+            .Known => same < MAX_FROM_ONE,
+        }
+}
+
+priv fn settle_knocks(mut l: Link, now: u64) {
+    let i = 0
+    while i < l.knocks.len() {
+        let k = l.knocks[i]
+        let runs = at(l, k.id) is .Some(s) && l.slots[s].phase == .Shaking
+        if runs || now < k.at + SECOND_NS { i += 1 } else { l.knocks.swap_remove(i) ?? k }
+    }
+}
+
+fn Link.place_of(l: Link, from: bc.native.Addr) -> Place {
+    if carrier_at(l.carriers, from) is .Some(i) { return l.place_of(l.carriers[i].place) }
+    let ip = neighbourhood(from)
+    Place {
+        ip,
+        standing: if is_relayed(from) { .Relayed } else if l.known.contains(ip) { .Known } else {
+            .Stranger
+        },
+    }
+}
+
+/// The places where members were seen.
+pub fn Link.expect(mut l: Link, places: Vec<[u8; 16]>) { l.known = places.clone() }
+
+/// Where the peer of a finished handshake receives for sure: a copied packet with a false sender does not change it.
+/// `None`: a relay is between.
+pub fn Link.place(l: Link, id: Id) -> Option<[u8; 16]> needs { bc.native.Quic } {
+    let from = NOWHERE
+    bc.native.Quic.proved(l.slots[at(l, id)?].conn?, mut from)
+    if carrier_at(l.carriers, from) is .Some(i) { from = l.carriers[i].place }
+    if is_made_up(from) { .None } else { .Some(neighbourhood(from)) }
+}
+
+priv fn neighbourhood(from: bc.native.Addr) -> [u8; 16] {
+    let ip = from.ip
+    if !is_mapped(from) { for i in 8..16 { ip[i] = 0 } }
+    ip
+}

@@ -1,0 +1,151 @@
+namespace bc.core
+
+/// Two cores name the same terminal differently. This turns what the core of `machine` says into the words
+/// used here, and refuses what is not a terminal of its own.
+struct Names {
+    machine: str,
+    /// The name of this core over there.
+    me: str,
+    /// `Known.rights`: the terminals here that may have children there.
+    rights: std.Map<str, u64>,
+    /// The request was for a machine behind that one, so its answer may name a terminal there.
+    chain: bool,
+}
+
+/// `there` is the terminal that was asked for, as that core calls it, or empty.
+fn Machine.names(m: Machine, there: str) -> Names {
+    Names {
+        machine: m.known.name.clone(),
+        me: m.known.calls_me.clone(),
+        rights: m.known.rights.clone(),
+        chain: is_chain(there),
+    }
+}
+
+priv fn is_chain(there: str) -> bool { std.text.contains(there, "/") }
+
+/// Whether `far` can be a terminal of another core, or of one behind it.
+priv fn good_path(far: str) -> bool {
+    let hops = std.text.split(far, "/")
+    if hops.len() > MAX_HOPS { return false }
+    for i in 0..hops.len() - 1 {
+        if !good_member_name(hops[i]) || !name_char(hops[i].byte(0).to_u32()) { return false }
+    }
+    number(hops[hops.len() - 1]) is .Some(_)
+}
+
+fn Names.address(n: Names, far: str) -> str fails { std.json.Bad } {
+    if !n.knows(far) { fail not_valid() }
+    "${n.machine}/${far}"
+}
+
+/// Whether `far` is an address that the other core may use in this answer.
+fn Names.knows(n: Names, far: str) -> bool { (n.chain || !is_chain(far)) && good_path(far) }
+
+/// `me/t5` over there is `t5` here, if that one started something there. Any other parent is a mistake or a
+/// lie, or none of our business.
+fn Names.parent(n: Names, far: Option<str>) -> Option<str> {
+    let .Some(p) = far else { return .None }
+    if number(p) is .Some(_) { return .Some("${n.machine}/${p}") }
+    if !n.me.is_empty() && p.starts_with("${n.me}/") {
+        return if n.rights.contains(bare(p)) { .Some(bare(p)) } else { .None }
+    }
+    if n.knows(p) { .Some("${n.machine}/${p}") } else { .None }
+}
+
+/// The names are checked as they came: cleaned first, a wrong one could become the name of another terminal.
+fn Names.terminal(n: Names, move far: bc.api.Terminal) -> bc.api.Terminal fails { std.json.Bad } {
+    let address = n.address(far.address)?
+    let parent = n.parent(far.parent)
+    let t = std.json.decode<bc.api.Terminal>(bc.api.calm(std.json.encode(far)))?
+    let name: Option<str> = if t.name is .Some(given) && given.len() <= MAX_NAME
+        && bc.api.clean(given) == given { .Some(given.clone()) } else { .None }
+    let title = bc.api.clean(t.title)
+    bc.api.Terminal { address, parent, name, title, ..t }
+}
+
+fn Names.waited(n: Names, move w: bc.api.WaitResult) -> bc.api.WaitResult fails { std.json.Bad } {
+    let terminal = n.address(w.terminal)?
+    let children: Vec<bc.api.WaitResult> = []
+    for one in w.children { children.push(n.waited(one.clone())?) }
+    let from: Option<str> = if w.from is .Some(who) {
+        .Some(bc.api.clip(bc.api.clean(who), MAX_NAME))
+    } else { .None }
+    bc.api.WaitResult { terminal, children, from, ..w }
+}
+
+fn Names.finished(n: Names, move f: bc.api.Finished) -> bc.api.Finished fails { std.json.Bad } {
+    let wait: Option<bc.api.WaitResult> = if f.wait is .Some(w) {
+        .Some(n.waited(w.clone())?)
+    } else { .None }
+    let output = bc.api.printable(f.output)
+    if output.starts_with(CUT) { output = "${CUT}${n.machine}/${output[CUT.len()..output.len()]}" }
+    bc.api.Finished { terminal: n.terminal(f.terminal.clone())?, output, wait }
+}
+
+/// The result of `method` as this core would give it. A method that is not named here has no answer from elsewhere. The
+/// contents of a file or a document stay as they are, or the next edit would change them.
+fn Names.answer(n: Names, method: str, result: std.json.Cursor) -> str fails { std.json.Bad } {
+    if method == "terminal.run" && result.get_field("address")? is .None {
+        return bc.api.calm(std.json.encode(n.waited(result.decode<bc.api.WaitResult>()?)?))
+    }
+    if (method == "terminal.run" || method == "terminal.wait")
+        && result.get_field("output")? is .Some(_) {
+        return bc.api.calm(std.json.encode(n.finished(result.decode<bc.api.Finished>()?)?))
+    }
+    let said = match method {
+        "terminal.run"
+        | "terminal.get"
+        | "terminal.keep"
+        | "terminal.label"
+        | "terminal.kill" => std.json.encode(n.terminal(result.decode<bc.api.Terminal>()?)?),
+        "terminal.list" => {
+            let list: Vec<bc.api.Terminal> = []
+            for t in result.field("terminals")?.decode<Vec<bc.api.Terminal>>()? {
+                list.push(n.terminal(t.clone())?)
+            }
+            let hidden = result.field("hidden_finished")?.decode<u64>()?
+            "{\"terminals\":${std.json.encode(list)},\"hidden_finished\":${hidden}}"
+        },
+        "terminal.wait" => std.json.encode(n.waited(result.decode<bc.api.WaitResult>()?)?),
+        "terminal.send" => {
+            if result.get_field("turn")? is .None {
+                return std.json.encode(result.decode<bc.api.Done>()?)
+            }
+            let sent = result.decode<bc.api.SendResult>()?
+            let wait: Option<bc.api.WaitResult> = if sent.wait is .Some(w) {
+                .Some(n.waited(w.clone())?)
+            } else { .None }
+            std.json.encode(bc.api.SendResult { wait, ..sent })
+        },
+        "terminal.read" => {
+            let read = result.decode<bc.api.ReadResult>()?
+            std.json.encode(
+                bc.api.ReadResult {
+                    text: bc.api.printable(read.text),
+                    how: bc.api.clean(read.how),
+                    why: read.why.map { move why => bc.api.clean(why) },
+                    ..read,
+                },
+            )
+        },
+        "terminal.put" | "file.write" | "file.edit" => {
+            let done = result.decode<bc.api.FileDone>()?
+            std.json.encode(bc.api.FileDone { path: bc.api.clean(done.path), ..done })
+        },
+        "terminal.rm" => {
+            let gone = result.decode<bc.api.Removed>()?.removed
+            std.json.encode(bc.api.Removed { removed: n.address(gone)? })
+        },
+        "terminal.keys" => std.json.encode(result.decode<bc.api.Pressed>()?),
+        "terminal.interrupt" => std.json.encode(result.decode<bc.api.Interrupted>()?),
+        "templates.list" => std.json.encode(result.decode<bc.api.Templates>()?),
+        "doc.set" => std.json.encode(result.decode<bc.api.Version>()?),
+        "doc.get" => return bc.api.inert(std.json.encode(result.decode<bc.api.Doc>()?)),
+        "rpc.discover" => return bc.api.inert(result.decode<bc.schema.Any>()?.text),
+        "file.read" => return bc.api.inert(std.json.encode(result.decode<bc.api.FileText>()?)),
+        "machine.exec" => return std.json.encode(result.decode<bc.api.Exec>()?),
+        _ => fail not_valid(),
+    }
+    bc.api.calm(said)
+}

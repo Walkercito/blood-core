@@ -1,0 +1,186 @@
+namespace bc
+
+/// What other programs of bc start. Their words go into a log, or to a core that shows them to a person.
+const PLUMBING: Vec<str> = ["core", "holder", "guard", "connect", bc.net.HELPER, bc.child.SWEEPER]
+const STDERR: i32 = 2
+const DEFAULT_ACTION: u64 = 0
+
+/// Who starts this may ignore the end of children, and that is inherited: the system then drops each exit status.
+priv fn hear_children() needs { std.sys.ProcSys } {
+    let _ = std.sys.ProcSys.signal(std.os.SIGCHLD, DEFAULT_ACTION)
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host,
+        bc.native.Quic,
+        std.os.Libc,
+        pty.PtySys,
+        bc.group.Sys,
+        std.sys.ProcSys,
+        bc.pidfd.Sys,
+        bc.child.Linux,
+    } {
+        let args = bc.args.settled(std.os.args())
+        std.sys.Process.ignore_sigpipe()
+        hear_children()
+        try {
+            if args.len() == 1 && ["--help", "-h", "help"].to_vec().contains(args[0]) {
+                bc.cli.print(bc.help.USAGE)?
+                return 0
+            }
+            if args.len() == 1 && args[0] == "--skill" {
+                bc.cli.print(bc.help.SKILL)?
+                return 0
+            }
+            if args.len() == 1 && args[0] == "--licenses" {
+                bc.cli.print(bc.licenses.TEXT)?
+                return 0
+            }
+            if args.len() == 1 && (args[0] == "--version" || args[0] == "-V") {
+                bc.cli.print("${bc.reach.MARK}${bc.api.VERSION}")?
+                return 0
+            }
+            bc.args.readable(std.os.args_bytes())?
+            if (args.len() == 2 || args.len() == 3 || args.len() == 4 && args[3] == bc.child.LINKED)
+                && args[0] == "holder" {
+                let core: Option<str> = if args.len() > 2 { .Some(args[2].clone()) } else { .None }
+                bc.server.hold(args[1], core, args.len() == 4)?
+                return 0
+            }
+            if (args.len() == 2 || args.len() == 3 && args[2] == bc.launch.FIRST)
+                && args[0] == bc.launch.HELPER {
+                bc.launch.run(args[1], args.len() == 3)
+                return 1
+            }
+            if args.len() == 2 && args[0] == bc.login.HELPER {
+                bc.login.become(args[1])?
+                return 1
+            }
+            if args.len() == 1 && args[0] == bc.login.HELPER {
+                bc.login.show()?
+                return 0
+            }
+            if args.len() == 1 && args[0] == bc.core.WRITER {
+                bc.core.write()?
+                return 0
+            }
+            if args.len() == 2 && args[0] == bc.core.CLERK {
+                bc.core.clerk(args[1])?
+                return 0
+            }
+            if args.len() > 1 && args[0] == bc.child.SWEEPER {
+                bc.child.leftovers(args[1..args.len()].to_vec())
+                return 0
+            }
+            if args.len() > 2 && args[0] == "guard" {
+                bc.child.guard(args[1], args[2..args.len()].to_vec())?
+                return 0
+            }
+            if args.len() == 2 && args[0] == bc.net.HELPER {
+                bc.net.print_places(args[1])?
+                return 0
+            }
+            if bc.help.asked(args) is .Some(cmd) {
+                let .Some(text) = bc.help.of(cmd) else { fail bc.args.misuse("no command ${cmd}") }
+                bc.cli.print(text)?
+                return 0
+            }
+            if args.len() == 3 && args[0] == "connect" && args[1] == "--session" {
+                let s = bc.session.Session.named(args[2])?
+                provide { std.sys.Env.Overlay(s.chosen()) } { join(chosen(s)?)? }
+                return 0
+            }
+            if !args.is_empty() && args[0] == "relay" { return bc.relay.run(args)? }
+            if args.len() == 2 && args[0] == "core" && args[1].starts_with("/") {
+                bc.server.run(bc.session.Session.open()?.at(args[1])?)?
+                return 0
+            }
+            if args.len() == 3 && args[0] == "core" && args[1] == bc.server.LOGIN {
+                std.sys.Net.close_quiet(bc.server.open(bc.session.Session.open()?.at(args[2])?)?)
+                return 0
+            }
+            let s = chosen(bc.session.Session.open()?)?
+            if args.len() == 1 && args[0] == "core" {
+                bc.server.run(s)?
+                return 0
+            }
+            if args.len() == 1 && args[0] == "connect" {
+                join(s)?
+                return 0
+            }
+            args = bc.args.task_apart(args, s.config)?
+            bc.cli.run(args, s)?
+        } catch {
+            bc.api.Refusal { kind, message, hint } => complain(
+                args,
+                bc.api.Refusal { kind, message, hint },
+            ),
+            bc.args.Misuse { why } => complain(args, bc.api.refuse("usage", why)),
+            bc.server.AlreadyRunning { socket } => complain(
+                args,
+                bc.api.advise(
+                    "busy",
+                    "a core already runs or starts at ${socket}",
+                    "use it, or stop it first; one with other records, from another XDG_STATE_HOME, needs its own BC_SESSION or BC_SOCKET; when it only starts, repeat this",
+                ),
+            ),
+            bc.core.BadHolder {} => complain(
+                args,
+                bc.api.advise(
+                    "needs_update",
+                    "the programs belong to another version of bc",
+                    "stop them with that version: bc server stop",
+                ),
+            ),
+            bc.session.BadSession { why, next } => complain(
+                args,
+                bc.api.advise("usage", why, next),
+            ),
+            std.json.Bad { .. } => complain(
+                args,
+                bc.api.refuse("invalid_params", "that is not valid JSON"),
+            ),
+            std.os.Errno { code } => complain(
+                args,
+                bc.api.refuse("spawn_failed", "the system refused to start a core: errno ${code}"),
+            ),
+            std.sys.IoError { kind, path } => complain(
+                args,
+                bc.api.refuse("io", "${path}: ${kind}"),
+            ),
+        }
+    }
+}
+
+/// The session with its core where the user wants it: `BC_SOCKET`, then the setting `socket`, then the usual place.
+priv fn chosen(
+    s: bc.session.Session,
+) -> bc.session.Session needs { std.sys.Env, std.sys.Fs, std.os.Libc } fails { std.sys.IoError, bc.session.BadSession } {
+    let place = std.sys.Env.var_non_empty("BC_SOCKET") ?? bc.core.socket_of(s.config) ?? ""
+    if place.is_empty() { s.clone() } else { s.at(place)? }
+}
+
+priv fn join(
+    s: bc.session.Session,
+) needs { std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Poll, std.os.Libc, std.sys.Env, bc.pidfd.Sys, std.sys.ProcSys, bc.child.Linux, std.sys.Random, bc.native.Quic } fails { std.sys.IoError, bc.api.Refusal } {
+    bc.join.run(bc.server.open(s)?)?
+}
+
+/// Every error of the command line leaves here, so nothing in it can steer a terminal. A program gets it as JSON.
+priv fn complain(args: [str], move why: bc.api.Refusal) -> u8 needs { std.os.Libc, std.sys.Stdio } {
+    let clean = bc.api.Refusal {
+        kind: why.kind.clone(),
+        message: bc.api.clean(why.message),
+        hint: why.hint.map { move next => bc.api.clean(next) },
+    }
+    let hint = if clean.hint is .Some(next) { "\n    ${next}" } else { "" }
+    let person = std.sys.Stdio.is_tty(STDERR) || !args.is_empty() && PLUMBING.contains(args[0])
+    let said = if bc.args.wants_json(args) || !person {
+        "{\"error\":${std.json.encode(bc.api.Refusal { hint: .Some(clean.hint ?? ""), ..clean })}}"
+    } else {
+        "bc: ${clean.message}${hint}"
+    }
+    std.os.eprint("${said}\n") ?? ()
+    bc.api.exit_code(why.kind)
+}

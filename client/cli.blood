@@ -1,0 +1,544 @@
+namespace bc.cli
+
+/// Each try meets another core; more restarts in a row than this are a fault.
+const STATUS_TRIES: i64 = 8
+const STDOUT: i32 = 1
+
+/// Of a table that no terminal limits.
+const MAX_LINE: u64 = 4096
+
+priv fn only_one(list: [str]) -> Option<str> {
+    if list.is_empty() { .None } else { .Some(list[0].clone()) }
+}
+
+/// Commands whose caller the core has to know.
+const CALLERS: Vec<str> = ["run", "attach", "get", "read", "send", "keys", "wait", "kill"]
+
+/// Commands on one terminal, which is their first word.
+const ON_ONE: Vec<str> = [
+    "attach",
+    "read",
+    "get",
+    "kill",
+    "rm",
+    "wait",
+    "interrupt",
+    "send",
+    "keys",
+    "label",
+    "keep",
+    "put",
+]
+
+/// Commands that let the person pick the terminal when the address is left out.
+const COMMANDS: Vec<str> = ["bc run <cmd>", "bc ls", "bc read <t>", "bc attach <t>", "bc --skill"]
+const FRESH: str = "--fresh is for restart"
+const INSIDE: str = "this terminal belongs to bc, and so does its environment: programs started from now on get it; use --fresh in a terminal outside bc for a clean one"
+const PICKS: Vec<str> = ["attach", "read", "get", "kill", "rm", "wait", "interrupt"]
+
+/// A core that goes away during a call has restarted, or stopped: this tells which.
+pub fn run(
+    args: [str],
+    s: bc.session.Session,
+) -> u8 needs { std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Poll, std.sys.Tty, std.sys.Signals, std.os.Libc, bc.pidfd.Sys, std.sys.ProcSys, bc.child.Linux, std.sys.Random, bc.native.Quic } fails { std.sys.IoError, std.json.Bad, bc.api.Refusal, bc.args.Misuse } {
+    carry_out(args, s) catch {
+        bc.api.Refusal { kind, message, hint } => fail bc.api.Refusal {
+            kind,
+            message: if message.starts_with(bc.link.GONE) {
+                "${gone_how(s)}${message[bc.link.GONE.len()..message.len()]}"
+            } else { message },
+            hint,
+        },
+        std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
+        std.json.Bad { at, field, expected, found } => fail std.json.Bad {
+            at,
+            field,
+            expected,
+            found,
+        },
+        bc.args.Misuse { why } => fail bc.args.Misuse { why },
+    }
+}
+
+priv fn gone_how(
+    s: bc.session.Session,
+) -> str needs { std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Fs, bc.native.Quic, std.os.Libc } {
+    let .Some(fd) = bc.server.knock_for(s.core, bc.server.GAP_TRIES) else {
+        return "the core stopped while this ran"
+    }
+    std.sys.Net.close_quiet(move fd)
+    "the core restarted while this ran"
+}
+
+/// What a program sees first: the live terminals, and how to go on.
+priv fn overview(
+    s: bc.session.Session,
+) needs { std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.os.Libc, std.sys.Poll, bc.pidfd.Sys, std.sys.ProcSys, bc.child.Linux, std.sys.Random, bc.native.Quic } fails { std.sys.IoError, std.json.Bad, bc.api.Refusal } {
+    let l = bc.link.Link.new(bc.server.open(s)?)
+    defer bc.link.Link.close(move l)
+    let said = l.ask(s, "terminal.list", "{}")?
+    print_json("${said[0..said.len() - 1]},\"commands\":${std.json.encode(COMMANDS)}}")?
+}
+
+priv fn carry_out(
+    args: [str],
+    s: bc.session.Session,
+) -> u8 needs { std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Poll, std.sys.Tty, std.sys.Signals, std.os.Libc, bc.pidfd.Sys, std.sys.ProcSys, bc.child.Linux, std.sys.Random, bc.native.Quic } fails { std.sys.IoError, std.json.Bad, bc.api.Refusal, bc.args.Misuse } {
+    let bare = args.is_empty()
+    if bare && !bc.pick.can() || args.len() == 1 && args[0] == "--json" {
+        overview(s)?
+        return 0
+    }
+    let cmd = if bare { "attach" } else { args[0].clone() }
+    if cmd == "machine" { return bc.machine.run(args[1..args.len()], s)? }
+    if cmd == "space" { return bc.spaces.run(args[1..args.len()], s)? }
+    let from: u64 = if bare { 0 } else if cmd == "file" && args.len() > 1 { 2 } else { 1 }
+    let ask = bc.args.parse(args[from..args.len()], cmd)?
+    ask.only(options(cmd))?
+    if cmd == "server" && ask.words.len() == 1 && ask.words[0] != "start" { return server(ask, s)? }
+    if cmd == "update" {
+        if !ask.words.is_empty() || ask.list("--from").len() > 1 || ask.list("--version").len() > 1 {
+            fail bc.args.misuse("update takes only options, each once")
+        }
+        return bc.install.update(
+            bc.install.Wish {
+                from: only_one(ask.list("--from")),
+                least: only_one(ask.list("--version")),
+                force: ask.has("force"),
+                all: ask.on("--all-sessions"),
+            },
+            s,
+        )?
+    }
+    if cmd == "schema" {
+        if ask.words.len() > 1 { fail bc.args.misuse("schema takes at most one method") }
+        print_json(
+            bc.core.discover(
+                if ask.words.is_empty() { .None } else { .Some(ask.words[0].clone()) },
+            )?,
+        )?
+        return 0
+    }
+    if cmd == "server" && ask.on("--fresh") { fail bc.args.misuse(FRESH) }
+    let named = CALLERS.contains(cmd) && name_caller(mut ask, s.core)
+    if !named && (cmd == "send" || cmd == "wait" && !ask.has("children"))
+        && bc.resume.asker() is .Some(script) {
+        ask.fields.push("\"caller\":${std.json.encode(script)}")
+    }
+    let look = bc.look.Look {}
+    if PICKS.contains(cmd) && ask.words.is_empty() && !ask.has("children") {
+        let l = bc.link.Link.new(bc.server.open(s)?)
+        defer bc.link.Link.close(move l)
+        ask.words.push(
+            bc.pick.one(mut l, cmd, bare, !ask.on("--json") && bc.pick.can(), mut look, s)?,
+        )
+    }
+    if ON_ONE.contains(cmd) && !ask.words.is_empty() { ask.text("terminal", ask.words[0]) }
+    if cmd == "attach" {
+        if ask.words.len() != 1 { fail bc.args.misuse("attach needs one terminal") }
+        return attach(ask, s, move look)?
+    }
+    if cmd == "stream" { return bc.stream.run(mut ask, s)? }
+    if cmd == "forward" { return bc.forward.run(ask, s)? }
+    if cmd == "events" {
+        if !ask.words.is_empty() { fail bc.args.misuse("events takes only options") }
+        ask.pairs("labels", ask.list("--label"))?
+        if !ask.list("--doc").is_empty() {
+            ask.fields.push("\"docs\":${std.json.encode(ask.list("--doc"))}")
+        }
+        return follow(ask, s)?
+    }
+    let method = request(cmd, args, mut ask)?
+    let params = if cmd == "call" && ask.words.len() == 2 { ask.words[1].clone() } else {
+        ask.params()
+    }
+
+    let l = bc.link.Link.new(if cmd == "server" { bc.server.start(s)? } else { bc.server.open(s)? })
+    defer bc.link.Link.close(move l)
+    if method == "file.read" && cmd != "call" && !ask.on("--json") {
+        return show_file(bc.link.file(l.answer(s, method, params)?)?)?
+    }
+    let result = if cmd == "server" { l.call(method, params)? } else { l.ask(s, method, params)? }
+    show(cmd, ask, method, result)?
+}
+
+/// Reads the words of `cmd` into the params of a request, and gives its method.
+priv fn request(
+    cmd: str,
+    args: [str],
+    mut ask: bc.args.Ask,
+) -> str needs { std.sys.Fs, std.sys.Stdio, std.os.Libc } fails { std.sys.IoError, bc.api.Refusal, bc.args.Misuse } {
+    let method = "terminal.${if cmd == "ls" { "list" } else { cmd }}"
+    let words = ask.words.len()
+    match cmd {
+        "run" => {
+            if ask.has("parent") && ask.has("no_parent") {
+                fail bc.args.misuse("--parent and --no-parent cannot be used together")
+            }
+            bc.work.program(mut ask)
+            bc.work.here(mut ask)?
+            if !ask.on("--bg") && !ask.has("output") { ask.fields.push("\"wait\":true") }
+            ask.pairs("labels", ask.list("--label"))?
+        },
+        "ls" => {
+            if words != 0 { fail bc.args.misuse("ls takes no terminal") }
+            if ask.on("--table") && ask.on("--json") {
+                fail bc.args.misuse("--table and --json cannot be used together")
+            }
+            ask.pairs("labels", ask.list("--label"))?
+        },
+        "keys" => {
+            if words < 2 { fail bc.args.misuse("keys needs a terminal and keys") }
+            ask.fields.push("\"keys\":${std.json.encode(ask.words[1..words].to_vec())}")
+        },
+        "wait" => if words != 1 && !(words == 0 && ask.has("children")) {
+            fail bc.args.misuse("wait needs one terminal, or --children")
+        },
+        "keep" => {
+            if words != 1 { fail bc.args.misuse("keep needs one terminal") }
+            ask.fields.push("\"keep\":${!ask.on("--off")}")
+        },
+        "get" | "read" | "interrupt" | "kill" | "rm" => if words != 1 {
+            fail bc.args.misuse("$cmd needs one terminal")
+        },
+        "send" => {
+            if words != 2 {
+                fail bc.args.misuse("send needs a terminal and one text: bc send <t> <TEXT>")
+            }
+            ask.text("text", ask.words[1])
+        },
+        "label" => {
+            if words < 2 { fail bc.args.misuse("label needs a terminal and k=v") }
+            ask.pairs("labels", ask.words[1..words])?
+        },
+        "put" => bc.work.put(mut ask)?,
+        "exec" => {
+            method = "machine.exec"
+            bc.work.exec(mut ask)?
+        },
+        "file" => {
+            method = "file.${if args.len() > 1 { args[1] } else { "" }}"
+            bc.work.file(method, mut ask)?
+        },
+        "templates" => {
+            if words != 0 { fail bc.args.misuse("templates takes no words") }
+            method = "templates.list"
+        },
+        "call" => {
+            if words == 0 || words > 2 {
+                fail bc.args.misuse("call needs a method and maybe its params")
+            }
+            method = ask.words[0].clone()
+        },
+        "server" => {
+            if words != 1 { fail bc.args.misuse("server needs start, stop, restart or status") }
+            method = "server.status"
+        },
+        _ => fail bc.args.misuse("no command $cmd"),
+    }
+    method
+}
+
+/// The options that only this command has.
+priv fn options(cmd: str) -> Vec<str> {
+    match cmd {
+        "run" => ["--bg", "--label"],
+        "ls" => ["--label", "--table"],
+        "events" => ["--label", "--doc"],
+        "keep" => ["--off"],
+        "exec" => ["--env", "--stdin"],
+        "file" => ["--old", "--new"],
+        "update" => ["--from", "--version", "--all-sessions"],
+        "server" => ["--fresh"],
+        _ => [],
+    }
+}
+
+/// Prints an answer for a person, or as it came with `--json`, and gives the exit code of the command.
+priv fn show(
+    cmd: str,
+    ask: bc.args.Ask,
+    method: str,
+    result: str,
+) -> u8 needs { std.sys.Stdio, std.os.Libc, std.sys.Tty, std.sys.Env } fails { std.sys.IoError, std.json.Bad, bc.api.Refusal } {
+    let doc = std.json.Cursor.new(std.bytes.of_str(result).view_of())
+    let raw = ask.on("--json")
+    if raw { print_json(brief(cmd, ask, result)?)? }
+    if cmd == "exec" {
+        let r = doc.decode<bc.api.Exec>()?
+        return if raw { bc.work.code(r) } else { bc.work.show_exec(r)? }
+    }
+    if cmd == "run" && !ask.on("--bg") && !ask.has("output") {
+        let r = doc.decode<bc.api.Finished>()?
+        let unsent = r.terminal.first_message is .Some(first) && first.reason is .Some(_)
+        if !raw { print(if unsent { r.output.clone() } else { bc.notes.ran(r) })? }
+        if r.terminal.first_message is .Some(first) && first.reason is .Some(why) {
+            let text = "the first message was not sent: $why"
+            if r.terminal.live() { fail bc.api.refuse("unsent", text) }
+            fail bc.api.advise(
+                "unsent",
+                text,
+                "it has ended: bc read ${r.terminal.address} --lines 100 shows what it printed; then run it again",
+            )
+        }
+        return code(r)
+    }
+    if raw { return 0 }
+    if method == "terminal.kill" && doc.bool_or("unsaved", false)? {
+        std.os.eprint(
+            "bc: it was ended, but the disk refused the record; a core that starts now would not know\n    make room in the state folder; bc tries again each second\n",
+        ) ?? ()
+    }
+    if cmd == "ls" && (ask.on("--table") || std.sys.Stdio.is_tty(STDOUT)) {
+        write(
+            bc.listing.table(
+                doc.decode<bc.api.Terminals>()?,
+                if std.sys.Stdio.is_tty(STDOUT) { bc.attach.window().cols.to_u64() } else {
+                    MAX_LINE
+                },
+                std.sys.Env.var("HOME") ?? "",
+            ),
+        )?
+        return 0
+    }
+    if cmd == "get" && std.sys.Stdio.is_tty(STDOUT) {
+        print(bc.listing.card(doc.decode<bc.api.Terminal>()?))?
+        return 0
+    }
+    match method {
+        "terminal.read" if cmd != "call" => {
+            let read = doc.decode<bc.api.ReadResult>()?
+            print(read.text)?
+            if bc.notes.of(read.complete, read.why ?? "") is .Some(note) { print(note)? }
+        },
+        "terminal.put" if cmd != "call" => print(bc.api.clean(doc.field("path")?.as_str()?))?,
+        _ => print_json(brief(cmd, ask, result)?)?,
+    }
+    0
+}
+
+priv fn show_file(
+    part: bc.api.FileText,
+) -> u8 needs { std.sys.Stdio, std.os.Libc } fails { std.sys.IoError } {
+    let text = if std.sys.Stdio.is_tty(STDOUT) { bc.api.printable(part.text) } else { part.text }
+    let _ = std.sys.Stdio.write_out_or_broken_pipe(std.bytes.of_str(text).view_of())?
+    if part.first > 1 || part.last < part.lines {
+        std.os.eprint("[bc] lines ${part.first}-${part.last} of ${part.lines}\n") ?? ()
+    }
+    0
+}
+
+/// What `ls` and `run` print of an answer: `get` has the whole record.
+priv fn brief(cmd: str, ask: bc.args.Ask, result: str) -> str fails { std.json.Bad } {
+    if cmd == "ls" { return bc.listing.brief_list(std.json.decode<bc.api.Terminals>(result)?) }
+    if cmd != "run" || ask.has("output") { return result.clone() }
+    if ask.on("--bg") {
+        return std.json.encode(bc.listing.brief(std.json.decode<bc.api.Terminal>(result)?))
+    }
+    bc.listing.brief_run(std.json.decode<bc.api.Finished>(result)?)
+}
+
+/// Says from which terminal the command comes. It must not show itself, a program it starts is its child, and
+/// what it reads of a child is no news later.
+/// A terminal of another session is nobody here, though its address may be the same.
+pub fn name_caller(mut ask: bc.args.Ask, core: str) -> bool needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty("BC_TERMINAL_SOCKET") is .Some(theirs) && theirs != core {
+        return false
+    }
+    if std.sys.Env.var_non_empty("BC_TERMINAL_ID") is .Some(me) {
+        ask.fields.push("\"caller\":${std.json.encode(me)}")
+        return true
+    }
+    false
+}
+
+priv fn attach(
+    ask: bc.args.Ask,
+    s: bc.session.Session,
+    move look: bc.look.Look,
+) -> u8 needs { std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Poll, std.sys.Tty, std.sys.Signals, std.sys.Fs, std.os.Libc, std.sys.Env, bc.pidfd.Sys, std.sys.ProcSys, bc.child.Linux, std.sys.Random, bc.native.Quic } fails { std.sys.IoError, std.json.Bad, bc.api.Refusal } {
+    let detach = bc.core.detach_key(s.config)?
+    let shown = bc.attach.has_terminal()
+    if !shown && !ask.has("observe") {
+        fail bc.api.advise(
+            "usage",
+            "attach needs a terminal",
+            "to watch from a pipe: bc attach <t> --observe; for the screen as it is now: bc read <t>",
+        )
+    }
+    let size = bc.attach.window()
+    if !ask.has("observe") { look.ask()? }
+    let l = bc.link.Link.new(bc.server.open(s)?)
+    let to = l.attach(
+        "{\"size_control\":${!ask.has("observe")},\"rows\":${size.rows},\"cols\":${size.cols},\"display\":${std.json.encode(look.display)},${std.text.join(ask.fields, ",")}}",
+    ) catch {
+        e => {
+            bc.link.Link.close(move l)
+            fail e
+        },
+    }
+    if !shown {
+        bc.watch.run(bc.link.Link.stream(move l), to)?
+        return 0
+    }
+    bc.attach.show(bc.link.Link.stream(move l), to, size, move look, detach)?
+    0
+}
+
+/// Prints the state now and then each event, until the reader or the core goes away.
+priv fn follow(
+    ask: bc.args.Ask,
+    s: bc.session.Session,
+) -> u8 needs { std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.os.Libc, std.sys.Fs, std.sys.Poll, std.sys.Env, bc.pidfd.Sys, std.sys.ProcSys, bc.child.Linux, std.sys.Random, bc.native.Quic } fails { std.sys.IoError, std.json.Bad, bc.api.Refusal } {
+    let l = bc.link.Link.new(bc.server.open(s)?)
+    defer bc.link.Link.close(move l)
+    let line = l.call("events.subscribe", ask.params())?
+    loop {
+        if !std.sys.Stdio.write_out_or_broken_pipe(
+            std.bytes.of_str("${bc.api.inert(line)}\n").view_of(),
+        )? { return 0 }
+        line = std.text.from_utf8_lossy(l.line()?)
+    }
+}
+
+priv fn server(
+    ask: bc.args.Ask,
+    s: bc.session.Session,
+) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.os.Libc, std.sys.Fs, std.sys.Poll, bc.pidfd.Sys, std.sys.ProcSys, bc.child.Linux, std.sys.Random, bc.native.Quic } fails { std.sys.IoError, std.json.Bad, bc.api.Refusal, bc.args.Misuse } {
+    let what = ask.words[0].clone()
+    if what != "stop" && what != "restart" && what != "status" {
+        fail bc.args.misuse("server needs start, stop, restart or status")
+    }
+    if what == "restart" {
+        if ask.on("--fresh") && std.sys.Env.var_non_empty("BC_TERMINAL_ID") is .Some(_) {
+            std.os.eprint("bc: ${INSIDE}\n") ?? ()
+        }
+        renewed(s, ask.on("--fresh"))?
+    } else if ask.on("--fresh") { fail bc.args.misuse(FRESH) }
+    if what != "stop" {
+        print_json(status(s, 0)?)?
+        return 0
+    }
+    let .Some(fd) = to_stop(s)? else {
+        print_json(std.json.encode(bc.api.Stopped { stopped: false }))?
+        return 0
+    }
+    let l = bc.link.Link.new(move fd)
+    defer bc.link.Link.close(move l)
+    print_json(l.call("server.stop", "{}")?)?
+    l.drain()?
+    0
+}
+
+/// Another command may restart the core before it answers; asking the next one is harmless.
+priv fn status(
+    s: bc.session.Session,
+    tries: i64,
+) -> str needs { std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Process, std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Poll, bc.pidfd.Sys, std.sys.ProcSys, bc.child.Linux, std.sys.Random, bc.native.Quic } fails { std.sys.IoError, std.json.Bad, bc.api.Refusal } {
+    let l = bc.link.Link.new(bc.server.open(s)?)
+    defer bc.link.Link.close(move l)
+    l.call("server.status", "{}") catch {
+        bc.api.Refusal { kind, message, hint } => {
+            if message != bc.link.GONE || tries == STATUS_TRIES {
+                fail bc.api.Refusal { kind, message, hint }
+            }
+            status(s, tries + 1)?
+        },
+        std.json.Bad { at, field, expected, found } => fail std.json.Bad {
+            at,
+            field,
+            expected,
+            found,
+        },
+    }
+}
+
+/// The environment of this command.
+priv fn shell() -> std.Map<str, str> needs { std.sys.Env, std.os.Libc } {
+    let env = std.Map<str, str>.new()
+    for (k, v) in std.sys.Env.vars() { env.insert(k.clone(), v.clone()) }
+    let lost = bc.variables.unreadable()
+    if !lost.is_empty() { std.os.eprint("bc: ${bc.variables.left_out(lost)}\n") ?? () }
+    env
+}
+
+/// Another restart may be on its way: then nobody listens for a moment, or the core goes before it answers.
+/// The old core starts the next. Only when that one does not come does this start another, to learn why.
+pub fn renewed(
+    s: bc.session.Session,
+    fresh: bool,
+) needs { std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Process, std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Poll, bc.pidfd.Sys, std.sys.ProcSys, bc.child.Linux, std.sys.Random, bc.native.Quic } fails { std.sys.IoError, bc.api.Refusal } {
+    let l = bc.link.Link.new(
+        if reached(s)? is .Some(fd) { move fd } else if bc.server.knock_for(
+            s.core,
+            bc.server.GAP_TRIES,
+        ) is .Some(fd) { move fd } else {
+            let begun = if fresh { bc.server.start(s)? } else { bc.server.open(s)? }
+            defer std.sys.Net.close_quiet(move begun)
+            if !fresh || bc.server.is_ours(begun) { return }
+            return renewed(s, fresh)?
+        },
+    )
+    defer bc.link.Link.close(move l)
+    let params = if fresh { std.json.encode(bc.ask.Restart { environment: .Some(shell()) }) } else {
+        "{}"
+    }
+    let _ = l.call("server.restart", params) catch {
+        bc.api.Refusal { kind, message, hint } => {
+            if kind != "lost" && message != bc.link.GONE {
+                fail bc.api.Refusal { kind, message, hint }
+            }
+            ""
+        },
+        std.json.Bad { .. } => fail bc.api.refuse("unavailable", "the core sent a bad answer"),
+    }
+    l.drain() ?? ()
+    std.sys.Net.close_quiet(
+        if bc.server.knock_for(s.core, bc.server.GAP_TRIES) is .Some(fd) { move fd } else {
+            if fresh { bc.server.start(s)? } else { bc.server.open(s)? }
+        },
+    )
+}
+
+/// The core of `s` if it listens. One that listens elsewhere is not missing.
+priv fn reached(s: bc.session.Session) -> Option<
+    std.os.Fd,
+> from {} needs { bc.native.Quic, std.sys.Unix, std.sys.Fs, std.sys.Net, std.os.Libc, std.sys.Clock } fails { std.sys.IoError, bc.api.Refusal } {
+    if bc.server.knock(s.core) is .Some(fd) { return .Some(move fd) }
+    bc.owner.agree(s)?
+    .None
+}
+
+/// The core to stop. When only a holder or programs are left it is a new one: it takes them over, so they end the usual
+/// way and their records say so.
+priv fn to_stop(
+    s: bc.session.Session,
+) -> Option<
+    std.os.Fd,
+> from {} needs { std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Process, std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Poll, bc.pidfd.Sys, std.sys.ProcSys, bc.child.Linux, std.sys.Random, bc.native.Quic } fails { std.sys.IoError, bc.api.Refusal } {
+    if reached(s)? is .Some(fd) { return .Some(move fd) }
+    if !bc.server.held(s) && !bc.core.left_running(s.state) { return .None }
+    .Some(bc.server.start(s)?)
+}
+
+/// A shell's exit code for how the program ended. One that still works after `--timeout` gives 124, and one that
+/// waits for more input 0.
+priv fn code(r: bc.api.Finished) -> u8 {
+    if r.terminal.exit_code is .Some(c) { return (c % 256).to_u8() }
+    if r.terminal.signal is .Some(n) { return (128 + n % 128).to_u8() }
+    if !r.terminal.live() { return 1 }
+    if r.wait is .Some(w) && w.reason != "timeout" { 0 } else { 124 }
+}
+
+pub fn print_json(answer: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    print(bc.api.inert(answer))?
+}
+
+pub fn print(text: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    write(if text.is_empty() || text.ends_with("\n") { text } else { "${text}\n" })?
+}
+
+/// A reader that has read enough, as `head` does, is no error.
+pub fn write(text: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let _ = std.sys.Stdio.write_out_or_broken_pipe(std.bytes.of_str(text).view_of())?
+}

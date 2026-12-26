@@ -1,0 +1,86 @@
+namespace bc.watch
+
+const STDOUT: i32 = 1
+const CORE: std.sys.Token = std.sys.Token { raw: 0 }
+const OUTPUT: std.sys.Token = std.sys.Token { raw: 1 }
+const SIGNALS: std.sys.Token = std.sys.Token { raw: 2 }
+
+/// `attach --observe` without a terminal: the screen and what follows go to stdout until the program ends or nobody
+/// reads. Stdin has no say, because an agent often has none.
+pub fn run(
+    move core: bc.conn.Conn,
+    to: bc.api.Attached,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Signals, std.os.Libc } fails { std.sys.IoError, bc.api.Refusal } {
+    defer bc.conn.Conn.close(move core)
+    let poller = std.sys.Poll.open()?
+    defer std.sys.Poll.close(mut poller) ?? ()
+    let signals = std.sys.Signals.open([.Int, .Term, .Hup, .Quit])?
+    defer std.sys.Signals.close(move signals) ?? ()
+    if std.sys.Signals.poll_fd(signals) is .Some(fd) {
+        std.sys.Poll.register_fd(mut poller, fd, SIGNALS, std.sys.Interest.of(.Readable))?
+    }
+    let name = to.terminal.address
+    let events: Vec<std.sys.PollEvent> = []
+    let link = bc.conn.IDLE
+    let out = bc.stream.Port.new(STDOUT, OUTPUT)
+    let owed: u64 = 0
+    let end: Option<bc.api.Ending> = .None
+    let there = true
+    loop {
+        let at: u64 = 0
+        while bc.stream.next_frame(core.rx, at)? is .Some(head) {
+            at = head.to
+            if head.channel != to.channel { continue }
+            if head.kind == bc.wire.DATA {
+                out.bytes.push_bytes(core.rx.view_range(head.from, head.to))
+                owed += head.to - head.from
+            }
+            if head.kind == bc.wire.CLOSE {
+                end = .Some(
+                    std.json.decode_bytes<bc.api.Ending>(
+                        core.rx.view_range(head.from, head.to),
+                    ) ?? bc.api.Ending { reason: "closed" },
+                )
+            }
+        }
+        core.rx.consume(at)
+        if !out.write()? { return }
+        if out.bytes.is_empty() {
+            if end is .Some(e) {
+                return std.sys.Stdio.write_err_bytes(
+                    std.bytes.of_str("${name} ended: ${bc.attach.told(e)}\n").view_of(),
+                )?
+            }
+            if !there {
+                fail bc.api.refuse("unavailable", "the core went away; ${name} may still run")
+            }
+            if owed >= bc.wire.CREDIT_LUMP {
+                bc.wire.push_u32(mut core.tx, to.channel, bc.wire.CREDIT, owed.to_u32())
+                owed = 0
+            }
+        }
+        there = core.flush() && there
+        out.want(
+            mut poller,
+            bc.conn.Watch { write: !out.bytes.is_empty(), hangup: true, ..bc.conn.IDLE },
+        )
+        core.watch(
+            mut poller,
+            CORE,
+            mut link,
+            if there {
+                bc.conn.Watch { read: true, write: core.backlog() > 0, hangup: true }
+            } else { bc.conn.IDLE },
+        )?
+        if out.eager() || !there && out.bytes.is_empty() { continue }
+        std.sys.Poll.wait(mut poller, mut events, .None)?
+        for event in events {
+            if event.token == SIGNALS { return }
+            if event.token == OUTPUT {
+                if event.hangup || event.error { return }
+                out.ready = true
+            }
+            if event.token == CORE { there = core.fill() }
+        }
+    }
+}

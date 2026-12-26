@@ -1,0 +1,254 @@
+namespace bc.reach
+
+/// Where `machine add --install` puts the program, below the home folder there.
+pub const PLACE: str = ".local/bin/bc"
+
+/// What `bc --version` starts with. A calculator has the same name on many systems.
+pub const MARK: str = "blood-core "
+const MISSING: str = "blood-core is not installed here"
+
+/// How much of the end of stderr is kept to say why a line closed.
+const MAX_SAID: u64 = 4096
+const MAX_WHY: u64 = 300
+const MAX_TARGET: u64 = 4096
+
+/// Enough for three tries of TCP. A person waits for it.
+const CONNECT_S: u64 = 5
+const ALIVE_S: u64 = 15
+const ALIVE_COUNT: u64 = 4
+
+/// How long a login serves later lines.
+const SHARED_S: u64 = 600
+
+/// The way to a session on another machine. This module alone knows that it is ssh or a command: above it,
+/// a line is a connection and the reason why it closed.
+@derive(std.Json, Eq, Show)
+pub struct Route {
+    /// What ssh connects to. Empty when `via` is there.
+    target: str = "",
+    /// A line for `sh` that gets a line for the shell over there as its last argument.
+    via: str = "",
+    session: str = "",
+}
+
+/// The program that carries a line, and what it said on stderr.
+pub linear struct Tether {
+    pid: i32,
+    err: std.os.Fd,
+    said: std.bytes.Bytes,
+    route: Route,
+}
+
+pub fn Route.check(r: Route) fails { bc.api.Refusal } {
+    if !r.session.is_empty() && !bc.session.valid(r.session) {
+        fail bc.api.refuse("invalid_params", "a session has 1 to 40 letters, digits, - or _")
+    }
+    if r.via.is_empty() == r.target.is_empty() {
+        fail bc.api.refuse("invalid_params", "a machine has either a target or a via command")
+    }
+    if r.target.is_empty() {
+        if std.text.trim(r.via).is_empty() || r.via.len() > MAX_TARGET || !plain(r.via) {
+            fail bc.api.refuse("invalid_params", "a via command is one line")
+        }
+        return
+    }
+    let place = std.text.strip_prefix(r.target, "ssh://") ?? r.target
+    let end = after_user(place)
+    let odd = end.starts_with("[") && end != "[${r.host()}]"
+        && (port(place).is_empty() || end != "[${r.host()}]:${port(place)}")
+    if odd || place.starts_with("-") || r.host().is_empty() || r.host().starts_with("-")
+        || r.target.len() > MAX_TARGET || !plain(r.target) || std.text.contains(r.target, " ") {
+        fail bc.api.advise(
+            "invalid_params",
+            "bad ssh target",
+            "write it as for ssh: box, user@host, user@host:2222 or user@[::1]:2222",
+        )
+    }
+}
+
+priv fn plain(s: str) -> bool { bc.api.clean(s) == s && !std.text.contains(s, "\t") }
+
+priv fn after_user(s: str) -> str {
+    let parts = std.text.split(s, "@")
+    parts[parts.len() - 1].clone()
+}
+
+/// The host in the target, without user and port.
+pub fn Route.host(r: Route) -> str {
+    let host = after_user(std.text.strip_prefix(r.target, "ssh://") ?? r.target)
+    if host.starts_with("[") {
+        return std.text.strip_prefix(std.text.split(host, "]")[0], "[") ?? ""
+    }
+    let parts = std.text.split(host, ":")
+    if parts.len() == 2 { parts[0].clone() } else { host }
+}
+
+/// The last options for ssh and the destination. ssh reads no IPv6 address in a URL and no brackets elsewhere, so
+/// the port goes in an option.
+fn Route.goal(r: Route) -> Vec<str> {
+    let place = std.text.strip_prefix(r.target, "ssh://") ?? r.target
+    let end = after_user(place)
+    if !end.starts_with("[") && (place != r.target || port(r.target) == "") {
+        return ["--", r.target.clone()]
+    }
+    let goal = "${place[0..place.len() - end.len()]}${r.host()}"
+    if port(r.target) == "" { ["--", goal] } else { ["-p", port(r.target), "--", goal] }
+}
+
+/// The digits after the host, or empty. An address with colons has a port only when brackets end it.
+priv fn port(target: str) -> str {
+    let ends = std.text.split(after_user(target), "]")
+    let parts = std.text.split(ends[ends.len() - 1], ":")
+    if parts.len() == 2 && digits(parts[1]) { parts[1].clone() } else { "" }
+}
+
+priv fn digits(s: str) -> bool {
+    for i in 0..s.len() { if s.byte(i) < '0' || s.byte(i) > '9' { return false } }
+    !s.is_empty()
+}
+
+/// One socket for each target, so that machines with one login share it.
+priv fn control(r: Route, dir: str) -> str {
+    let h = std.hash.Blake3.new()
+    std.hash.Blake3.update(mut h, std.bytes.of_str(r.target).view_of())
+    let sum = std.hash.Blake3.finish(h)
+    "${dir}/ssh-${std.enc.hex_str(sum[0..6])}"
+}
+
+/// What to start so that `line` runs over there, without ever asking a person.
+pub fn Route.command(r: Route, line: str, dir: str) -> Vec<str> {
+    if !r.via.is_empty() { return ["/bin/sh", "-c", "${r.via} \"$$1\"", "sh", line.clone()] }
+    ssh(
+        r,
+        dir,
+        [
+            "ControlMaster=no",
+            "BatchMode=yes",
+            "ConnectTimeout=${CONNECT_S}",
+            "ServerAliveInterval=${ALIVE_S}",
+            "ServerAliveCountMax=${ALIVE_COUNT}",
+        ],
+        line,
+    )
+}
+
+/// What a person at a terminal starts to log in once for all later lines.
+pub fn Route.login(r: Route, dir: str) -> Vec<str> {
+    ssh(
+        r,
+        dir,
+        [
+            "ControlMaster=auto",
+            "ControlPersist=${SHARED_S}",
+            "BatchMode=no",
+            "ConnectTimeout=${CONNECT_S}",
+        ],
+        "exit",
+    )
+}
+
+/// Ends what `login` left open.
+pub fn Route.logout(r: Route, dir: str) -> Vec<str> {
+    let argv = ["ssh", "-S", control(r, dir), "-O", "exit"]
+    argv.append_move(r.goal())
+    argv
+}
+
+priv fn ssh(r: Route, dir: str, options: Vec<str>, line: str) -> Vec<str> {
+    let argv = ["ssh", "-S", control(r, dir)]
+    for o in options {
+        argv.push("-o")
+        argv.push(o.clone())
+    }
+    argv.push("-T")
+    argv.append_move(r.goal())
+    argv.push(line.clone())
+    argv
+}
+
+/// Finds the program over there and lets it join its core. The line has no `!`, for shells that would expand it.
+pub fn Route.join(r: Route) -> str {
+    let session = if r.session.is_empty() { "" } else { "BC_SESSION=${r.session} " }
+    let look = "for p in \"$$HOME/${PLACE}\" \"$$(command -v bc)\"; do case \"$$(\"$$p\" --version </dev/null 2>/dev/null)\" in \"${MARK}\"*)"
+    "sh -c '${look} ${session}exec \"$$p\" connect;; esac; done; echo \"${MISSING}\" >&2; exit 127'"
+}
+
+/// The end of the program is the end of the connection. `dir` keeps the shared logins.
+pub fn Route.open(r: Route, dir: str) -> (
+    bc.conn.Conn,
+    Tether,
+) needs { std.sys.ProcSys, std.os.Libc, std.sys.Net, std.sys.Unix, std.sys.Env } fails { std.sys.IoError, std.os.Errno } {
+    let (pid, io, err) = bc.child.tie(r.command(r.join(), dir), "/", surroundings())?
+    (bc.conn.Conn.new(move io), Tether { pid, err, said: std.bytes.Bytes.new(), route: r.clone() })
+}
+
+/// The environment without what names a terminal or a session of this machine.
+pub fn surroundings() -> Vec<str> needs { std.sys.Env } {
+    let env: Vec<str> = []
+    for (k, v) in std.sys.Env.vars() {
+        if k != "BC_TERMINAL_ID" && k != "BC_TERMINAL_SOCKET" && k != "BC_SESSION"
+            && k != "OSC7577_TOKEN" && k != bc.child.RUNTIME && k != bc.child.SCOPE {
+            env.push("${k}=${v}")
+        }
+    }
+    env
+}
+
+/// Takes what is there of stderr. Unread, it would stop the program and with it the line.
+pub fn Tether.drain(mut t: Tether) needs { std.sys.Fs } {
+    loop {
+        let n = std.sys.Fs.read_some(t.err, mut t.said) catch {
+            std.sys.IoError { .. } => { return },
+        }
+        if t.said.len() > MAX_SAID { t.said.consume(t.said.len() - MAX_SAID) }
+        if n == 0 { return }
+    }
+}
+
+/// Why the line closed, from the last words of the program that carried it.
+pub fn Tether.why(mut t: Tether) -> bc.api.Refusal needs { std.sys.Fs } {
+    t.drain()
+    explain(t.route, std.text.from_utf8_lossy(t.said.view_of()))
+}
+
+pub fn explain(r: Route, said: str) -> bc.api.Refusal {
+    if std.text.contains(said, MISSING) || std.text.contains(said, "bc: not found") {
+        return bc.api.advise(
+            "bc_missing",
+            "bc is not installed there",
+            "repeat bc machine add with --install to copy this bc there",
+        )
+    }
+    let last = ""
+    for line in std.text.split(said, "\n") {
+        let words = std.text.trim(bc.api.clean(line))
+        if !words.is_empty() { last = bc.api.clip(words, MAX_WHY) }
+    }
+    let asks = std.text.contains(said, "publickey")
+        || std.text.contains(said, "keyboard-interactive") || std.text.contains(said, "password")
+    if r.via.is_empty()
+        && (std.text.contains(said, "Too many authentication failures")
+            || std.text.contains(said, "Permission denied") && asks) {
+        return bc.api.advise("needs_login", last, "log in at a terminal: bc machine login")
+    }
+    if r.via.is_empty()
+        && (std.text.contains(said, "timed out") || std.text.contains(said, "connect to host")
+            || std.text.contains(said, "Could not resolve")) {
+        return bc.api.advise(
+            "unreachable",
+            "cannot reach ${r.target}: ${last}",
+            "check the address and the port, and that the machine and its network are up",
+        )
+    }
+    let hint = if r.via.is_empty() {
+        "check that ssh ${r.target} logs in without a password prompt"
+    } else { "check that ${bc.api.clip(r.via, MAX_WHY)} 'echo ok' prints ok and asks nothing" }
+    bc.api.advise("unreachable", if last.is_empty() { "the connection closed" } else { last }, hint)
+}
+
+pub fn Tether.close(move t: Tether) needs { std.sys.Net, std.sys.ProcSys } {
+    let Tether { pid, err, .. } = move t
+    bc.child.end(pid)
+    bc.child.reap(pid)
+    std.sys.Net.close_quiet(move err)
+}

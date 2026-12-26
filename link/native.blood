@@ -1,0 +1,149 @@
+/// The C side of the link: ngtcp2 and OpenSSL behind `quic.c`. Only `bc.key` and `bc.quic` use it.
+namespace bc.native
+
+pub const MAX_PACKET: u64 = 2048
+
+/// IPv4 addresses are mapped into IPv6, so one socket serves both.
+@derive(Copy)
+@repr(C)
+pub struct Addr {
+    pub ip: [u8; 16],
+    pub scope: u32,
+    pub port: u32,
+    /// The address of this machine that a packet from there came to; the answer has to leave from it. Zero: the
+    /// system picks one. It says how a peer is reached and not who it is, so it does not count in `==`.
+    pub near: [u8; 16],
+}
+
+impl std.Eq for Addr {
+    fn eq(a: Addr, b: Addr) -> bool { a.ip == b.ip && a.scope == b.scope && a.port == b.port }
+}
+
+@derive(Copy)
+@repr(C)
+pub struct Head {
+    pub kind: u32,
+    pub slot: u32,
+    pub tag: u32,
+    pub dcid_len: u32,
+    pub dcid: [u8; 20],
+}
+
+@derive(Copy)
+@repr(C)
+pub struct End { pub code: u64, pub closer: u32, pub len: u32, pub reason: [u8; 128] }
+
+@derive(Copy)
+@repr(C)
+pub struct Ready { pub id: i64, pub bits: u32, pub pad: u32 }
+
+pub extern service Quic {
+    fn random(mut out: [u8]) = "bq_random"
+    fn hash(input: [u8], @ptr mut out: [u8]) = "bq_hash"
+    fn same(@ptr a: [u8], b: [u8]) -> i32 = "bq_same"
+    fn public(@ptr seed: [u8], @ptr mut out: [u8]) = "bq_public"
+    fn sign(@ptr seed: [u8], msg: [u8], @ptr mut out: [u8]) = "bq_sign"
+    fn verify(@ptr key: [u8], msg: [u8], @ptr sig: [u8]) -> i32 = "bq_verify"
+
+    fn udp_tune(fd: i32, buffer: u32) -> i32 = "bq_udp_tune"
+    fn udp_port(fd: i32) -> u32 = "bq_udp_port"
+    /// Not the loopback and not link-local ones, which mean nothing on another machine.
+    fn local_addrs(mut out: [Addr]) -> u32 = "bq_local_addrs"
+    /// Blocks. How many addresses the name has, 0 also when the lookup failed.
+    fn lookup(host: [u8], port: u32, mut out: [Addr]) -> u32 = "bq_lookup"
+    fn udp_recv(fd: i32, mut buf: [u8], mut from: Addr) -> i64 = "bq_udp_recv"
+    fn udp_send(fd: i32, packet: [u8], to: Addr) -> i32 = "bq_udp_send"
+
+    fn self_new(@ptr seed: [u8]) -> Option<std.ffi.MutPtr<u8>> = "bq_self_new"
+    fn self_free(me: std.ffi.MutPtr<u8>) = "bq_self_free"
+    fn read_head(packet: [u8], mut head: Head) = "bq_read_head"
+    fn greet(
+        me: std.ffi.MutPtr<u8>,
+        packet: [u8],
+        from: Addr,
+        now: u64,
+        mut out: [u8],
+    ) -> i64 = "bq_greet"
+    fn forget(
+        me: std.ffi.MutPtr<u8>,
+        @ptr dcid: [u8],
+        trigger: std.ffi.CSize,
+        mut out: [u8],
+    ) -> i64 = "bq_forget"
+    fn dial(
+        me: std.ffi.MutPtr<u8>,
+        @ptr peer: [u8],
+        to: Addr,
+        slot: u32,
+        tag: u32,
+        now: u64,
+    ) -> Option<std.ffi.MutPtr<u8>> = "bq_dial"
+    fn accept(
+        me: std.ffi.MutPtr<u8>,
+        packet: [u8],
+        from: Addr,
+        slot: u32,
+        tag: u32,
+        now: u64,
+    ) -> Option<std.ffi.MutPtr<u8>> = "bq_accept"
+
+    fn free(c: std.ffi.MutPtr<u8>) = "bq_conn_free"
+    fn read(c: std.ffi.MutPtr<u8>, packet: [u8], from: Addr, now: u64) = "bq_conn_read"
+    fn write(c: std.ffi.MutPtr<u8>, mut out: [u8], mut to: Addr, now: u64) -> i64 = "bq_conn_write"
+    fn sent(c: std.ffi.MutPtr<u8>, now: u64) = "bq_conn_sent"
+    fn expiry(c: std.ffi.MutPtr<u8>) -> u64 = "bq_conn_expiry"
+    fn expire(c: std.ffi.MutPtr<u8>, now: u64) = "bq_conn_expire"
+    fn state(c: std.ffi.MutPtr<u8>) -> u32 = "bq_conn_state"
+    fn peer(c: std.ffi.MutPtr<u8>, @ptr mut key: [u8], mut at: Addr) = "bq_conn_peer"
+    /// The last address that is sure to be the one of the peer, while `peer` can still be a guess.
+    fn proved(c: std.ffi.MutPtr<u8>, mut at: Addr) = "bq_conn_proved"
+    fn admit(c: std.ffi.MutPtr<u8>) = "bq_conn_admit"
+    fn close(c: std.ffi.MutPtr<u8>, code: u64, reason: [u8]) = "bq_conn_close"
+    /// The path under it is gone, and only silence would show that later.
+    fn lost(c: std.ffi.MutPtr<u8>, reason: [u8]) = "bq_conn_lost"
+    fn end(c: std.ffi.MutPtr<u8>, mut end: End) = "bq_conn_end"
+    fn move_to(c: std.ffi.MutPtr<u8>, to: Addr, now: u64) -> i32 = "bq_conn_move"
+    fn rtt(c: std.ffi.MutPtr<u8>) -> u64 = "bq_conn_rtt"
+
+    fn stream_open(c: std.ffi.MutPtr<u8>) -> i64 = "bq_stream_open"
+    fn stream_send(c: std.ffi.MutPtr<u8>, id: i64, data: [u8]) -> i64 = "bq_stream_send"
+    fn stream_finish(c: std.ffi.MutPtr<u8>, id: i64) = "bq_stream_finish"
+    fn stream_recv(
+        c: std.ffi.MutPtr<u8>,
+        id: i64,
+        mut out: [u8],
+        mut state: u32,
+    ) -> i64 = "bq_stream_recv"
+    fn stream_drop(c: std.ffi.MutPtr<u8>, id: i64, code: u64) = "bq_stream_drop"
+    fn next_ready(c: std.ffi.MutPtr<u8>, mut ready: Ready) -> i32 = "bq_next_ready"
+
+    fn tcp_dial(to: Addr) -> Option<std.ffi.MutPtr<u8>> = "bq_tcp_dial"
+    /// At the address of the UDP socket. -1: another program has the port.
+    fn tcp_listen(udp: i32) -> i32 = "bq_tcp_listen"
+    /// `state`: 0 nobody waits, 1 one came, 2 no descriptor is free.
+    fn tcp_accept(listener: i32, me: std.ffi.MutPtr<u8>, mut from: Addr, mut state: u32) -> Option<
+        std.ffi.MutPtr<u8>,
+    > = "bq_tcp_accept"
+    fn tcp_seal(
+        t: std.ffi.MutPtr<u8>,
+        me: std.ffi.MutPtr<u8>,
+        @ptr relay: [u8],
+        name: [u8],
+    ) -> i32 = "bq_tcp_seal"
+    fn tcp_free(t: std.ffi.MutPtr<u8>) = "bq_tcp_free"
+    fn tcp_fd(t: std.ffi.MutPtr<u8>) -> i32 = "bq_tcp_fd"
+    /// A call since the last question could not write. It asks and forgets.
+    fn tcp_waits(t: std.ffi.MutPtr<u8>) -> u32 = "bq_tcp_waits"
+    /// 0: nothing now. -1: it is over.
+    fn tcp_recv(t: std.ffi.MutPtr<u8>, mut buf: [u8]) -> i64 = "bq_tcp_recv"
+    fn tcp_send(t: std.ffi.MutPtr<u8>, data: [u8]) -> i64 = "bq_tcp_send"
+
+    fn poll_new() -> i32 = "bq_poll_new"
+    /// `on_read` and `on_write` say what to wait for. The first call for a descriptor adds it, its close removes it.
+    fn poll_set(poll: i32, fd: i32, token: u32, on_read: u32, on_write: u32) -> i32 = "bq_poll_set"
+    fn poll_take(poll: i32, mut tokens: [u32]) -> u32 = "bq_poll_take"
+    fn close_fd(fd: i32) = "bq_close"
+    /// A descriptor that locks the directory until it is closed. -1: another program holds it. -2: it is a link, or it or
+    /// something in it belongs to somebody else, is a link, or can be written by others. -3: any other failure.
+    fn dir_hold(path: [u8]) -> i32 = "bq_dir_hold"
+}

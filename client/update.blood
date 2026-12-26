@@ -1,0 +1,349 @@
+namespace bc.install
+
+const MAX_PROGRAM: u64 = 268435456
+
+/// 0755.
+const PROGRAM_FILE: u32 = 493
+
+/// Before the process id in the name of a new program that is not in its place yet.
+const COPY: str = ".bc."
+
+/// What `bc update` was asked for: another program, or a version that is enough.
+pub struct Wish { from: Option<str>, least: Option<str>, force: bool, all: bool }
+
+/// `others` are the sessions beside this one whose core still ran an older program.
+/// `pid` is that of the core, when one runs.
+@derive(std.Json)
+struct Updated {
+    path: str,
+    was: str,
+    now: str,
+    restarted: bool,
+    pid: Option<u32>,
+    others: Vec<Other>,
+}
+
+/// The program that an update replaces.
+struct Target { path: str, version: str }
+
+/// `why` is there when it did not start again, and `next` is the command that does it.
+@derive(std.Json)
+struct Other { session: str, restarted: bool, why: Option<str> = .None, next: Option<str> = .None }
+
+/// Takes the program that was asked for, and starts what still runs an old one again. Prints what came of it, and
+/// gives the exit code.
+pub fn update(
+    wish: Wish,
+    s: bc.session.Session,
+) -> u8 needs { std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Stdio, std.sys.Poll, bc.pidfd.Sys, std.sys.ProcSys, bc.child.Linux, std.sys.Random, bc.native.Quic } fails { std.sys.IoError, bc.api.Refusal, bc.args.Misuse } {
+    let me = bc.server.program()?
+    let target = Target { path: me.clone(), version: bc.api.VERSION.clone() }
+    let now = target.version.clone()
+    let restarted = false
+    let enough = if wish.least is .Some(least) {
+        let .Some(want) = numbers(least) else {
+            fail bc.args.misuse("--version needs three numbers, as in 0.1.4")
+        }
+        !older(now, want)
+    } else { wish.from is .None }
+    if enough {
+        if outdated(s, me) {
+            bc.cli.renewed(s, false)?
+            restarted = true
+        } else if wish.from is .None && wish.least is .None && !wish.all {
+            fail bc.api.advise(
+                "unavailable",
+                "bc update does not look for releases, and the core runs this program",
+                "for the newest release: ${bc.api.INSTALL}",
+            )
+        }
+    } else {
+        let .Some(from) = wish.from else {
+            fail bc.api.advise(
+                "unavailable",
+                "bc update does not look for releases",
+                "for the newest release: ${bc.api.INSTALL}",
+            )
+        }
+        target = target_of(from, me, s)?
+        let (got, again) = replace(from, target, me, wish, s)?
+        now = got
+        restarted = again
+    }
+    let others: Vec<Other> = []
+    let failed = false
+    for one in s.others() catch { bc.session.BadSession { .. } => [], _ => ? } {
+        if !outdated(one, target.path) { continue }
+        let next = "BC_SESSION=${one.name} bc server restart"
+        if !wish.all {
+            std.os.eprint(
+                "bc: session ${one.name} still runs an old program; for it: ${next}, or: bc update --all-sessions\n",
+            ) ?? ()
+            others.push(Other { session: one.name.clone(), restarted: false, next: .Some(next) })
+            continue
+        }
+        let why = provide { std.sys.Env.Overlay(one.chosen()) } { trouble(one) }
+        if why is .Some(_) { failed = true }
+        others.push(
+            Other {
+                session: one.name.clone(),
+                restarted: why is .None,
+                next: if why is .None { .None } else { .Some(next) },
+                why,
+            },
+        )
+    }
+    bc.cli.print_json(
+        std.json.encode(
+            Updated {
+                path: target.path,
+                was: target.version,
+                now,
+                restarted,
+                pid: if running(s) is .Some(core) { .Some(core.pid) } else { .None },
+                others,
+            },
+        ),
+    )?
+    if failed { 1 } else { 0 }
+}
+
+/// Puts the bc at `from` in the place of the target. The core of this session starts again from it, and its
+/// programs go on with their holder. The old program comes back when the new core does not answer.
+priv fn replace(from: str, target: Target, me: str, wish: Wish, s: bc.session.Session) -> (
+    str,
+    bool,
+) needs { std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Poll, bc.pidfd.Sys, std.sys.ProcSys, bc.child.Linux, std.sys.Random, bc.native.Quic } fails { std.sys.IoError, bc.api.Refusal } {
+    let bytes = std.sys.Fs.read_regular_bounded(from, MAX_PROGRAM)?
+    let folder = std.path.parent(target.path) ?? "/"
+    let only = std.sys.Fs.open(folder, .Read)?
+    defer std.sys.Fs.close_quiet(move only)
+    std.sys.Fs.lock(only, .ExclusiveNonBlocking) catch {
+        std.sys.IoError { .. } => fail bc.api.advise(
+            "busy",
+            "another update of ${target.path} is on its way",
+            "wait until it ends, then repeat it",
+        ),
+    }
+    bc.owner.agree(s)?
+    tidy(folder)?
+    let new = "${folder}/${COPY}${std.sys.Process.pid()}"
+    let old = "${new}.old"
+    defer { for left in [new, old] { std.sys.Fs.remove(left) ?? () } }
+    store(new, bytes)?
+    let version = version_of(new, from)?
+    if wish.least is .Some(least) && numbers(least) is .Some(want) && older(version, want) {
+        fail bc.api.advise(
+            "invalid_params",
+            "${from} is ${version}, and not ${least} or later",
+            "give a later bc with --from",
+        )
+    }
+    if !wish.force && numbers(target.version) is .Some(mine) && older(version, mine) {
+        fail bc.api.advise(
+            "refused",
+            "${from} is ${version}, older than this ${target.version}",
+            "it may not read the records of this one; to use it: bc update --force --from <binary>",
+        )
+    }
+    std.sys.Fs.link_os(std.path.OsPath.from_str(target.path), std.path.OsPath.from_str(old))?
+    std.sys.Fs.rename(new, target.path)?
+    let restarted = match bc.server.knock(s.core) {
+        .Some(fd) => {
+            std.sys.Net.close_quiet(move fd)
+            true
+        },
+        .None => false,
+    }
+    if restarted {
+        if trouble(s) is .Some(why) {
+            std.sys.Fs.rename(old, target.path)?
+            if target.path == me { std.sys.Net.close_quiet(bc.server.open(s)?) } else {
+                let _ = run(
+                    ["env", "BC_SESSION=${s.name}", target.path.clone(), "server", "start"],
+                    "/dev/null",
+                    PROBE_NS,
+                )?
+            }
+            fail bc.api.advise(
+                "install_failed",
+                "${why}; the old bc is back",
+                "the log of the new core is ${s.log}",
+            )
+        }
+    }
+    (version, restarted)
+}
+
+/// Removes what an update left that was killed.
+priv fn tidy(folder: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    for one in std.sys.Fs.list(folder)? {
+        let rest = std.text.strip_prefix(one.name, COPY) catch {
+            std.NotFound { .. } => { continue },
+        }
+        let pid = std.num.parse_u32(std.text.strip_suffix(rest, ".old") ?? rest) catch {
+            std.Malformed { .. } => { continue },
+            std.Overflow { .. } => { continue },
+        }
+        if pid != std.sys.Process.pid() && runs(pid) { continue }
+        std.sys.Fs.remove("${folder}/${one.name}") ?? ()
+    }
+}
+
+priv fn runs(pid: u32) -> bool needs { std.sys.Fs } {
+    try {
+        let _ = std.sys.Fs.lstat("/proc/${pid}")?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+/// Whether the core of `s` runs a program that was at `me` before. A core from another place is another
+/// installation, and no business of this one.
+priv fn outdated(
+    s: bc.session.Session,
+    me: str,
+) -> bool needs { std.sys.Net, std.sys.Unix, std.sys.Fs, std.sys.Clock, bc.native.Quic, std.os.Libc } {
+    let .Some(core) = running(s) else { return false }
+    (std.sys.Fs.read_link("/proc/${core.pid}/exe") ?? "") == "${me} (deleted)"
+}
+
+priv fn running(s: bc.session.Session) -> Option<
+    bc.api.Status,
+> needs { std.sys.Net, std.sys.Unix, std.sys.Fs, std.sys.Clock, bc.native.Quic, std.os.Libc } {
+    let .Some(fd) = bc.server.knock(s.core) else { return .None }
+    let l = bc.link.Link.new(move fd)
+    defer bc.link.Link.close(move l)
+    try { .Some(std.json.decode<bc.api.Status>(l.call("server.status", "{}")?)?) } catch {
+        bc.api.Refusal { .. } => .None,
+        std.json.Bad { .. } => .None,
+    }
+}
+
+/// The three numbers of a version, or nothing for another text.
+priv fn numbers(version: str) -> Option<Vec<u32>> {
+    let out: Vec<u32> = []
+    for part in std.text.split(version, ".") {
+        out.push(
+            std.num.parse_u32(part) catch {
+                std.Malformed { .. } => { return .None },
+                std.Overflow { .. } => { return .None },
+            },
+        )
+    }
+    if out.len() == 3 { .Some(out) } else { .None }
+}
+
+/// A version that is no three numbers is not older than any.
+priv fn older(version: str, than: Vec<u32>) -> bool {
+    let .Some(have) = numbers(version) else { return false }
+    for i in 0..3 { if have[i] != than[i] { return have[i] < than[i] } }
+    false
+}
+
+/// This program, or the installed one when a new bc was started to install itself.
+priv fn target_of(
+    from: str,
+    me: str,
+    s: bc.session.Session,
+) -> Target needs { std.sys.Net, std.sys.Unix, std.sys.Fs, std.sys.Clock, bc.native.Quic, std.os.Libc, std.sys.Process, std.sys.Env } fails { std.sys.IoError, bc.api.Refusal } {
+    let target = if std.sys.Fs.resolve(from)? != me {
+        Target { path: me.clone(), version: bc.api.VERSION.clone() }
+    } else if installed(s, me) is .Some(other) { other } else {
+        fail bc.api.advise(
+            "refused",
+            "${from} is the bc that runs this; refusing to replace it in place",
+            "run your installed bc instead: bc update --from ${from}",
+        )
+    }
+    let .Some(keeper) = bc.core.keeper_of(target.path) else { return target }
+    if keeper == bc.core.SYSTEM {
+        fail bc.api.advise(
+            "refused",
+            "${std.path.parent(target.path) ?? "/"} isn't writable by you",
+            "update bc the way it was installed (package manager, or sudo)",
+        )
+    }
+    fail bc.api.advise(
+        "refused",
+        "${target.path} belongs to ${keeper}",
+        "update it with ${keeper}",
+    )
+}
+
+/// The program of the running core, or else the one in the usual place. Another program can have that name.
+priv fn installed(
+    s: bc.session.Session,
+    me: str,
+) -> Option<
+    Target,
+> needs { std.sys.Net, std.sys.Unix, std.sys.Fs, std.sys.Clock, bc.native.Quic, std.os.Libc, std.sys.Process, std.sys.Env } {
+    let places: Vec<str> = []
+    if running(s) is .Some(core) { places.push("/proc/${core.pid}/exe") }
+    if std.sys.Env.var("HOME") is .Some(home) { places.push("${home}/${bc.reach.PLACE}") }
+    for one in places {
+        try {
+            let path = std.sys.Fs.resolve(one)?
+            if path != me { return .Some(Target { version: version_of(path, path)?, path }) }
+        } catch {
+            std.sys.IoError { .. } => { continue },
+            bc.api.Refusal { .. } => { continue },
+        }
+    }
+    .None
+}
+
+/// Closed before it runs: the system refuses to start a file that somebody writes.
+priv fn store(
+    path: str,
+    bytes: std.bytes.Bytes,
+) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, PROGRAM_FILE)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, bytes.view_of())?
+    std.os.fchmod(fd.borrow().raw_fd(), PROGRAM_FILE) catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, path),
+    }
+    std.sys.Fs.sync(fd, .Stable)?
+}
+
+priv fn version_of(
+    path: str,
+    from: str,
+) -> str needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError, bc.api.Refusal } {
+    let said = run([path.clone(), "--version"], "/dev/null", PROBE_NS)?
+    let version = last(said.out)
+    if version.starts_with(bc.reach.MARK) {
+        return version[bc.reach.MARK.len()..version.len()].clone()
+    }
+    fail bc.api.advise(
+        "refused",
+        "${from} is not a bc that runs on this computer; bc is as it was",
+        "for a release that runs here: ${bc.api.INSTALL}",
+    )
+}
+
+/// Why the new core does not work. It listens a moment before it knows whether it can use the holder, so only
+/// an answer counts, and one that goes away in that moment has the reason in its log: the next start reads it.
+priv fn trouble(s: bc.session.Session) -> Option<
+    str,
+> needs { std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Process, std.sys.Fs, std.os.Libc, std.sys.Env, std.sys.Poll, bc.pidfd.Sys, std.sys.ProcSys, bc.child.Linux, std.sys.Random, bc.native.Quic } {
+    let before = bc.server.room(s.log) ?? std.u64.MAX
+    try {
+        bc.cli.renewed(s, false)?
+        let l = bc.link.Link.new(bc.server.open(s)?)
+        defer bc.link.Link.close(move l)
+        let _ = l.call("server.status", "{}")?
+        .None
+    } catch {
+        std.sys.IoError { kind, path } => .Some("${path}: ${kind}"),
+        bc.api.Refusal { message, .. } => {
+            let why = if message.starts_with(bc.link.GONE) {
+                bc.server.last_words(s.log, before)
+            } else {
+                ""
+            }
+            .Some(if why.is_empty() { message } else { why })
+        },
+        std.json.Bad { .. } => .Some("it sent a bad answer"),
+    }
+}

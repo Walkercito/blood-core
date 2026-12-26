@@ -1,0 +1,558 @@
+namespace bc.core
+
+const MAX_TEXT: u64 = 1048576
+
+/// How long a client that does not read can hold up the next core.
+const LEAVE_NS: u64 = 1000 * MS
+
+/// How much longer a message that is half typed can.
+const TYPING_NS: u64 = 10000 * MS
+
+/// Bytes; a name is in each list and each note.
+const MAX_NAME: u64 = 200
+const MAX_SIDE: u16 = 4096
+
+/// What a framed connection can ask for beyond the first frames.
+const FEATURES: Vec<str> = [
+    "resize_notifications",
+    "automatic_input",
+    "size_control",
+    MACHINES,
+    MARKS,
+]
+
+priv fn hello(
+    mut c: Core,
+    seat: u64,
+    a: bc.api.HelloAsk,
+) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.ProcSys, std.os.Libc, std.sys.Env, std.sys.Random } fails { bc.api.Refusal } {
+    let speaks = a.generation ?? bc.api.GENERATION
+    if speaks != bc.api.GENERATION {
+        fail bc.api.refuse(
+            "unsupported_generation",
+            "this core speaks protocol generation ${bc.api.GENERATION}, not ${speaks}",
+        )
+    }
+    let you: Option<str> = .None
+    let pass: Option<str> = .None
+    let proof: Option<str> = .None
+    if a.core is .Some(core) {
+        if !a.framed || c.clients[seat].side != .Local {
+            fail bc.api.refuse("invalid_params", "a core says hello once, and framed")
+        }
+        you = .Some(receive_peer(mut c, seat, core, a.you ?? "")?)
+        if c.links.behind(c.clients[seat].id) is .Some(m) {
+            pass = given(c.links.machines[m].pass)
+            proof = given(c.links.machines[m].proof)
+        }
+    }
+    if c.clients[seat].side.member() is .Some(from) {
+        you = name_of(c, from)
+        if you is .None && c.links.count(true) >= MAX_MEMBERS { fail full_of_members() }
+    }
+    if a.framed { c.clients[seat].framed = true }
+    let Outlives { keeps_running_after_logout, logout_linger_user } = outlives(mut c)
+    std.json.encode(
+        bc.api.Hello {
+            generation: bc.api.GENERATION,
+            version: bc.api.VERSION.clone(),
+            framed: c.clients[seat].framed,
+            methods: method_names(),
+            features: FEATURES.clone(),
+            core: .Some(bc.api.CoreName { id: c.links.id.clone(), name: c.links.host.clone() }),
+            you,
+            pass,
+            proof,
+            keeps_running_after_logout,
+            logout_linger_user,
+        },
+    )
+}
+
+/// Does one request. Every method reads all of its params before it changes anything, so a refused request
+/// has no effect. `.None` means a `Wait` will answer it.
+priv fn dispatch(mut c: Core, seat: u64, id: str, method: str, p: std.json.Cursor) -> Option<
+    str,
+> needs { std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Fs, std.os.Libc, std.sys.ProcSys, std.sys.Net, std.sys.Random, std.sys.Unix, bc.native.Quic } fails { bc.api.Refusal, std.json.Bad } {
+    let client = c.clients[seat].id
+    if c.stopping && !goes_while_stopping(c, method) {
+        fail bc.api.refuse("unavailable", "the core is stopping")
+    }
+    if !goes_in_silence(method) && silent(c) {
+        fail bc.api.refuse(
+            "unavailable",
+            "the holder does not answer the core, so nobody knows what runs; `bc server stop` ends it with its programs",
+        )
+    }
+    if c.clients[seat].open >= MAX_WAITS {
+        c.clients[seat].open = waiting(c, client)
+        if c.clients[seat].open >= MAX_WAITS {
+            fail bc.api.refuse("busy", "this connection already waits for ${MAX_WAITS} answers")
+        }
+    }
+    c.clients[seat].open += 1
+    check_share(c, seat)?
+    let row = method_named(method)?
+    if method == STREAM_CHECK {
+        let _ = p.decode<bc.ask.StreamCheck>()?
+    }
+    if destination(c, c.clients[seat].side, row, p)? is .Some((m, bare)) {
+        if method == STREAM_CHECK || method == STREAM_OPEN {
+            return open_tunnel(mut c, seat, id, method, m, p)?
+        }
+        if method == "terminal.attach" { attach_far(mut c, seat, id, m, bare, p)? } else {
+            relay(mut c, client, id, row, m, bare, p)?
+        }
+        return .None
+    }
+    if holds_back(mut c, client, id, method, p)? { return .None }
+    match method {
+        "hello" => .Some(hello(mut c, seat, p.decode<bc.api.HelloAsk>()?)?),
+        "rpc.discover" => .Some(discover(p.decode<bc.ask.Discover>()?.method)?),
+        "machine.add" => {
+            let json = machine_add(mut c, client, p.decode<bc.ask.MachineAdd>()?)?
+            recorded(mut c, client, id, json)
+        },
+        "machine.list" => {
+            let _ = p.decode<bc.ask.Nothing>()?
+            .Some("{\"machines\":${machine_list(c)}}")
+        },
+        "machine.connect" => {
+            machine_connect(mut c, client, id, p.decode<bc.ask.MachineConnect>()?)?
+            .None
+        },
+        "machine.rename" => {
+            let json = machine_rename(mut c, p.decode<bc.ask.MachineRename>()?)?
+            recorded(mut c, client, id, json)
+        },
+        "machine.rm" => {
+            let json = machine_rm(mut c, p.decode<bc.ask.MachineRm>()?)?
+            recorded(mut c, client, id, json)
+        },
+        "network.status" => .Some(network_status(c, p.decode<bc.ask.NetworkOf>()?)?),
+        "network.new" => .Some(network_new(mut c, p.decode<bc.ask.NetworkNew>()?)?),
+        "network.join" => .Some(network_join(mut c, p.decode<bc.ask.NetworkJoin>()?)?),
+        "network.leave" => .Some(network_leave(mut c, p.decode<bc.ask.NetworkOf>()?)?),
+        "network.invite.create" => .Some(invite_create(mut c, p.decode<bc.ask.InviteCreate>()?)?),
+        "network.invite.list" => .Some(invite_list(c, p.decode<bc.ask.NetworkOf>()?)?),
+        "network.invite.cancel" => .Some(invite_cancel(mut c, p.decode<bc.ask.InviteCancel>()?)?),
+        "network.relays" => .Some(network_relays(mut c, p.decode<bc.ask.NetworkRelays>()?)?),
+        "network.revoke" => .Some(network_revoke(mut c, p.decode<bc.ask.MachineRm>()?)?),
+        "network.card" => .Some(network_card(c, p.decode<bc.ask.NetworkOf>()?)?),
+        "network.link" => .Some(network_link(mut c, p.decode<bc.ask.NetworkLink>()?)?),
+        "network.unlink" => .Some(network_unlink(mut c, p.decode<bc.ask.NetworkUnlink>()?)?),
+        "network.history" => .Some(network_history(c, p.decode<bc.ask.NetworkOf>()?)?),
+        "network.recover.plan" => .Some(network_plan(c, p.decode<bc.ask.NetworkPlan>()?)?),
+        "network.recover" => .Some(network_recover(mut c, p.decode<bc.ask.NetworkRecover>()?)?),
+        "machine.access" => .Some(machine_access(mut c, p.decode<bc.ask.MachineAccess>()?)?),
+        "machine.block" => {
+            let json = machine_block(mut c, p.decode<bc.ask.MachineBlock>()?)?
+            recorded(mut c, client, id, json)
+        },
+        "server.status" => {
+            let _ = p.decode<bc.ask.Nothing>()?
+            .Some(std.json.encode(status(mut c)))
+        },
+        "server.stop" => {
+            let _ = p.decode<bc.ask.Nothing>()?
+            stop(mut c, client, id)
+            .None
+        },
+        "server.restart" => {
+            restart(mut c, p.decode<bc.ask.Restart>()?)?
+            .Some(std.json.encode(bc.api.Stopped { stopped: true }))
+        },
+        "machine.exec" => {
+            exec(mut c, client, id, p.decode<bc.ask.Exec>()?)?
+            .None
+        },
+        "stream.check" => fail no_stream(.Some(p.decode<bc.ask.StreamCheck>()?.on)),
+        "stream.open" => .Some(open_flow(mut c, seat, id, p.decode<bc.ask.StreamOpen>()?)?),
+        "terminal.put" => .Some(std.json.encode(put_file(c, p.decode<bc.ask.Put>()?)?)),
+        "terminal.put_begin" => .Some(
+            put_begin(mut c, client, p.decode<bc.ask.PutBegin>()?, std.sys.Clock.now())?,
+        ),
+        "terminal.put_chunk" => .Some(
+            put_chunk(mut c, client, p.decode<bc.ask.PutChunk>()?, std.sys.Clock.now())?,
+        ),
+        "terminal.put_finish" => .Some(
+            std.json.encode(put_finish(mut c, client, p.decode<bc.ask.PutEnd>()?)?),
+        ),
+        "terminal.put_abort" => {
+            put_abort(mut c, client, p.decode<bc.ask.PutEnd>()?)?
+            .Some("{}")
+        },
+        "file.read" | "file.write" | "file.edit" => {
+            ask_clerk(mut c, client, id, method, p)?
+            .None
+        },
+        "doc.get" => .Some(get_doc(c, p.decode<bc.ask.DocGet>()?)?),
+        "doc.set" => {
+            set_doc(mut c, client, id, p.decode<bc.ask.DocSet>()?)?
+            .None
+        },
+        "templates.list" => {
+            let _ = p.decode<bc.ask.On>()?
+            .Some(std.json.encode(templates(c.config.dir)))
+        },
+        "terminal.run" => {
+            run(mut c, client, id, p.decode<bc.ask.Run>()?)?
+            .None
+        },
+        "terminal.list" => {
+            let a = p.decode<bc.ask.List>()?
+            for i in 0..c.terms.len() { look_again(mut c, i) }
+            .Some(list(c, c.clients[seat].side == .Local, a))
+        },
+        "terminal.get" => {
+            let a = p.decode<bc.ask.Target>()?
+            let i = named(c, a.terminal)?
+            seen_by(mut c, i, a.caller ?? "")
+            look_again(mut c, i)
+            .Some(std.json.encode(c.terms[i].info))
+        },
+        "terminal.keep" => {
+            let i = set_keep(mut c, p.decode<bc.ask.Keep>()?)?
+            recorded(mut c, client, id, std.json.encode(c.terms[i].info))
+        },
+        "terminal.read" => {
+            read_or_scroll(mut c, client, id, p.decode<bc.ask.Read>()?)?
+        },
+        "terminal.send" => {
+            send(mut c, client, id, p.decode<bc.ask.Send>()?)?
+            .None
+        },
+        "terminal.keys" => {
+            keys(mut c, client, id, p.decode<bc.ask.Keys>()?)?
+            .None
+        },
+        "terminal.interrupt" => {
+            interrupt(mut c, client, id, p.decode<bc.ask.Interrupt>()?)?
+            .None
+        },
+        "terminal.attach" => .Some(attach(mut c, seat, p.decode<bc.ask.Attach>()?)?),
+        "events.subscribe" => .Some(subscribe(mut c, seat, p.decode<bc.ask.Subscribe>()?)?),
+        "terminal.wait" => {
+            wait_for(mut c, client, id, p.decode<bc.ask.Wait>()?)?
+            .None
+        },
+        "$$/cancelRequest" => {
+            let a = p.decode<bc.ask.Cancel>()?
+            let asked = request_id(std.json.Cursor.new(std.bytes.of_str(a.id.text).view_of()))?
+            if a.message is .Some(from) { interrupted(mut c, client, asked, from) } else {
+                cancel(mut c, client, asked, a.keep)
+            }
+            .None
+        },
+        "terminal.label" => {
+            let i = label(mut c, p.decode<bc.ask.Label>()?)?
+            recorded(mut c, client, id, std.json.encode(c.terms[i].info))
+        },
+        "terminal.kill" => {
+            end_and_wait(mut c, client, id, p.decode<bc.ask.Kill>()?)?
+            .None
+        },
+        "terminal.rm" => {
+            let json = std.json.encode(remove(mut c, p.decode<bc.ask.Target>()?.terminal)?)
+            recorded(mut c, client, id, json)
+        },
+        _ => fail bc.api.refuse("unknown_method", "no method ${method}"),
+    }
+}
+
+priv fn status(
+    mut c: Core,
+) -> bc.api.Status needs { std.sys.Clock, std.sys.Process, std.os.Libc, std.sys.Fs, std.sys.Env } {
+    let live: u64 = 0
+    for t in c.terms { if t.live() { live += 1 } }
+    let holder = holder_now(c.holders[0], c.terms)
+    let Outlives { keeps_running_after_logout, logout_linger_user } = outlives(mut c)
+    let holders: Vec<bc.api.Holder> = []
+    for h in c.holders { if holder_now(h, c.terms) is .Some(one) { holders.push(one) } }
+    bc.api.Status {
+        core: .Some(bc.api.CoreName { id: c.links.id.clone(), name: c.links.host.clone() }),
+        version: bc.api.VERSION.clone(),
+        pid: std.sys.Process.pid(),
+        uptime_ms: (std.sys.Clock.now() - c.started) / MS,
+        holder: if holder is .Some(one) && one.current { .Some(one.clone()) } else { .None },
+        holders,
+        live,
+        finished: c.terms.len() - live,
+        installed_by: installed_by(),
+        keeps_running_after_logout,
+        logout_linger_user,
+    }
+}
+
+priv fn restart(
+    mut c: Core,
+    a: bc.ask.Restart,
+) needs { std.sys.Clock, std.sys.Env } fails { bc.api.Refusal } {
+    if a.environment is .Some(wanted) { c.successor.env = .Some(next_environment(wanted)?) }
+    c.stopping = true
+    c.leave_by = .Some(c.leave_by ?? std.sys.Clock.now() + LEAVE_NS)
+    c.shelf.dirty = true
+}
+
+/// The terminals of this core, and for a client of this computer those of its machines too.
+priv fn list(c: Core, all: bool, a: bc.ask.List) -> str {
+    let list: Vec<bc.api.Terminal> = []
+    let hidden: u64 = 0
+    for t in c.terms { pick(mut list, mut hidden, a, t.info) }
+    if !all { return "{\"terminals\":${std.json.encode(list)},\"hidden_finished\":${hidden}}" }
+    for m in 0..c.links.machines.len() {
+        if c.links.machines[m].state != "connected" { continue }
+        for t in c.links.machines[m].terms { pick(mut list, mut hidden, a, t) }
+    }
+    "{\"terminals\":${std.json.encode(list)},\"hidden_finished\":${hidden},\"machines\":${machine_list(c)}}"
+}
+
+priv fn remove(
+    mut c: Core,
+    want: str,
+) -> bc.api.Removed needs { std.sys.Clock } fails { bc.api.Refusal } {
+    let i = named(c, want)?
+    let term = c.terms[i].id
+    if c.terms[i].live() {
+        fail bc.api.refuse("live", "${bc.term.address(term)} is still running; kill it first")
+    }
+    drop_record(mut c, i)
+    bc.api.Removed { removed: bc.term.address(term) }
+}
+
+priv fn target(c: Core, want: str) -> u64 fails { bc.api.Refusal } {
+    if want.is_empty() { fail bc.api.refuse("invalid_params", "say which terminal") }
+    named(c, want)?
+}
+
+/// The terminal with this address or name, also behind the name of this machine; a name means the live one,
+/// then the newest.
+priv fn named(c: Core, asked: str) -> u64 fails { bc.api.Refusal } {
+    let want = asked.clone()
+    if (try std.text.split_once(asked, "/")) is .Ok(cut) && is_here(c, cut.before) {
+        want = cut.after.clone()
+    }
+    for i in 0..c.terms.len() { if c.terms[i].info.address == want { return i } }
+    for i in 0..c.terms.len() {
+        if c.terms[i].live() && c.terms[i].info.name is .Some(n) && n == want { return i }
+    }
+    for back in 1..=c.terms.len() {
+        let i = c.terms.len() - back
+        if c.terms[i].info.name is .Some(n) && n == want { return i }
+    }
+    fail bc.api.refuse("not_found", "no terminal ${asked}")
+}
+
+/// Sets labels; an empty value removes one.
+priv fn label(
+    mut c: Core,
+    a: bc.ask.Label,
+) -> u64 needs { std.sys.Clock } fails { bc.api.Refusal } {
+    let i = named(c, a.terminal)?
+    let id = c.terms[i].id
+    make_room(mut c, std.json.encode(a.labels).len())?
+    let .Some(i) = find(c, id) else {
+        fail bc.api.refuse("unavailable", "there is no room for these labels")
+    }
+    let was = c.terms[i].info.clone()
+    for (k, v) in a.labels.entries() {
+        if v.len() == 0 { c.terms[i].info.labels.remove(k) } else {
+            c.terms[i].info.labels.insert(k.clone(), v.clone())
+        }
+    }
+    c.shelf.dirty = true
+    emit_change(mut c, i, "labels", "{\"labels\":${std.json.encode(c.terms[i].info.labels)}}", was)
+    i
+}
+
+/// What a run starts, and what to tell it first.
+struct Program { argv: Vec<str>, template: Option<Template>, first: str }
+
+/// Finds the program that `a` asks for: a command, a line for the shell, a template, or the shell itself.
+priv fn program_of(
+    c: Core,
+    a: bc.ask.Run,
+    settings: Settings,
+) -> Program needs { std.sys.Env, std.sys.Fs } fails { bc.api.Refusal } {
+    let argv = a.argv.clone()
+    if a.line is .Some(line) {
+        if !argv.is_empty() {
+            fail bc.api.refuse("invalid_params", "give argv or line, not both")
+        }
+        argv = ["/bin/sh", "-c", line.clone()]
+    } else if argv.is_empty() { argv = settings.command() } else if template_named(
+        c.config.dir,
+        argv[0],
+    )? is .Some(t) {
+        let first = first_text(t.body, std.text.join(argv[1..argv.len()].to_vec(), " "))
+        if first.len() > MAX_TEXT {
+            fail bc.api.refuse(
+                "invalid_params",
+                "the template and its task are longer than ${MAX_TEXT} bytes",
+            )
+        }
+        return Program { argv: ["/bin/sh", "-c", t.command.clone()], template: .Some(t), first }
+    }
+    Program { argv, template: .None, first: "" }
+}
+
+/// The record of a new terminal, as `a` wants it.
+priv fn record_for(
+    c: Core,
+    client: u64,
+    a: bc.ask.Run,
+    move address: str,
+    program: Program,
+    size: bc.holder.Size,
+) -> bc.api.Terminal needs { std.sys.Clock, std.sys.Env } fails { bc.api.Refusal } {
+    let name = a.name.clone()
+    if name is .Some(n) { checked_name(n)? }
+    for t in c.terms {
+        if t.live() && name is .Some(n) && t.info.name is .Some(m) && n == m {
+            fail bc.api.refuse("name_taken", "${n} is already the name of ${t.info.address}")
+        }
+    }
+    check_size(size)?
+    let parent = parent_for(c, client, a)?
+    let tied = parent is .Some(_)
+    let info = bc.api.Terminal {
+        address,
+        name,
+        argv: program.argv.clone(),
+        cwd: from_home(a.cwd),
+        labels: a.labels.clone().filter({ _, value => !value.is_empty() }),
+        parent,
+        die_with_parent: !a.outlive_parent && tied,
+        notify: !a.no_notify,
+        keep: a.keep,
+        rm: a.rm,
+        state: "live",
+        reason: .None,
+        pid: .None,
+        exit_code: .None,
+        signal: .None,
+        rows: size.rows,
+        cols: size.cols,
+        title: "",
+        status: .None,
+        reported: false,
+        turn: 0,
+        screen: "exact",
+        created_ms: wall_ms(),
+        finished_ms: .None,
+    }
+    if program.template is .Some(t) {
+        info.template = .Some(a.argv[0].clone())
+        info.submit = t.submit.clone()
+        info.stop = t.stop.clone()
+        info.paste_gap_ms = t.paste_gap_ms
+    }
+    if !program.first.is_empty() { info.task = .Some(bc.term.TASK_WAITING) }
+    info
+}
+
+priv fn pick(mut list: Vec<bc.api.Terminal>, mut hidden: u64, a: bc.ask.List, t: bc.api.Terminal) {
+    if !has_labels(t, a.labels) { return }
+    if a.all || t.live() { list.push(t.clone()) } else { hidden += 1 }
+}
+
+/// Nobody is there to leave the pager of a run that somebody waits for.
+priv fn without_pager(env: std.Map<str, str>) -> std.Map<str, str> {
+    let all = env.clone()
+    for name in ["PAGER", "GIT_PAGER", "GH_PAGER"] {
+        if !all.contains(name) { all.insert(name.clone(), "cat") }
+    }
+    all
+}
+
+/// Nothing starts before its record and its first message are on disk.
+priv fn run(
+    mut c: Core,
+    client: u64,
+    request: str,
+    a: bc.ask.Run,
+) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Random } fails { bc.api.Refusal } {
+    let settings = c.config.read()?
+    let program = program_of(c, a, settings)?
+    let id = c.next
+    if id > MAX_ID { fail bc.api.refuse("unavailable", "all ${MAX_ID} terminal numbers are used") }
+    let info = record_for(c, client, a, bc.term.address(id), program, a.size ?? settings.size)?
+    info.identity = identity(a.env)
+    let deadline = if a.wait || a.output is .Some(_) { patience(mut c, a.timeout)? } else {
+        timeout(a.timeout)?
+    }
+    let wait = Wait.new(client, request, id, .Started, deadline)
+    let display = checked_display(a.display)?
+    if a.wait {
+        wait.goal = .Finished
+        wait.caller = a.caller.clone() ?? ""
+        wait.stay = true
+    }
+    if a.output is .Some(text) {
+        if a.wait || !program.first.is_empty() {
+            fail bc.api.refuse(
+                "invalid_params",
+                "output does not go with wait or with a first message",
+            )
+        }
+        wait.search = .Some(search_for(mut c, client, text)?)
+        wait.goal = .Output
+        if seat(c, client) is .Some(n) { wait.owner = key_behind(c, n) }
+        wait.caller = a.caller.clone() ?? ""
+    }
+    let argv = program.argv
+    let resume = new_resume(mut c)
+    let scope = new_scope() catch {
+        std.os.Errno { .. } => fail bc.api.refuse("internal", "the system gives no random bytes"),
+    }
+    let spawn = std.json.encode(
+        bc.holder.Spawn {
+            program: argv[0].clone(),
+            args: argv[1..argv.len()].to_vec(),
+            cwd: info.cwd.clone(),
+            env: environment(
+                info.address,
+                c.socket,
+                info.cwd,
+                if a.wait { without_pager(a.env) } else { a.env.clone() },
+                resume,
+                scope,
+                c.desktop.known,
+            ),
+            rows: info.rows,
+            cols: info.cols,
+        },
+    )
+    if spawn.len() > bc.frame.MAX_PAYLOAD {
+        fail bc.api.refuse("invalid_params", "the command and its environment are too long")
+    }
+    make_room(mut c, weight(info) + program.first.len())?
+
+    let t = bc.term.Term.new(id, info, 0)
+    t.blank(settings.history, display)
+    t.sized = a.size is .Some(_)
+    t.started_ms = wall_ms()
+    t.born_at = std.sys.Clock.now()
+    t.resume = resume
+    t.scope = .Some(scope)
+    t.env = a.env.clone()
+    if !program.first.is_empty() && program.template is .Some(template) {
+        let by = std.sys.Clock.now() + c.ready_ns
+        t.first = .Some(
+            First {
+                text: program.first.clone(),
+                quiet: template.quiet,
+                by: std.num.min(by, deadline ?? by),
+                from: author(c, client, true).map({ move one => one.from }),
+            },
+        )
+        wait.goal = .Opening
+        wait.opens = true
+    }
+    c.next += 1
+    c.terms.push(move t)
+    c.shelf.dirty = true
+    let (client, request) = (wait.client, wait.request.clone())
+    owe(mut c, Owed { client, request, term: id, then: .Start(wait) })
+    send_holder(mut c, id, bc.holder.SPAWN, std.bytes.of_str(spawn).view_of())
+}

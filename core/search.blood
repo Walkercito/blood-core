@@ -1,0 +1,40 @@
+namespace bc.core
+
+/// A text that is looked for in output that comes in pieces. It keeps no output, and a byte costs the same whatever the
+/// text is: others choose both.
+struct Search {
+    text: Vec<u8>,
+    /// For each length of a match, how much of it is still one when the next byte does not fit.
+    back: Vec<u32>,
+    /// How many bytes of the text the output ends with.
+    at: u64,
+}
+
+fn Search.new(text: str) -> Search {
+    let s = Search { text: std.bytes.of_str(text), back: [0], at: 0 }
+    let k: u64 = 0
+    for i in 1..s.text.len() {
+        while k > 0 && s.text[i] != s.text[k] { k = s.back[k - 1].to_u64() }
+        if s.text[i] == s.text[k] { k += 1 }
+        s.back.push(k.to_u32())
+    }
+    s
+}
+
+/// Goes on with the next piece of output. True once the whole text was there.
+fn Search.hear(mut s: Search, output: [u8]) -> bool {
+    let i: u64 = 0
+    while i < output.len() {
+        if s.at == 0 {
+            i = std.bytes.find_byte(output, i, output.len(), s.text[0])
+            if i == output.len() { return false }
+        }
+        while s.at > 0 && output[i] != s.text[s.at] { s.at = s.back[s.at - 1].to_u64() }
+        if output[i] == s.text[s.at] { s.at += 1 }
+        if s.at == s.text.len() { return true }
+        i += 1
+    }
+    false
+}
+
+fn Search.weight(s: Search) -> u64 { s.text.len() + s.back.len() * 4 }

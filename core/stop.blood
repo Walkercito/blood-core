@@ -1,0 +1,89 @@
+namespace bc.core
+
+/// How long a stop waits for programs that do not end, and then for the holder. The last signal goes out after 1 s, so
+/// only a holder that hangs takes longer. What it ran is then found by its scope and ended.
+const STOP_NS: u64 = 3000 * MS
+const BYE_NS: u64 = 1000 * MS
+
+/// What a client may still ask. During a stop that is all but what would start something, which could outlive it.
+priv fn goes_while_stopping(c: Core, method: str) -> bool {
+    if c.leave_by is .Some(_) { return method == "server.restart" || method == "server.status" }
+    method != "terminal.run" && method != "machine.exec" && method != "stream.open"
+        && method != "server.restart"
+}
+
+/// Ends all programs like a kill. The answer comes once none is left.
+priv fn stop(
+    mut c: Core,
+    client: u64,
+    request: str,
+) needs { std.sys.Clock, std.os.Libc, std.sys.Net, std.sys.Fs } {
+    c.stops.push((client, request.clone()))
+    if c.stop_by is .Some(_) { return }
+    let now = std.sys.Clock.now()
+    c.stopping = true
+    c.stop_by = .Some(now + STOP_NS)
+    for i in 0..c.terms.len() {
+        if c.terms[i].up() { press(mut c, c.terms[i].id) } else if c.terms[i].live() {
+            stopped(mut c, i, .None, .None)
+        }
+    }
+    for ask in std.mem.replace(mut c.asks, []) { cut_short(mut c, ask.client, ask.request) }
+    for i in 0..c.jobs.len() { c.jobs[i].child.stop() }
+}
+
+/// The answer to an exec that a stop has ended.
+priv fn cut_short(mut c: Core, client: u64, request: str) {
+    reply_to(
+        mut c,
+        client,
+        request,
+        refusal_line(
+            request,
+            bc.api.refuse("unavailable", "the core stopped before the program ended"),
+        ),
+    )
+}
+
+/// The program of terminal `i` has ended because of a stop. A kept terminal gets a shell from the next core.
+priv fn stopped(
+    mut c: Core,
+    i: u64,
+    code: Option<u32>,
+    signal: Option<u32>,
+) needs { std.sys.Clock, std.os.Libc, std.sys.Fs } {
+    if c.terms[i].killed { return end(mut c, i, "killed", code, signal) }
+    if !c.terms[i].info.keep { return end(mut c, i, "server_stop", code, signal) }
+    c.terms[i].losses = 0
+    c.terms[i].revive_at = .Some(std.sys.Clock.now())
+    park(mut c, i, "server_stop", signal)
+    tell(mut c, c.terms[i].id, bc.holder.RELEASE, bc.api.Done { ok: true })
+}
+
+priv fn part_with_holders(mut c: Core) needs { std.sys.Clock } {
+    for h in 0..c.holders.len() { say_bye(mut c.holders[h]) }
+    c.keeper.bye = true
+    c.stop_by = .Some(std.sys.Clock.now() + if any_holder(c) { BYE_NS } else { SWEEP_NS })
+}
+
+/// Lets the holder go when nothing runs any more, or when it takes too long: the holder ends what is left.
+priv fn stop_due(
+    mut c: Core,
+) needs { std.sys.Clock, std.sys.Fs, std.os.Libc } {
+    let .Some(by) = c.stop_by else { return }
+    if c.keeper.bye { return }
+    let late = std.sys.Clock.now() >= by
+    if c.stops.is_empty() {
+        if late { c.told_to_end = true }
+        return
+    }
+    if silent(c) { return part_with_holders(mut c) }
+    if (c.owed.any { o => o.then is .Goodbye }) { return }
+    if !late && (!c.jobs.is_empty() || c.terms.any { t => t.up() }) { return }
+    for i in 0..c.terms.len() { if c.terms[i].up() { stopped(mut c, i, .None, .None) } }
+    if untouched(c) { return part_with_holders(mut c) }
+    c.shelf.dirty = true
+    owe(mut c, Owed { then: .Goodbye })
+    c.owed[c.owed.len() - 1].by = by - STOP_NS + ANSWER_NS
+    c.stop_by = .Some(by - STOP_NS + ANSWER_NS)
+}

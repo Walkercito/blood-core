@@ -1,0 +1,102 @@
+namespace bc.report
+
+const TOKEN: str = "dummy-token-replace-me"
+const TIME: u64 = 1795543200
+const NVIM: str = "pid=74877:time=1795543200:argv=bnZpbQ==,LVM=,L2hvbWUvdXNlci8ubG9jYWwvc3RhdGUvbnZpbS9zZXNzaW9ucy84ZjJjMWQudmlt:mac=9dbb99bfb856749a87563839d7ce9062818d78cf25909db93f309e0cd3b1909b"
+const LAZYGIT: str = "pid=74877:time=1795543200:argv=bGF6eWdpdA==:cwd=L2hvbWUvdXNlci9zcmMvcHJvamVjdA==:mac=35cb909805c380336efd3689a125acc774a9dec8422a1d21492ebec06ca758e1"
+const WRAP: str = "pid=90412:time=1795543200:argv=cmVzdW1lLXdyYXA=,c3No,ZGV2Ym94:mac=e76149d0ba54a83570ffab0583867dacdfa23928ba9d18604f0badea88b62b65"
+const CLEAR: str = "pid=74877:time=1795543200:clear=1:mac=c30603369f98fef581a4098be889175b0c74f0641e49f8b25f4326cb38f97c93"
+
+priv fn at(body: str, now: u64) -> Option<Report> {
+    read(std.bytes.of_str(body).view_of(), TOKEN, now)
+}
+
+/// What a report with the right mac and `rest` asks for.
+priv fn wish(rest: str) -> Option<Wish> {
+    let said = "pid=5:time=${TIME}:${rest}"
+    if at("${said}:mac=${sign(std.bytes.of_str(said).view_of(), TOKEN)}", TIME) is .Some(report) {
+        .Some(report.wish)
+    } else { .None }
+}
+
+test "the published reports are read" {
+    assert at(NVIM, TIME)
+        == .Some(
+            Report {
+                pid: 74877,
+                time: TIME,
+                wish: .Again(
+                    ["nvim", "-S", "/home/user/.local/state/nvim/sessions/8f2c1d.vim"],
+                    .None,
+                ),
+            },
+        )
+    assert at(LAZYGIT, TIME)
+        == .Some(
+            Report {
+                pid: 74877,
+                time: TIME,
+                wish: .Again(["lazygit"], .Some("/home/user/src/project")),
+            },
+        )
+    assert at(WRAP, TIME)
+        == .Some(
+            Report {
+                pid: 90412,
+                time: TIME,
+                wish: .Again(["resume-wrap", "ssh", "devbox"], .None),
+            },
+        )
+    assert at(CLEAR, TIME) == .Some(Report { pid: 74877, time: TIME, wish: .Forget })
+}
+
+test "only a report of now with the right mac counts" {
+    assert at(CLEAR, TIME + 60) is .Some(_) && at(CLEAR, TIME - 60) is .Some(_)
+    assert at(CLEAR, TIME + 61) is .None && at(CLEAR, TIME - 61) is .None
+    assert read(std.bytes.of_str(CLEAR).view_of(), "another", TIME) is .None
+    assert at("${CLEAR[0..CLEAR.len() - 1]}4", TIME) is .None
+    assert at(std.text.replace(CLEAR, "clear=1", "clear=0"), TIME) is .None
+    for short in ["", ":mac=", "clear=1"] { assert at(short, TIME) is .None }
+}
+
+test "a right mac with a bad body takes back what was said" {
+    for bad in [
+        "argv=Yg==:argv=Yg==",
+        "argv=Yg==:clear=1",
+        "argv=Yg==:need=later",
+        "argv=Yg==:Tag=x",
+        "argv=Yg==:unknown=!",
+        "argv=Yg==:need=",
+        "argv=Yg=",
+        "argv=Yh==",
+        "argv=Yg===",
+        "argv=Yg==,wqA=,AA==",
+        "argv=Yg==,f4A=",
+        "argv=Yg==,woA=",
+        "argv=",
+        "argv=Li9h",
+        "argv=LWE=",
+        "argv=Li4=",
+        "argv=Yg==:cwd=cmVs",
+        "argv=Yg==:mac=aa",
+        "argv=Yg==:",
+        "clear=0",
+        "clear=1:pid=5",
+    ] { assert wish(bad) == .Some(.Broken) }
+}
+
+test "what may be left out or added is fine" {
+    assert wish("argv=Yg,LA==,:unused=abc") == .Some(.Again(["b", ",", ""], .None))
+    assert wish("argv=Yg==,wqA=:need=pid,argv,cwd") == .Some(.Again(["b", "\u{a0}"], .None))
+}
+
+test "two pids or a time out of range make a report worth nothing" {
+    assert wish("clear=1:pid=6") is .None
+    assert wish("clear=1:time=99999999999999999999999") is .None
+}
+
+test "a command has at most 64 words" {
+    let most = "argv=Yg==${std.text.repeat(",YQ==", 63)}"
+    assert wish(most) is .Some(.Again(_, _))
+    assert wish("${most},YQ==") == .Some(.Broken)
+}

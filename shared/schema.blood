@@ -1,0 +1,108 @@
+/// Turns the records of the API into JSON Schema while bc is compiled, so what bc says about itself cannot differ
+/// from what it does.
+namespace bc.schema
+
+/// Any JSON value, kept as the text that came.
+@derive(std.Json)
+@std.Json(transparent)
+pub struct Any {
+    @std.Json(raw)
+    text: str,
+}
+
+/// `rename` repeats that of `std.Json`, which a deriver of another trait cannot read.
+/// `flatten` too: the members of that record stand beside the others.
+pub struct Attrs { pub rename: str = "", pub flatten: bool = false }
+
+/// The JSON Schema of a record and, for one that holds params, their OpenRPC list. Docstrings become descriptions.
+@deriver(bc.schema.derive_schema, attrs: bc.schema.Attrs)
+pub trait Described {
+    fn schema() -> str from {}
+    fn params() -> str from {}
+}
+
+@budget(max_steps: 500000)
+pub fn derive_schema(s: std.meta.Schema) -> std.meta.DerivePlan {
+    let info = std.meta.def_info(s, s.target)
+    let .Struct { fields, .. } = info.shape else {
+        return .Refuse { field: "", reason: "only a struct has a schema" }
+    }
+    let props: Vec<str> = []
+    let params: Vec<str> = []
+    let required: Vec<str> = []
+    let within: Vec<str> = []
+    for f in fields {
+        let name = std.meta.attr_str(f.attrs, "rename", f.name) catch {
+            std.meta.Refused { reason, .. } => return .Refuse { field: f.name.clone(), reason },
+        }
+        let kind = kind_of(s, f.ty) catch {
+            std.meta.Refused { reason, .. } => return .Refuse { field: f.name.clone(), reason },
+        }
+        let flat = std.meta.attr_bool(f.attrs, "flatten") catch {
+            std.meta.Refused { reason, .. } => return .Refuse { field: f.name.clone(), reason },
+        }
+        if flat {
+            within.push("{${kind}}")
+            continue
+        }
+        if f.doc.len() > 0 {
+            kind = "${kind}${if kind.is_empty() { "" } else { "," }}\"description\":${text(f.doc)}"
+        }
+        let needed = false
+        match f.default {
+            .Required => if !optional(s, f.ty) {
+                needed = true
+                required.push(text(name))
+            },
+            .Literal { value: .Bool { value } } => { kind = "${kind},\"default\":${value}" },
+            _ => {},
+        }
+        props.push("${text(name)}:{${kind}}")
+        params.push("{\"name\":${text(name)},\"required\":${needed},\"schema\":{${kind}}}")
+    }
+    let out = "{\"type\":\"object\",\"properties\":{${std.text.join(props, ",")}},\"required\":[${std.text.join(required, ",")}]"
+    if !within.is_empty() { out = "${out},\"allOf\":[${std.text.join(within, ",")}]" }
+    if info.doc.len() > 0 { out = "${out},\"description\":${text(info.doc)}" }
+    let b = std.meta.builder(s)
+    let schema = std.meta.str_lit(mut b, "${out}}")
+    let list = std.meta.str_lit(mut b, "[${std.text.join(params, ",")}]")
+    std.meta.emit(
+        b,
+        [
+            std.meta.ImplFn { name: "schema", overflow: .Default, body: schema },
+            std.meta.ImplFn { name: "params", overflow: .Default, body: list },
+        ],
+    )
+}
+
+priv fn text(s: str) -> str { std.json.encode(std.text.trim(s)) }
+
+priv fn optional(s: std.meta.Schema, t: std.meta.Ty) -> bool {
+    std.meta.instance_item(s, t, "std.Option") is .Some(_)
+}
+
+priv fn kind_of(s: std.meta.Schema, t: std.meta.Ty) -> str fails { std.meta.Refused } {
+    if std.meta.instance_item(s, t, "std.Option") is .Some(item) {
+        return "\"anyOf\":[{${kind_of(s, item)?}},{\"type\":\"null\"}]"
+    }
+    if std.meta.instance_item(s, t, "std.Vec") is .Some(item) {
+        return "\"type\":\"array\",\"items\":{${kind_of(s, item)?}}"
+    }
+    match std.meta.ty_node(s, t) {
+        .Bool => "\"type\":\"boolean\"",
+        .Str => "\"type\":\"string\"",
+        .Text { .. } => "\"type\":\"string\"",
+        .Scalar { kind: .F64 } => "\"type\":\"number\"",
+        .Scalar { kind: .I32 | .I64 } => "\"type\":\"integer\"",
+        .Scalar { .. } => "\"type\":\"integer\",\"minimum\":0",
+        .Named { def, args } => {
+            let one = std.meta.def_info(s, def)
+            if one.name == "Any" { return "" }
+            if args.len() == 2 {
+                return "\"type\":\"object\",\"additionalProperties\":{${kind_of(s, args[1])?}}"
+            }
+            "\"$$ref\":\"#/components/schemas/${one.name}\""
+        },
+        _ => fail std.meta.Refused { field: "", reason: "this type has no JSON Schema here" },
+    }
+}

@@ -1,0 +1,90 @@
+namespace bc.quote
+
+/// Text with what a JSON string treats apart, in runs of every length around a block.
+priv fn some(mut rng: std.rand.Rng) -> str {
+    let text = ""
+    for _ in 0..rng.below(40) {
+        match rng.below(5) {
+            0 => std.text.push_scalar(mut text, rng.below(128).to_u32()),
+            1 => text = "${text}${["\"", "\\", "/", "\x7f", "é", "→", "👍", "\u{e0041}"][rng.below(8)]}",
+            _ => text = "${text}${"a word of plain text that is longer than one block of it"[0..rng.below(56)]}",
+        }
+    }
+    text
+}
+
+priv fn quoted(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    push(mut out, text)
+    out.into_str_lossy()
+}
+
+/// `read` gives what `std.json` gives, or nothing; never a text for what `std.json` refuses.
+priv fn same(json: [u8]) -> bool fails { std.json.Bad } {
+    let .Some(found) = read(json, 1) else { return false }
+    assert found.0 == std.json.decode_bytes<str>(json[0..found.1])?
+    true
+}
+
+test "each byte is written and read as std does, at each place of a block" {
+    for b in 0u32..128 {
+        for before in [0u64, 1, 31, 32, 33, 63, 64] {
+            let text = "a".repeat(before)
+            std.text.push_scalar(mut text, b)
+            text = "${text}${"b".repeat(40)}"
+            assert quoted(text) == std.json.encode(text)
+            assert same(std.bytes.of_str(quoted(text)).view_of())?
+        }
+    }
+}
+
+test "random texts are written and read as std does, also across the room"(seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let long = "${"x".repeat(8150 + rng.below(80))}${some(mut rng)}"
+    for text in [some(mut rng), long] {
+        let json = std.json.encode(text)
+        assert quoted(text) == json
+        assert same(std.bytes.of_str(json).view_of())?
+        assert read(std.bytes.of_str(json).view_of(), 1).get()?.0 == text
+    }
+}
+
+test "a cut or changed string is never read as something else than std reads"(seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let json = std.bytes.of_str(std.json.encode(some(mut rng))).view_of().to_vec()
+    assert read(json[0..rng.below(json.len())], 1) is .None || json.len() < 3
+    for _ in 0..8 {
+        json[1 + rng.below(json.len() - 1)] = rng.below(256).to_u8()
+        let _ = same(json)?
+    }
+}
+
+test "what is wrong or rare is left to std" {
+    for json in [
+        "\"",
+        "\"a",
+        "\"a\\",
+        "\"a\\\"",
+        "\"\\u00",
+        "\"\\u0g00\"",
+        "\"\\u00g0\"",
+        "\"\\u000g\"",
+        "\"\\x41\"",
+        "\"\\u0080\"",
+        "\"\\u00c3\\u00a9\"",
+        "\"\\ud83d\\udc4d\"",
+        "\"\\ud83d\"",
+        "\"\\udc4d\"",
+        "\"\n\"",
+        "\"\t\"",
+    ] { assert read(std.bytes.of_str(json).view_of(), 1) is .None }
+    assert read(['"', 0xC3, '"'], 1) is .None
+    assert read(std.bytes.of_str("\"\\/\\u0041\\u001B\"").view_of(), 1).get()?.0 == "/A\x1b"
+}
+
+test "a part of a file is the JSON of std" {
+    for text in ["", "a \"b\"\n\x1b[0m é"] {
+        let part = bc.api.FileText { text: text.clone(), first: 2, last: 3, lines: 9 }
+        assert file(part) == std.json.encode(part)
+    }
+}

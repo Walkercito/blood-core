@@ -1,0 +1,161 @@
+namespace bc.core
+
+const SESSION: str = "session"
+const SESSION_LIMIT_NS: u64 = 1000000000
+
+/// Many programs that start together share one answer.
+const SESSION_FRESH_NS: u64 = 1000000000
+
+/// More than this does not wait for the answer: it starts with what the core knew before.
+const MAX_HELD: u64 = 64
+const MAX_HELD_BYTES: u64 = 16777216
+
+/// The graphical session of the user as systemd knows it. A core often starts before that session, or outlives it, so
+/// its own environment names displays and agents that a new program cannot use.
+struct Desktop {
+    known: std.Map<str, str>,
+    asking: bool = false,
+    answered_at: Option<u64> = .None,
+    held: Vec<Held> = [],
+}
+
+/// A request that starts a program, until the answer is there.
+struct Held { client: u64, request: str, method: str, params: Vec<u8> }
+
+/// Whether `known` is of now. It asks systemd in the background when not; without systemd there is nothing to know.
+priv fn knows_desktop(
+    mut c: Core,
+    now: u64,
+) -> bool needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    let .Some(m) = c.logout.manager else { return true }
+    if c.desktop.asking { return false }
+    let fresh = c.desktop.answered_at is .Some(at) && now < at + SESSION_FRESH_NS
+    if fresh { return true }
+    c.desktop.asking = true
+    c.asks.push(
+        own(
+            SESSION,
+            [
+                m.tool("busctl"),
+                "--user",
+                "--timeout=1",
+                "get-property",
+                "org.freedesktop.systemd1",
+                "/org/freedesktop/systemd1",
+                "org.freedesktop.systemd1.Manager",
+                "Environment",
+            ],
+            SESSION_LIMIT_NS,
+        ),
+    )
+    false
+}
+
+/// Keeps a request back until the core knows the session. `false`: do it now.
+priv fn holds_back(
+    mut c: Core,
+    client: u64,
+    request: str,
+    method: str,
+    p: std.json.Cursor,
+) -> bool needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Clock } fails { std.json.Bad } {
+    if method != "terminal.run" && method != "machine.exec"
+        || knows_desktop(mut c, std.sys.Clock.now()) { return false }
+    let params = p.raw()?.to_vec()
+    let bytes = params.len()
+    for one in c.desktop.held { bytes += one.params.len() }
+    if c.desktop.held.len() >= MAX_HELD || bytes > MAX_HELD_BYTES { return false }
+    c.desktop.held.push(
+        Held { client, request: request.clone(), method: method.clone(), params },
+    )
+    true
+}
+
+/// Takes in the answer. Without one the core goes on with what it knew.
+priv fn hear_desktop(mut c: Core, said: Option<str>) needs { std.sys.Clock } {
+    c.desktop.asking = false
+    c.desktop.answered_at = .Some(std.sys.Clock.now())
+    if said is .Some(text) && manager_variables(text) is .Some(all) {
+        let known = std.Map<str, str>.new()
+        for name in bc.login.DESKTOP {
+            if all.lookup(name) is .Some(v) { known.insert(name.clone(), v.clone()) }
+        }
+        c.desktop.known = known
+    }
+}
+
+/// Reads the answer of busctl, `as 2 "A=1" "B=2"`. `.None` when any part of it is not as it must be.
+priv fn manager_variables(said: str) -> Option<std.Map<str, str>> {
+    let text = std.text.trim(said)
+    let bytes = std.bytes.of_str(text).view_of().to_vec()
+    if !text.starts_with("as ") { return .None }
+    let end = bytes.len()
+    let at: u64 = 3
+    while at < end && bytes[at] != ' ' { at += 1 }
+    let count = std.num.parse_u64(text[3..at]) catch {
+        std.Malformed { .. } => { return .None },
+        std.Overflow { .. } => { return .None },
+    }
+    let all = std.Map<str, str>.new()
+    let seen: u64 = 0
+    while at < end {
+        if bytes[at] != ' ' { return .None }
+        while bytes[at] == ' ' { at += 1 }
+        let .Some((value, next)) = quoted(bytes, at) else { return .None }
+        at = next
+        seen += 1
+        let pair = std.text.split_once(value, "=") catch { std.NotFound { .. } => { continue } }
+        all.insert(pair.before.clone(), pair.after.clone())
+    }
+    if seen == count { .Some(all) } else { .None }
+}
+
+/// The text between the quotes that begin at `from`, and where the rest begins.
+priv fn quoted(bytes: Vec<u8>, from: u64) -> Option<(str, u64)> {
+    if bytes[from] != '"' { return .None }
+    let value: Vec<u8> = []
+    let at = from + 1
+    while at < bytes.len() {
+        let b = bytes[at]
+        at += 1
+        if b == '"' {
+            let text = std.text.from_utf8(value) catch { std.Malformed { .. } => { return .None } }
+            return .Some((text, at))
+        }
+        if b < ' ' { return .None }
+        if b == '\\' {
+            let .Some((plain, next)) = unescaped(bytes, at) else { return .None }
+            b = plain
+            at = next
+        }
+        value.push(b)
+    }
+    .None
+}
+
+/// The byte that the escape at `at`, behind its backslash, stands for.
+priv fn unescaped(bytes: Vec<u8>, at: u64) -> Option<(u8, u64)> {
+    if at >= bytes.len() { return .None }
+    for (name, b) in ESCAPES { if bytes[at] == name { return .Some((b, at + 1)) } }
+    if at + 3 > bytes.len() { return .None }
+    let value: u64 = 0
+    for one in bytes[at..at + 3] {
+        if one < '0' || one > '7' { return .None }
+        value = value * 8 + (one - '0').to_u64()
+    }
+    if value == 0 || value > 255 { return .None }
+    .Some((value.to_u8(), at + 3))
+}
+
+const ESCAPES: Vec<(u8, u8)> = [
+    ('a', 7),
+    ('b', 8),
+    ('t', 9),
+    ('n', 10),
+    ('v', 11),
+    ('f', 12),
+    ('r', 13),
+    ('"', '"'),
+    ('\'', '\''),
+    ('\\', '\\'),
+]

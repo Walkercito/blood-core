@@ -1,0 +1,52 @@
+namespace bc.launch
+
+const PROGRAM: str = "/a b/bc"
+const FILE: str = "/s/resume-1-x.json"
+
+priv fn words(shell: Vec<str>, first: bool) -> str {
+    std.text.join(command(shell, PROGRAM, FILE, first) ?? ["none"], "|")
+}
+
+test "a shell that is known reads its startup files, then the program starts, then the shell goes on" {
+    assert words(["/bin/zsh"], false)
+        == "/bin/zsh|-ic|\"$$1\" __resume \"$$2\"; exec \"$$0\" -i|/bin/zsh|${PROGRAM}|${FILE}"
+    assert words(["/bin/bash", "-l"], false)
+        == "/bin/bash|-lic|\"$$1\" __resume \"$$2\"; exec \"$$0\" -li|/bin/bash|${PROGRAM}|${FILE}"
+    assert words(["dash", "-i"], true)
+        == "dash|-ic|exec \"$$1\" __resume \"$$2\" --first|dash|${PROGRAM}|${FILE}"
+    assert words(["fish", "--login"], false)
+        == "fish|-lic|\"$$argv[1]\" __resume \"$$argv[2]\"; exec \"$$argv[3]\" -li|${PROGRAM}|${FILE}|fish"
+    assert words(["fish"], true)
+        == "fish|-ic|exec \"$$argv[1]\" __resume \"$$argv[2]\" --first|${PROGRAM}|${FILE}|fish"
+}
+
+test "any other program is kept whole, and a shell with its own script is left alone" {
+    assert words(["my prog", "-c", "$$(x)"], false)
+        == "/bin/sh|-c|\"$$1\" __resume \"$$2\"; shift 2; exec \"$$@\"|sh|${PROGRAM}|${FILE}|my prog|-c|$$(x)"
+    assert words(["my prog", "y"], true)
+        == "/bin/sh|-c|exec \"$$1\" __resume \"$$2\" --first|sh|${PROGRAM}|${FILE}"
+    assert words(["bash", "-c", "x"], false) == "none"
+}
+
+test "only the name of a launch file is one" {
+    let key = "0123456789abcdef".repeat(2)
+    assert is_name("resume-7-${key}.json")
+    for bad in [
+        "resume-7-${key}.claim",
+        "resume--${key}.json",
+        "resume-x-${key}.json",
+        "resume-7-${key}0.json",
+        "resume-7-${key}",
+        "resume-7-1-${key}.json",
+        "state.json",
+        "",
+    ] { assert !is_name(bad) }
+    assert shown("/x/resume-7-${key}.json") == HIDDEN
+    assert shown("/x/state.json") == "/x/state.json"
+}
+
+test "the name of a path is never empty" {
+    assert file_name("/usr/bin/csh") == "csh"
+    assert file_name("cat") == "cat"
+    assert file_name("/") == "/"
+}

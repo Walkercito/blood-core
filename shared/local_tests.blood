@@ -1,0 +1,66 @@
+namespace bc.local
+
+const SECRET: str = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+
+/// How `connect` refuses the file at `path`, or nothing when it does not.
+priv fn refused(
+    path: str,
+) -> Option<
+    std.sys.IoKind,
+> needs { std.sys.Net, std.sys.Fs, std.sys.Unix, std.sys.Clock, bc.native.Quic, std.os.Libc } {
+    try {
+        std.sys.Net.close_quiet(connect(path)?)
+        Option.None
+    } catch { std.sys.IoError { kind, .. } => .Some(kind) }
+}
+
+test "only a private file that is whole says where to connect" {
+    provide { std.sys.Host, bc.native.Quic, std.os.Libc } {
+        let dir = std.test.TempDir.with_prefix("bc")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = "${dir.path()}/core.sock"
+        let door = by_tcp(path)?
+        defer Door.close(move door)
+        std.sys.Net.close_quiet(
+            std.sys.Net.connect(
+                std.sys.SocketAddr.localhost(read(path, std.sys.Fs.lstat(path)?)?.0),
+                .None,
+            )?,
+        )
+
+        let link = "${dir.path()}/link"
+        std.sys.Fs.symlink(path, link)?
+        assert refused(link) is .Some(_)
+
+        for text in [
+            "",
+            "hc-tcp1 ",
+            "hc-tcp1 80",
+            "hc-tcp1 80 ${SECRET}00",
+            "hc-tcp1 65616 ${SECRET}",
+            "hc-tcp1 80 ${std.text.replace(SECRET, "0", "g")}",
+            "hc-tcp2 80 ${SECRET}",
+        ] {
+            bc.session.replace_private(path, std.bytes.of_str(text).view_of(), .None)?
+            assert refused(path) == .Some(.Invalid)
+        }
+    }
+}
+
+test "who does not know the secret gets no proof to pass on" {
+    provide { std.sys.Host, bc.native.Quic, std.os.Libc } {
+        let (a, b) = std.sys.Unix.pair()?
+        defer std.sys.Net.close_quiet(move a)
+        defer std.sys.Net.close_quiet(move b)
+        std.sys.Net.send(b, [0u8; 48])?
+        let why: Option<std.sys.IoKind> = try {
+            greet(a, [7u8; 32], "x")?
+            .None
+        } catch { std.sys.IoError { kind, .. } => .Some(kind) }
+        assert why == .Some(.Denied)
+        std.sys.Net.shutdown_write(a)?
+        let heard = std.bytes.Bytes.new()
+        while std.sys.Net.recv_upto(b, mut heard, 100)? > 0 {}
+        assert heard.len() == HELLO
+    }
+}

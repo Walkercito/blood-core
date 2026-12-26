@@ -1,0 +1,143 @@
+namespace bc.core
+
+const MAX_KEYS: u64 = 256
+const NAMES: Vec<(str, vt.Key)> = [
+    ("enter", .Enter),
+    ("return", .Enter),
+    ("esc", .Escape),
+    ("escape", .Escape),
+    ("tab", .Tab),
+    ("space", .Char(32)),
+    ("backspace", .Backspace),
+    ("insert", .Insert),
+    ("delete", .Delete),
+    ("del", .Delete),
+    ("left", .Left),
+    ("right", .Right),
+    ("up", .Up),
+    ("down", .Down),
+    ("home", .Home),
+    ("end", .End),
+    ("pageup", .PageUp),
+    ("pagedown", .PageDown),
+]
+const LAST_F: u8 = 35
+const INTERRUPT_NS: u64 = 10000 * MS
+
+/// How often an interrupt looks whether the shell has its terminal back. A shell can do that in silence.
+const JOB_NS: u64 = 50 * MS
+
+/// Presses named keys, in the encoding that the program asked for, once nobody is typing. They may be meant
+/// for a draft, so it does not wait for the end of that.
+priv fn keys(mut c: Core, client: u64, request: str, a: bc.ask.Keys) fails { bc.api.Refusal } {
+    let i = named(c, a.terminal)?
+    let names = a.keys
+    if names.is_empty() || names.len() > MAX_KEYS {
+        fail bc.api.refuse("invalid_params", "press 1 to ${MAX_KEYS} keys")
+    }
+    let steps = presses(names)?
+    check_up(c, i)?
+    for name in names {
+        if key_named(name) is .Some(key) && c.terms[i].encode(.Keys([key])).is_empty() {
+            fail bc.api.refuse("invalid_params", "a terminal cannot send ${bc.api.clip(name, 40)}")
+        }
+    }
+    let by = author(c, client, true)
+    check_room(c, i, weight_of_all(steps), by)?
+    let ticket = type_in(
+        mut c,
+        i,
+        move steps,
+        .Some(Hold { whole: false, force: true, only_if: .None }),
+        by,
+    )
+    c.waits.push(Wait.new(client, request, c.terms[i].id, .Keyed(ticket), .None))
+}
+
+/// Presses the key that stops the program's work, and watches what comes of it.
+priv fn interrupt(
+    mut c: Core,
+    client: u64,
+    request: str,
+    a: bc.ask.Interrupt,
+) needs { std.sys.Clock, std.sys.Fs } fails { bc.api.Refusal } {
+    let i = named(c, a.terminal)?
+    let deadline = timeout(a.timeout)? ?? std.sys.Clock.now() + INTERRUPT_NS
+    check_up(c, i)?
+    let reports = c.terms[i].info.reported
+    let steps = presses(std.text.split_whitespace(stop_keys(c.terms[i].info, reports)))?
+    let by = author(c, client, true)
+    check_room(c, i, weight_of_all(steps), by)?
+    let job = !reports && has_job(c.terms[i])
+    let _ = type_in(mut c, i, move steps, .None, by)
+    c.waits.push(
+        Wait.new(client, request, c.terms[i].id, .Stopped(reports, job), .Some(deadline)),
+    )
+}
+
+/// A program that reports what it does is taken for an agent, where Escape stops the turn and Ctrl+C may quit.
+priv fn stop_keys(info: bc.api.Terminal, reports: bool) -> str {
+    info.stop.clone() ?? if reports { "esc" } else { "ctrl+c" }
+}
+
+priv fn check_up(c: Core, i: u64) fails { bc.api.Refusal } {
+    if !c.terms[i].live() {
+        fail bc.api.refuse("finished", "${c.terms[i].info.address} has finished")
+    }
+    if !c.terms[i].up() || c.terms[i].info.reason is .Some(_) {
+        fail bc.api.advise(
+            "unavailable",
+            "${c.terms[i].info.address} is lost, waiting for its new shell",
+            "retry after the restarted event",
+        )
+    }
+}
+
+/// There is a pause after each step, and so after each Escape.
+priv fn presses(names: [str]) -> Vec<Input> fails { bc.api.Refusal } {
+    let steps: Vec<Input> = []
+    let now: Vec<vt.KeyEvent> = []
+    for name in names {
+        let Some(event) = key_named(name) else {
+            fail bc.api.refuse("invalid_params", "no key ${bc.api.clip(name, 40)}")
+        }
+        let pause = event.key == .Escape
+        now.push(event)
+        if pause { steps.push(.Keys(std.mem.replace(mut now, []))) }
+    }
+    if !now.is_empty() { steps.push(.Keys(now)) }
+    steps
+}
+
+/// `ctrl+alt+x`: any modifiers, then a name in any case or one character.
+fn key_named(name: str) -> Option<vt.KeyEvent> {
+    let mods = vt.KeyMods {}
+    let rest = name.clone()
+    loop {
+        let pair = std.text.split_once(rest, "+") catch { std.NotFound { .. } => break }
+        if pair.after.is_empty() || pair.before.is_empty() { break }
+        match std.text.lower(pair.before) {
+            "ctrl" | "control" => mods.ctrl = true,
+            "alt" | "meta" | "option" => mods.alt = true,
+            "shift" => mods.shift = true,
+            "super" | "cmd" => mods.super_key = true,
+            _ => return .None,
+        }
+        rest = pair.after.clone()
+    }
+    let low = std.text.lower(rest)
+    for (word, key) in NAMES { if word == low { return .Some(vt.KeyEvent { key, mods }) } }
+    for n in 1..=LAST_F { if "f$n" == low { return .Some(vt.KeyEvent { key: .F(n), mods }) } }
+    if rest.is_empty() || std.text.char_count(rest) != 1 { return .None }
+    let scalar = std.text.decode_char(rest, 0).c
+    if scalar < 32 || scalar == 127 { return .None }
+    .Some(
+        vt.KeyEvent {
+            key: .Char(scalar),
+            mods,
+            text: if mods.ctrl || mods.alt || mods.super_key { "" } else if mods.shift {
+                std.text.upper(rest)
+            } else { rest },
+        },
+    )
+}

@@ -1,0 +1,129 @@
+namespace bc.install
+
+const PROBE_NS: u64 = 30000000000
+
+/// Long enough for a slow link: the program has a few megabytes.
+const COPY_NS: u64 = 600000000000
+const MAX_SAID: u64 = 65536
+const MAX_SYSTEM: u64 = 100
+
+/// A login shell over there can print anything first, so success is a word of our own and not an exit code.
+const READY: str = "bc-is-ready"
+
+/// Copies this program to the machine at the end of `r`, and restarts its core there when one runs. The copy
+/// has to have the right size and to run before it takes the place of the old one.
+pub fn copy(
+    r: bc.reach.Route,
+    dir: str,
+) needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { std.sys.IoError, bc.api.Refusal } {
+    let me = std.sys.Process.self_path()?
+    let here = system(run(["uname", "-sm"], "/dev/null", PROBE_NS)?)
+    let there = system(over(r, dir, "uname -sm", "/dev/null", PROBE_NS)?)
+    if here != there {
+        fail bc.api.advise(
+            "install_failed",
+            "this bc is for ${here} and the machine is ${there}; nothing was changed there",
+            "run there: ${bc.api.INSTALL}",
+        )
+    }
+    let size = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(me))?.len
+    let put = over(r, dir, placed(size), me, COPY_NS)?
+    if !std.text.contains(put.out, READY) {
+        fail bc.api.advise(
+            "install_failed",
+            "${reason(put)}; nothing was changed there",
+            "check the space and the rights of ~/.local/bin there",
+        )
+    }
+    let started = over(r, dir, restarted(r.session), "/dev/null", PROBE_NS)?
+    if !std.text.contains(started.out, READY) {
+        fail bc.api.advise(
+            "install_failed",
+            "bc was copied, but its core did not restart: ${reason(started)}",
+            "run there: bc server restart",
+        )
+    }
+}
+
+struct Said { out: str, err: str }
+
+/// A shell line without `'`, because the login shell over there can be any shell. Its errors go to stdout:
+/// a line that says nothing there did not reach the machine.
+priv fn placed(size: u64) -> str {
+    let folder = std.text.strip_suffix(bc.reach.PLACE, "/bc") ?? ""
+    let mark = "${bc.reach.MARK}${bc.api.VERSION}"
+    let mine = "[ ! -e \"$$d/bc\" ] || case \"$$(\"$$d/bc\" --version </dev/null 2>/dev/null)\" in \"${bc.reach.MARK}\"*) ;; *) echo \"another program is at $$d/bc, or a bc that does not run; move it away first\"; exit 1;; esac"
+    let checked = "[ \"$$(wc -c <\"$$t\")\" -eq ${size} ] && chmod 755 \"$$t\" && [ \"$$(\"$$t\" --version </dev/null)\" = \"${mark}\" ]"
+    let tidy = "for o in \"$$d\"/${COPY}*; do p=\"$${o##*/${COPY}}\"; p=\"$${p%.old}\"; case \"$$p\" in \"\"|*[!0-9]*) ;; *) [ -d \"/proc/$$p\" ] || rm -f \"$$o\";; esac; done"
+    "sh -c 'exec 2>&1; d=\"$$HOME/${folder}\"; t=\"$$d/${COPY}$$$$\"; ${mine}; ${tidy}; mkdir -p \"$$d\" && head -c ${size} >\"$$t\" && ${checked} && mv -f \"$$t\" \"$$d/bc\" && echo ${READY} && exit 0; rm -f \"$$t\"; echo \"the copy did not arrive whole or does not run there\"; exit 1'"
+}
+
+priv fn restarted(session: str) -> str {
+    let set = if session.is_empty() { "" } else { "BC_SESSION=${session}; export BC_SESSION; " }
+    "sh -c 'exec 2>&1; ${set}p=\"$$HOME/${bc.reach.PLACE}\"; if \"$$p\" server status >/dev/null 2>&1; then \"$$p\" server restart >/dev/null || exit 1; fi; echo ${READY}'"
+}
+
+priv fn over(
+    r: bc.reach.Route,
+    dir: str,
+    line: str,
+    input: str,
+    limit_ns: u64,
+) -> Said needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError, bc.api.Refusal } {
+    let said = run(r.command(line, dir), input, limit_ns)?
+    if said.out.is_empty() { fail bc.reach.explain(r, said.err) }
+    said
+}
+
+priv fn run(
+    argv: Vec<str>,
+    input: str,
+    limit_ns: u64,
+) -> Said needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError, bc.api.Refusal } {
+    let args: Vec<str> = ["-c", "f=$$1; shift; exec \"$$@\" <\"$$f\"", "sh", input.clone()]
+    for a in argv { args.push(a.clone()) }
+    let done = std.sys.run_bytes(
+        std.sys.Command {
+            program: "/bin/sh",
+            args,
+            cwd: "/",
+            env: .Some(bc.reach.surroundings()),
+            stdout: .Capture,
+            stderr: .Capture,
+            timeout_ns: limit_ns,
+        },
+        MAX_SAID,
+    )?
+    if done.timed_out {
+        fail bc.api.refuse(
+            "unreachable",
+            "the machine didn't answer within ${limit_ns / 1000000000} s",
+        )
+    }
+    Said { out: std.text.from_utf8_lossy(done.stdout), err: std.text.from_utf8_lossy(done.stderr) }
+}
+
+/// For what may fail without harm.
+pub fn quietly(argv: Vec<str>) needs { std.sys.Process, std.sys.Env } {
+    let _ = run(argv, "/dev/null", PROBE_NS) catch {
+        std.sys.IoError { .. } => { return },
+        bc.api.Refusal { .. } => { return },
+    }
+}
+
+/// The last line that has words: what a login shell prints comes before it.
+priv fn last(text: str) -> str {
+    let found = ""
+    for line in std.text.split(text, "\n") {
+        let words = std.text.trim(bc.api.clean(line))
+        if !words.is_empty() { found = bc.api.clip(words, MAX_SYSTEM * 3) }
+    }
+    found
+}
+
+priv fn system(said: Said) -> str { bc.api.clip(last(said.out), MAX_SYSTEM) }
+
+priv fn reason(said: Said) -> str {
+    let why = last(said.out)
+    if why.is_empty() { "the copy failed" } else { why }
+}

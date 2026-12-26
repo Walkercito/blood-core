@@ -1,0 +1,65 @@
+namespace bc.login
+
+test "variables come from between the marks, whatever a profile prints" {
+    let env = variables(
+        "motd\0x=1\n${BEGIN}A=1\0B=two\nlines=yes\0=C:=x\0EMPTY=\0${END}bye",
+    ) catch {
+        Unusable { .. } => std.Map<str, str>.new(),
+    }
+    assert env.len() == 3
+    assert env.lookup("A") == .Some("1") && env.lookup("B") == .Some("two\nlines=yes")
+    assert env.lookup("EMPTY") == .Some("")
+}
+
+test "half an answer is none" {
+    for text in ["", "motd", "${BEGIN}A=1\0", "A=1\0${END}"] {
+        let got = try { variables(text)?.len() } catch { Unusable { .. } => 99 }
+        assert got == 99
+    }
+}
+
+priv fn map(pairs: Vec<(str, str)>) -> std.Map<str, str> {
+    let all = std.Map<str, str>.new()
+    for (k, v) in pairs { all.insert(k.clone(), v.clone()) }
+    all
+}
+
+test "a login says how programs run, the caller where the core lives" {
+    let login = map(
+        [
+            ("PATH", "/own::/bin"),
+            ("HOME", "/other"),
+            ("BC_SESSION", "x"),
+            ("SSH_TTY", "t"),
+            ("OSC7577_TOKEN", "t"),
+            ("BC_LOGIN", "b"),
+            ("A", "1"),
+        ],
+    )
+    let env = merged(login, map([("HOME", "/me"), ("SSH_TTY", "t")]), "/bin:/late::/own")
+    assert env.lookup("PATH") == .Some("/own:/bin:/late") && env.lookup("HOME") == .Some("/me")
+    assert env.lookup("A") == .Some("1") && env.len() == 3
+}
+
+test "a login without a path has that of the system" {
+    let env = merged(map([("PATH", "")]), map([]), "/late")
+    assert env.lookup("PATH") == .Some("${SYSTEM_PATH}:/late")
+}
+
+test "each shell runs as at a login" {
+    assert login_words("/bc", "/usr/bin/fish") == ["/usr/bin/fish", "-l", "-c", SCRIPT]
+    assert login_words("/bc", "/bin/tcsh") == ["/bc", HELPER, "/bin/tcsh"]
+}
+
+test "a variable that is not UTF-8 is named and never shown" {
+    let text = "motd\0=no\0${BEGIN}A=1\0=ODD\0=B\0${END}=no\0"
+    assert unreadable_in(text) == ["ODD", "B"]
+    let odd = std.sys.EnvMap.empty().set_bytes(
+        std.bytes.of_str("ODD").view_of(),
+        [115u8, 101, 99, 255],
+    )?
+    provide { std.sys.Env.Fixed(odd) } {
+        assert bc.variables.unreadable() == ["ODD"]
+        assert !bc.variables.left_out(bc.variables.unreadable()).contains("sec")
+    }
+}

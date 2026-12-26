@@ -1,0 +1,190 @@
+/// Two and three spaces that are linked.
+namespace bc.net
+
+/// Brings a new member into the space of `admin`.
+fn World.add_member(
+    mut w: World,
+    admin: u64,
+    name: str,
+) -> u64 needs { std.sys.Host, bc.native.Quic } fails { bc.space.Refusal, Lost } {
+    let i = w.join(w.invite(admin)?, name)?
+    if !w.until(10, |w| w.told(i, "ready") && w.up(admin, i)) {
+        fail Lost { at: "$name: ${w.heard(i)} / ${w.heard(admin)}" }
+    }
+    i
+}
+
+fn World.card(
+    w: World,
+    i: u64,
+) -> str needs { std.sys.Host, bc.native.Quic } fails { bc.space.Refusal } {
+    w.cores[i].node[0].card()?.text()
+}
+
+fn World.link(
+    mut w: World,
+    from: u64,
+    to: u64,
+    gets: bc.space.Level,
+) needs { std.sys.Host, bc.native.Quic } fails { bc.space.Refusal } {
+    w.cores[from].node[0].link_with(w.card(to)?, gets, w.now)?
+}
+
+/// Calls `to` from `from` and says what `from` may do there, or why it does not come through.
+fn World.call(mut w: World, from: u64, to: u64) -> str needs { std.sys.Host, bc.native.Quic } {
+    let key = w.cores[to].node[0].me
+    let me = w.cores[from].node[0].me
+    w.cores[from].news = []
+    let _ = w.cores[from].node[0].reach(key, w.now) catch {
+        bc.space.Refusal { code, .. } => return code,
+    }
+    let _ = w.until(20, |w| w.up(from, to) || w.cores[from].news.any(|n| n is .Unreachable { .. }))
+    for n in w.cores[from].news { if n is .Unreachable { why, .. } { return why.clone() } }
+    let there = w.cores[to].node[0]
+    for p in there.peers {
+        if p.key == me { if there.caller(p.id) is .Some(c) { return c.level.word() } }
+    }
+    "nothing"
+}
+
+priv struct Pair { a: u64, b: u64, x: u64, y: u64 }
+
+/// `work` with a and b, `home` with x and y; both link the other.
+fn World.pair(
+    mut w: World,
+) -> Pair needs { std.sys.Host, bc.native.Quic } fails { bc.space.Refusal, Lost } {
+    let a = w.found("work", "a")?
+    let b = w.add_member(a, "b")?
+    let x = w.found("home", "x")?
+    let y = w.add_member(x, "y")?
+    w.link(a, x, .Talk)?
+    w.link(x, a, .See)?
+    let met = w.until(
+        60,
+        |w| w.up(a, x) && w.cores[b].node[0].spaces().len() == 2
+            && w.cores[y].node[0].spaces().len() == 2,
+    )
+    if !met { fail Lost { at: "${w.heard(a)} / ${w.heard(x)}" } }
+    w.pass(1)
+    Pair { a, b, x, y }
+}
+
+test "a link needs both spaces and then every member reaches every member" {
+    provide { std.sys.Host, bc.native.Quic } {
+        let w = World.new()?
+        defer w.close()
+        let a = w.found("work", "a")?
+        let b = w.add_member(a, "b")?
+        let x = w.found("home", "x")?
+        let y = w.add_member(x, "y")?
+        w.link(a, x, .Talk)?
+        w.pass(40)
+        assert w.cores[a].node[0].spaces().len() == 1 && !w.up(a, x)
+        assert w.call(b, x) == "no_member" && w.call(x, a) == "no_member"
+        w.link(x, a, .See)?
+        assert w.until(
+            60,
+            |w| w.cores[b].node[0].spaces().len() == 2 && w.cores[y].node[0].spaces().len() == 2,
+        )
+        w.pass(1)
+        assert w.call(b, y) == "see" && w.call(y, a) == "talk"
+        assert w.names(a) == "a b" && w.names(x) == "x y"
+    }
+}
+
+test "the end of a link holds at once and on both sides, and it can come back" {
+    provide { std.sys.Host, bc.native.Quic } {
+        let w = World.new()?
+        defer w.close()
+        let p = w.pair()?
+        assert w.call(p.b, p.y) == "see"
+        w.act(p.a, .Unlink { space: w.space(p.x) })?
+        assert !w.one_way(p.a, p.x)
+        w.pass(1)
+        assert !w.up(p.b, p.y) && w.up(p.a, p.b) && w.up(p.x, p.y)
+        w.pass(60)
+        assert !w.one_way(p.a, p.x) && !w.one_way(p.b, p.y) && !w.one_way(p.b, p.x)
+        assert w.call(p.b, p.y) == "no_member" && w.call(p.y, p.b) == "not_linked"
+        w.link(p.a, p.x, .Full)?
+        assert w.until(60, |w| w.up(p.a, p.x))
+        w.pass(1)
+        assert w.call(p.y, p.b) == "full" && w.call(p.b, p.y) == "see"
+    }
+}
+
+test "a link is not passed on" {
+    provide { std.sys.Host, bc.native.Quic } {
+        let w = World.new()?
+        defer w.close()
+        let p = w.pair()?
+        let c = w.found("shop", "c")?
+        w.link(c, p.x, .Full)?
+        w.link(p.x, c, .Full)?
+        assert w.until(60, |w| w.up(c, p.x))
+        w.pass(40)
+        assert w.call(c, p.a) == "no_member" && w.call(p.a, c) == "no_member"
+        assert w.cores[p.a].node[0].spaces().len() == 2 && w.cores[c].node[0].spaces().len() == 2
+        assert w.provoke(w.cores[c].node[0].seed, p.a, hello(w.space(c), false).view_of())?
+            == "not_linked"
+        assert w.provoke(w.cores[c].node[0].seed, p.a, hello(w.space(p.x), false).view_of())? == ""
+    }
+}
+
+test "whoever a linked space revokes is out here too, and narrower rights hold here" {
+    provide { std.sys.Host, bc.native.Quic } {
+        let w = World.new()?
+        defer w.close()
+        let p = w.pair()?
+        assert w.call(p.y, p.b) == "talk"
+        let y = w.cores[p.y].node[0].me
+        w.act(p.x, .Rights { key: y, rights: bc.space.Rights { gets: .See, gives: .Full } })?
+        w.pass(1)
+        assert w.call(p.y, p.b) == "see"
+        w.act(p.x, .Revoke { key: y })?
+        w.pass(1)
+        assert !w.one_way(p.b, p.y)
+        let back = hello(w.space(p.x), false)
+        push_frame(mut back, .Done { space: w.space(p.x) })
+        assert w.provoke(w.cores[p.y].node[0].seed, p.b, back.view_of())? == "key_revoked"
+    }
+}
+
+test "an admin of a linked space cannot harm this one" {
+    provide { std.sys.Host, bc.native.Quic } {
+        let w = World.new()?
+        defer w.close()
+        let p = w.pair()?
+        let b = w.cores[p.b].node[0].me
+        w.act(p.x, .Add { key: b, name: "z", rights: bc.space.FULL, until: bc.space.NEVER })?
+        w.act(p.x, .Revoke { key: b })?
+        w.pass(1)
+        assert w.up(p.a, p.b)
+        w.stop(p.b)?
+        w.pass(2)
+        w.start(p.b)?
+        assert w.until(60, |w| w.up(p.a, p.b))
+        assert w.names(p.a) == "a b" && w.call(p.b, p.y) == "key_revoked"
+    }
+}
+
+test "a link that waits for the other side survives a restart" {
+    provide { std.sys.Host, bc.native.Quic } {
+        let w = World.new()?
+        defer w.close()
+        let a = w.found("work", "a")?
+        let x = w.found("home", "x")?
+        w.link(a, x, .See)?
+        w.pass(2)
+        w.crash(a)?
+        w.start(a)?
+        w.act(x, .Link { space: w.space(a), gets: .See, mark: w.cores[a].node[0].card()?.mark })?
+        assert w.until(60, |w| w.up(a, x))
+        assert w.call(x, a) == "see"
+        let invite = w.invite(x)?
+        let code = ""
+        w.cores[a].node[0].link_with(invite, .Full, w.now) catch {
+            bc.space.Refusal { code: c, .. } => { code = c },
+        }
+        assert code == "not_a_space_card"
+    }
+}

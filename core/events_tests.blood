@@ -1,0 +1,92 @@
+namespace bc.core
+
+test "a subscriber that is behind keeps the rest of a line it has begun to read, and no more" {
+    let labels = std.Map<str, str>.new()
+    let s = Sub {
+        pipe: Pipe.new(1, 1),
+        filter: Filter { term: .None, parent: .None, labels, docs: [] },
+        beat_at: 0,
+        missed: false,
+    }
+    s.pipe.add(b"first\nsecond\nthird\n")
+    s.pipe.sent = 9
+    s.skip()
+    assert std.text.from_utf8_lossy(s.pipe.out.view_of()) == "ond\n"
+    s.pipe.drop()
+    s.pipe.add(b"first\nsecond\n")
+    s.pipe.sent = 6
+    s.skip()
+    assert s.pipe.left() == 0 && s.missed
+    s.pipe.drop()
+    s.pipe.add(b"first\n")
+    s.pipe.sent = 4
+    s.pipe.add(b"second\n")
+    s.skip()
+    assert std.text.from_utf8_lossy(s.pipe.out.view_of()) == "t\n"
+}
+
+test "a text is found across reads, and only in what came after the wait began" {
+    let s = Search.new("ready")
+    for part in ["rea", "dead re", "a"] {
+        assert !s.hear(std.bytes.of_str(part).view_of())
+    }
+    assert s.hear(std.bytes.of_str("dy!").view_of())
+}
+
+test "a text that repeats itself is found wherever a piece of the output ends" {
+    for text in ["aab", "abab", "aabaaab", "aaaa"] {
+        let output = std.bytes.of_str("abaabaabaaabababaaaa")
+        let first = std.bytes.find(
+            output.view_of(),
+            0,
+            output.len(),
+            std.bytes.of_str(text).view_of(),
+        )
+        for size in 1..=output.len() {
+            let s = Search.new(text)
+            let seen: u64 = 0
+            while !s.hear(output.view_range(seen, std.num.min(seen + size, output.len()))) {
+                seen += size
+            }
+            assert seen <= first + text.len() - 1 && first + text.len() <= seen + size
+        }
+    }
+}
+
+test "news of a document goes to who named it or asked for everything" {
+    let all = Filter { term: .None, parent: .None, labels: std.Map<str, str>.new(), docs: [] }
+    let some = Filter {
+        term: .None,
+        parent: .None,
+        labels: std.Map<str, str>.new(),
+        docs: ["plan", "team-*"],
+    }
+    let one = Filter { term: .Some("t1"), parent: .None, labels: std.Map<str, str>.new(), docs: [] }
+    assert all.wants_doc("plan") && !one.wants_doc("plan")
+    assert some.wants_doc("plan") && some.wants_doc("team-a") && !some.wants_doc("plan-b")
+}
+
+test "who follows one machine hears of that one alone" {
+    let far = Filter {
+        on: .Some("box"),
+        term: .None,
+        parent: .None,
+        labels: std.Map<str, str>.new(),
+        docs: [],
+    }
+    let here = far.clone()
+    here.on = .Some("")
+    assert far.wants_machine("box") && !far.wants_machine("bo") && !far.wants_machine("")
+    assert here.wants_machine("") && !here.wants_machine("box")
+    assert !far.wants_network() && here.wants_network()
+    assert machine_of("box/far/t3") == "box" && machine_of("t3") == ""
+    assert on_machine(.Some("box"), "t3") == "box/t3"
+        && on_machine(.Some("box"), "box/t3") == "box/t3"
+    assert on_machine(.Some("box"), "far/t3") == "box/far/t3" && on_machine(.Some(""), "t3") == "t3"
+}
+
+test "the record goes with every kind of news, also with a foreground that is gone" {
+    assert with_record("null", "{\"a\":1}") == "{\"record\":{\"a\":1}}"
+    assert with_record("{}", "{\"a\":1}") == "{\"record\":{\"a\":1}}"
+    assert with_record("{\"keep\":true}", "{\"a\":1}") == "{\"keep\":true,\"record\":{\"a\":1}}"
+}

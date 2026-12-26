@@ -1,0 +1,44 @@
+namespace bc.notes
+
+/// What a person has to know about a text that is not complete, or `.None`. `why` can come from another
+/// machine, so a word that is not known here is not printed.
+pub fn of(complete: bool, why: str) -> Option<str> {
+    if complete { return .None }
+    let said = match why {
+        "working" => "only its screen: it is working; read again once it stops for its history",
+        "blocked" | "error" => "only its screen: it is $why; history is not scrolled in this state",
+        "gap" => "incomplete: it scrolled past blank rows (like a picture); rows there may be missing",
+        "unaligned" => "incomplete: it lost its place scrolling up; older output is missing",
+        "unmoved" => "incomplete: it did not scroll; there may be older output",
+        "timeout" => "incomplete: it scrolls too slowly; older output is missing",
+        _ => "incomplete: older output may be missing",
+    }
+    .Some("[bc] $said")
+}
+
+/// The output of a run, and what a reader has to know that the output does not say.
+pub fn ran(r: bc.api.Finished) -> str {
+    let text = std.text.trim_end(r.output)
+    let said = ended(r)
+    if said.is_empty() { return text.clone() }
+    if text.is_empty() { "[bc] $said" } else { "$text\n[bc] $said" }
+}
+
+priv fn ended(r: bc.api.Finished) -> str {
+    let t = r.terminal.address
+    if !r.terminal.live() {
+        if r.terminal.exit_code is .Some(c) {
+            return if c == 0 { "" } else { "$t exited (exit $c)" }
+        }
+        if r.terminal.signal is .Some(n) { return "$t ended by signal $n" }
+        return "$t ended"
+    }
+    let .Some(w) = r.wait else { return "" }
+    match w.reason {
+        "timeout" => "still running as $t: bc wait $t, bc read $t",
+        "message" => "a message from ${w.from ?? "a person"} is in your input; $t still works: read the message, then bc wait $t",
+        "not_started" => "$t did not react to its first message: bc read $t",
+        _ if w.status == .Some("blocked") => "$t is blocked: read it, then answer with bc send or bc keys",
+        _ => "$t is ${w.status ?? "quiet"}: bc send $t <text>",
+    }
+}

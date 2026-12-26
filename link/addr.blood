@@ -1,0 +1,67 @@
+namespace bc.quic
+
+const MAPPED: [u8; 12] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255]
+
+/// As `near`: the system picks the address that a packet leaves from.
+pub const ANY: [u8; 16] = [0; 16]
+const NOWHERE: bc.native.Addr = bc.native.Addr { ip: [0; 16], scope: 0, port: 0, near: ANY }
+
+pub fn is_mapped(a: bc.native.Addr) -> bool {
+    for i in 0..12 { if a.ip[i] != MAPPED[i] { return false } }
+    true
+}
+
+pub fn to_native(a: std.sys.SocketAddr) -> bc.native.Addr {
+    let ip = [0u8; 16]
+    match a.ip() {
+        .V4(v4) => {
+            let raw = v4.octets()
+            for i in 0..12 { ip[i] = MAPPED[i] }
+            for i in 0..4 { ip[12 + i] = raw[i] }
+        },
+        .V6(v6) => { ip = v6.octets() },
+    }
+    bc.native.Addr { ip, scope: a.scope_id(), port: a.port().to_u32(), near: ANY }
+}
+
+/// Always the V6 form, as the one socket needs it.
+priv fn to_socket(a: bc.native.Addr) -> std.sys.SocketAddr {
+    std.sys.SocketAddr.v6_scoped(std.sys.Ipv6Addr.from_octets(a.ip), a.port.to_u16(), a.scope)
+}
+
+/// The addresses of this machine now, at most `max`. The port is 0.
+pub fn local_addrs(max: u64) -> Vec<bc.native.Addr> needs { bc.native.Quic } {
+    let out = std.Vec.filled(max, NOWHERE)
+    let count = bc.native.Quic.local_addrs(mut out)
+    out.truncate(count.to_u64())
+    out
+}
+
+/// The addresses of a name now, at most `max`. It can block for many seconds.
+pub fn look_up(host: str, port: u16, max: u64) -> Vec<bc.native.Addr> needs { bc.native.Quic } {
+    let out = std.Vec.filled(max, NOWHERE)
+    let count = bc.native.Quic.lookup(std.bytes.of_str(host).view_of(), port.to_u32(), mut out)
+    out.truncate(count.to_u64())
+    out
+}
+
+/// Whether one computer can be there. Other cores choose the addresses that this one dials, so a group, everybody or
+/// nobody is no place to send to.
+pub fn is_place(a: bc.native.Addr) -> bool {
+    if a.port == 0 || is_made_up(a) || a.ip == ANY { return false }
+    if is_mapped(a) { a.ip[12] != 0 && a.ip[12] < 224 } else { a.ip[0] != 0xFF }
+}
+
+pub fn is_loopback(a: bc.native.Addr) -> bool {
+    if is_mapped(a) { return a.ip[12] == 127 }
+    for i in 0..15 { if a.ip[i] != 0 { return false } }
+    a.ip[15] == 1
+}
+
+pub fn from_native(a: bc.native.Addr) -> std.sys.SocketAddr {
+    if !is_mapped(a) { return to_socket(a) }
+    std.sys.SocketAddr.v4(
+        std.sys.Ipv4Addr.from_octets([a.ip[12], a.ip[13], a.ip[14], a.ip[15]]),
+        a.port.to_u16(),
+    )
+}

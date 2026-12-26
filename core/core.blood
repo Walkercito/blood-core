@@ -1,0 +1,370 @@
+namespace bc.core
+
+const LISTENER: std.sys.Token = std.sys.Token { raw: 0 }
+const HOLDER: std.sys.Token = std.sys.Token { raw: 1 }
+const ENDING: std.sys.Token = std.sys.Token { raw: 2 }
+const FIRST_CLIENT: u64 = 5
+const MAX_SETTING_MS: u64 = 3600000
+
+/// The holder speaks another version of the protocol. Its programs keep running.
+@derive(Copy, Eq, Show)
+pub struct BadHolder {}
+
+/// The core that takes over after a restart.
+pub struct Successor {
+    /// `KEY=VALUE`; without it, the environment of this core.
+    env: Option<Vec<str>> = .None,
+    /// What the runs put over that, as `Past.read` takes it. It can hold secrets, so no file gets it.
+    runs: str = "",
+}
+
+/// Parses terminals and serves clients. It can stop or crash: the holder keeps the programs.
+pub linear struct Core {
+    priv door: bc.local.Door,
+    /// Where it listens, as its programs are told.
+    priv socket: str,
+    priv poller: std.sys.Poller,
+    priv events: Vec<std.sys.PollEvent>,
+    /// The first takes new programs. The others run an older bc, and go when their last program has ended.
+    priv holders: Vec<Link>,
+    priv keeper: Keeper,
+    /// Every holder has said what it runs. Clients wait for that: a program they started earlier would look lost,
+    /// or half drawn.
+    priv welcomed: bool,
+    /// When they stop to wait for screens that still have to be drawn.
+    priv opens_by: u64,
+    /// As the holder says it, for a line on which the system does not.
+    priv clients: Vec<Client>,
+    priv next_client: u64,
+    priv config: Config,
+    priv terms: Vec<bc.term.Term>,
+    priv docs: std.Map<str, Doc>,
+    priv links: Links,
+    priv rooms: Vec<Room>,
+    /// The spaces are open, which waits for the terminals: a member must not see a core without them.
+    priv entered: bool,
+    priv transfers: Vec<Transfer>,
+    priv next: u32,
+    priv waits: Vec<Wait>,
+    priv next_ticket: u64,
+    /// `SETTLE_NS` and `READY_NS`, unless a test has set others.
+    priv settle_ns: u64,
+    /// How long a person has to leave the keys alone before a message, and how long a draft holds it.
+    priv quiet_ns: u64,
+    priv draft_ns: u64,
+    /// How long a program may take to start with what was sent.
+    priv start_ns: u64,
+    priv ready_ns: u64,
+    priv beat_ns: u64,
+    /// From output to the look at who made it: a command that was just entered needs time to start.
+    priv look_ns: u64,
+    /// How long an answer to a program waits for one about an image, which only a viewer can give.
+    priv image_ns: u64,
+    priv ask_ns: u64,
+    /// When all terminals that somebody follows get a look again.
+    priv look_all_at: u64,
+    priv asks: Vec<Ask>,
+    priv logout: Logout,
+    priv desktop: Desktop,
+    priv jobs: Vec<Job>,
+    priv flows: Vec<Flow>,
+    priv clerks: Vec<Clerk>,
+    priv kills: Vec<Kill>,
+    priv watched: Vec<Watched>,
+    /// What programs asked for may have changed, so others may have to be watched.
+    priv rewatch: bool,
+    /// A terminal has ended, so others may have lost their parent.
+    priv bereaved: bool,
+    priv viewers: Vec<Viewer>,
+    priv subs: Vec<Sub>,
+    /// Whose stream goes first; it moves on so that none waits forever.
+    priv turn: u64,
+    /// Some terminal has output that is not drawn yet; and the one that had its turn last.
+    priv behind: bool,
+    priv drawn_last: u64,
+    /// Until when this step draws output, 0 while it has drawn none.
+    priv draws_by: u64,
+    /// When output may be drawn again, after a step that took too long.
+    priv draws_from: u64,
+    /// The number of the last event.
+    priv seq: u64,
+    priv shelf: Shelf,
+    /// The writer of the records, once something was saved; one at most.
+    priv disk: Vec<Disk>,
+    /// The lock of the state folder, which the writer holds too.
+    priv locks: Vec<i32>,
+    priv lock_path: str,
+    /// What waits until a change is on disk, in order.
+    priv owed: Vec<Owed>,
+    /// How long a finished terminal stays, and when the next one goes.
+    priv retain_ms: u64,
+    /// How long a run waits for the holder.
+    priv spawn_ns: u64,
+    priv forget_at: Option<u64>,
+    priv started: u64,
+    priv stopping: bool,
+    /// A signal said so, and not a client, who would wait for the end of the programs.
+    told_to_end: bool,
+    /// Until when a stop waits for the programs, and then for the holder; and who asked for it.
+    priv stop_by: Option<u64>,
+    priv stops: Vec<(u64, str)>,
+    /// Set when another core takes over: this one goes then, or once everything is said.
+    priv leave_by: Option<u64>,
+    priv successor: Successor,
+}
+
+/// A number of milliseconds from the environment, for tests.
+pub fn setting(name: str, usual: u64) -> u64 needs { std.sys.Env } {
+    let .Some(text) = std.sys.Env.var(name) else { return usual }
+    let ms = std.text.parse_u64(text) ?? usual / MS
+    std.num.min(ms, MAX_SETTING_MS) * MS
+}
+
+/// Loads the records kept in `dir`; the holder's `WELCOME` then says which programs still run. `older` are the
+/// holders that take no new programs, with their paths.
+pub fn Core.open(
+    move door: bc.local.Door,
+    move holder: bc.conn.Conn,
+    move older: Vec<(str, bc.conn.Conn)>,
+    move past: Past,
+    config: str,
+    socket: str,
+    manager: Option<bc.manager.Manager>,
+) -> Core needs { std.sys.Env, std.os.Libc, std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.ProcSys, std.sys.Fs } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open() catch {
+        e => {
+            bc.local.Door.close(move door)
+            bc.conn.Conn.close(move holder)
+            for (_, conn) in move older { bc.conn.Conn.close(move conn) }
+            Past.close(move past)
+            fail e
+        },
+    }
+    let Past {
+        dir,
+        resumes,
+        next,
+        terms,
+        waits,
+        docs,
+        links,
+        holder: before,
+        leftovers,
+    } = move past
+    let now = std.sys.Clock.now()
+    let next_client = FIRST_CLIENT
+    let holders: Vec<Link> = [Link.new(HOLDER, "", move holder, now)]
+    for (path, conn) in move older {
+        holders.push(Link.new(std.sys.Token { raw: next_client }, path, move conn, now))
+        next_client += 1
+    }
+    let keeper = Keeper.new(before, leftovers)
+    Core {
+        door,
+        socket: socket.clone(),
+        poller,
+        events: [],
+        holders,
+        keeper,
+        welcomed: false,
+        opens_by: 0,
+        clients: [],
+        next_client,
+        terms,
+        docs,
+        links,
+        rooms: Vec.new_linear<Room>(),
+        entered: false,
+        transfers: [],
+        config: no_config(config),
+        next,
+        waits,
+        next_ticket: 0,
+        settle_ns: setting("BC_SETTLE_MS", SETTLE_NS),
+        quiet_ns: setting("BC_QUIET_MS", bc.term.QUIET_NS),
+        draft_ns: setting("BC_DRAFT_MS", DRAFT_NS),
+        start_ns: setting("BC_STARTED_MS", START_NS),
+        ready_ns: setting("BC_READY_MS", READY_NS),
+        beat_ns: setting("BC_HEARTBEAT_MS", HEARTBEAT_NS),
+        look_ns: setting("BC_FOREGROUND_MS", LOOK_NS),
+        ask_ns: setting("BC_FOREGROUND_MS", ASK_NS),
+        image_ns: setting("BC_IMAGE_ANSWER_MS", IMAGE_NS),
+        look_all_at: 0,
+        asks: first_asks(manager),
+        logout: Logout { asking: manager is .Some(m) && !m.lingers(), manager: manager.clone() },
+        desktop: Desktop { known: std.Map<str, str>.new() },
+        jobs: [],
+        flows: Vec.new(),
+        clerks: [],
+        kills: [],
+        watched: [],
+        rewatch: true,
+        bereaved: true,
+        viewers: [],
+        subs: [],
+        turn: 0,
+        behind: false,
+        drawn_last: 0,
+        draws_by: 0,
+        draws_from: 0,
+        seq: 0,
+        shelf: empty_shelf(dir, resumes),
+        disk: [],
+        locks: [],
+        lock_path: "",
+        owed: [],
+        retain_ms: setting("BC_RETAIN_MS", RETAIN_MS * MS) / MS,
+        spawn_ns: setting("BC_SPAWN_MS", SPAWN_NS),
+        forget_at: .None,
+        started: std.sys.Clock.now(),
+        stopping: false,
+        told_to_end: false,
+        stop_by: .None,
+        stops: [],
+        leave_by: .None,
+        successor: Successor {},
+    }
+}
+
+pub fn Core.stopping(c: Core) -> bool { c.stopping }
+
+/// Ends like a stop once `signals` has one, but without a word to the holder: at a logout or a shutdown both are told.
+pub fn Core.heed(
+    mut c: Core,
+    signals: std.os.BorrowedFd,
+) needs { std.sys.Poll } fails { std.sys.IoError } {
+    std.sys.Poll.register_fd(mut c.poller, signals, ENDING, std.sys.Interest.of(.Readable))?
+}
+
+/// What the next core of this session starts with, when one shall start.
+pub fn Core.successor(c: Core) -> Option<Successor> {
+    if c.leave_by is .None { return .None }
+    .Some(Successor { env: c.successor.env.clone(), runs: runs(c.terms, c.waits) })
+}
+
+/// The door goes first: a client that sees its connection end may look for the next core at once.
+pub fn Core.close(
+    move c: Core,
+) needs { std.sys.Fs, std.sys.Clock, bc.native.Quic, std.sys.Poll, std.sys.Net, std.sys.ProcSys } {
+    let Core {
+        door,
+        poller,
+        holders,
+        clients,
+        jobs,
+        flows,
+        clerks,
+        links,
+        rooms,
+        watched,
+        disk,
+        keeper,
+        ..
+    } = move c
+    bc.local.Door.close(move door)
+    for one in move clients { hang_up(move one) }
+    Links.close(move links)
+    close_rooms(move rooms)
+    for job in move jobs { close_job(move job) }
+    for one in move flows { close_flow(move one) }
+    for one in move clerks {
+        let _ = one.hears()
+        if one.begun.is_empty() { bc.child.end(one.pid) }
+        close_clerk(move one)
+    }
+    for one in move watched { close_watched(move one) }
+    for one in move disk {
+        let Disk { conn, .. } = move one
+        bc.conn.Conn.close(move conn)
+    }
+    Keeper.close(move keeper)
+    for one in move holders { one.close() }
+    std.sys.Poll.close(mut poller) ?? ()
+}
+
+/// Handles whatever is ready, waiting up to `timeout_ns` for it. `false` once a stop is done or the next core
+/// takes over.
+pub fn Core.step(
+    mut c: Core,
+    timeout_ns: Option<u64>,
+) -> bool needs { std.sys.Poll, std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, std.sys.ProcSys, bc.pidfd.Sys, bc.child.Linux, bc.native.Quic, std.sys.Random } fails { std.sys.IoError, BadHolder } {
+    turn_rooms(mut c)
+    hear_wires(mut c)
+    do_held(mut c)
+    owed_due(mut c, std.sys.Clock.now())
+    resume(mut c)
+    due(mut c)
+    jobs_due(mut c, std.sys.Clock.now())
+    clerks_due(mut c, std.sys.Clock.now())
+    stop_due(mut c)
+    bye_due(mut c, std.sys.Clock.now())
+    sweep_due(mut c, std.sys.Clock.now())
+    keep(mut c)
+    answer(mut c)
+    remove_done(mut c)
+    forget_old(mut c)
+    keep(mut c)
+    start_jobs(mut c)?
+    start_flows(mut c)?
+    start_lookups(mut c)?
+    watch_programs(mut c)
+    settle(mut c)?
+    if leaves(c) || c.told_to_end { return false }
+    std.sys.Poll.wait(mut c.poller, mut c.events, nearest(c, timeout_ns, std.sys.Clock.now()))?
+    c.draws_by = 0
+    let ended: Vec<u64> = []
+    for i in 0..c.events.len() {
+        let event = c.events[i]
+        if event.token == LISTENER { accept(mut c) } else if event.token == ENDING {
+            c.stopping = true
+            c.told_to_end = true
+        } else if link_at(c, event.token) is .Some(h) {
+            let open = c.holders[h].conn.fill()
+            if !hear_sense(mut c, h)? || !open { ended.push(event.token.raw) }
+        } else if event.token == DISK { hear_disk(mut c) } else if event.token == SWEEP {
+            attend_sweeper(mut c)
+        } else if !attend(mut c, event) && !attend_room(mut c, event.token.raw)
+            && !attend_program(mut c, event.token.raw) && !attend_clerk(mut c, event.token.raw) {
+            if !attend_flow(mut c, event.token.raw)? { attend_job(mut c, event.token.raw)? }
+        }
+    }
+    for raw in ended {
+        if link_at(c, std.sys.Token { raw }) is .Some(h) { holder_ended(mut c, h)? }
+    }
+    if !ended.is_empty() { for h in 1..c.holders.len() { hear(mut c, h)? } }
+    draw_due(mut c)
+    true
+}
+
+/// A message that is half typed gets its end first, because the next core does not know of it. A client that
+/// does not read, or a disk that refuses, holds the restart up for less.
+priv fn leaves(c: Core) -> bool needs { std.sys.Clock } {
+    let .Some(by) = c.leave_by else { return false }
+    let now = std.sys.Clock.now()
+    for t in c.terms {
+        if next_place(t) > 0 || t.reader is .Some(_) { return now >= by + TYPING_NS }
+    }
+    if (c.shelf.batch is .Some(_) || !c.owed.is_empty()) && now < by + ANSWER_NS { return false }
+    if now >= by { return true }
+    if c.shelf.dirty || c.shelf.save_at is .Some(_) || (c.holders.any { h => h.conn.backlog() > 0 })
+        || c.keeper.fresh || (c.clerks.any { one => !one.idle }) { return false }
+    for one in c.clients { if one.conn.backlog() > 0 { return false } }
+    true
+}
+
+/// Everything above has changed what it wanted to; from here to the wait, only bytes move. The holder and
+/// the door come last, because a client that leaves may owe the one an end of input and open the other.
+priv fn settle(
+    mut c: Core,
+) needs { std.sys.Poll, std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.ProcSys, std.sys.Fs, std.os.Libc, bc.native.Quic, std.sys.Env, std.sys.Process, std.sys.Random } fails { std.sys.IoError } {
+    settle_flows(mut c)?
+    settle_tunnels(mut c)
+    settle_clients(mut c)?
+    settle_rooms(mut c)?
+    settle_disk(mut c)?
+    settle_clerks(mut c)?
+    settle_holder(mut c)?
+    if c.welcomed && !half_drawn(c) || silent(c) {
+        c.door.settle(mut c.poller, LISTENER, std.sys.Clock.now())?
+    }
+}

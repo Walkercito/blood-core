@@ -1,0 +1,105 @@
+namespace bc.menu
+
+/// `t2<t1` is a child of t1.
+priv fn kin(rows: str) -> Vec<Item> {
+    let out: Vec<Item> = []
+    for row in std.text.split(rows, " ") {
+        let pair = std.text.split(row, "<")
+        let parent: Option<str> = if pair.len() > 1 { .Some(pair[1].clone()) } else { .None }
+        out.push(Item { value: pair[0].clone(), head: pair[0].clone(), cells: [], parent })
+    }
+    out
+}
+
+priv fn menu(rows: str) -> Menu {
+    let order = Order { name: "recent", items: kin(rows) }
+    Menu { title: "which?", orders: [order], open: std.Map<str, bool>.new() }
+}
+
+priv fn seen(m: Menu) -> str {
+    let out: Vec<str> = []
+    let items = m.orders[m.order].items
+    for r in m.rows() {
+        out.push("${r.guide}${if r.hidden > 0 { "${r.hidden} more" } else { items[r.item].head }}")
+    }
+    std.text.join(out, "|")
+}
+
+priv fn key(input: str, whole: bool) -> (Key, u64) {
+    next_key(std.bytes.of_str(input).view_of(), whole)
+}
+
+test "keys are read one by one, and a part of one waits for the rest" {
+    assert key("\r", false).0 is .Enter && key("\x03", false).0 is .Cancel
+    assert key("\x1b[A", false).0 is .Up && key("\x1bOB", false).0 is .Down
+    assert key("\x1b[1;5Cx", false).0 is .Other && key("\x1b[1;5Cx", false).1 == 6
+    assert key("\x1b", false).1 == 0 && key("\x1b[", false).1 == 0
+    assert key("\x1b", true).0 is .Cancel && key("\x1b[", true).0 is .Other
+    assert key("\x1bx", false).0 is .Other && key("\x1bx", false).1 == 2
+    let (e, len) = key("éa", false)
+    assert e is .Text("é") && len == 2
+    assert key("\u{202e}", false).0 is .Other
+}
+
+test "a broken character is no key and does not stop the next one" {
+    let half: [u8] = [0xe2, 0x82]
+    assert next_key(half, false).1 == 0 && next_key(half, true).1 == 2
+    let long = "\x1b[${std.text.repeat("1", LONGEST)}"
+    assert key(long, false).1 == long.len()
+}
+
+test "a search keeps the parents of what it finds" {
+    let m = menu("t1 t2<t1 t3 ab")
+    assert seen(m) == "t1|└─ t2|t3|ab"
+    m.press(.Text("T2"))
+    assert seen(m) == "t1|└─ t2"
+    m.press(.Back)
+    m.press(.Back)
+    m.press(.Text("b"))
+    assert seen(m) == "ab" && m.press(.Enter) is .Chosen("ab")
+    m.press(.Text("x"))
+    assert seen(m) == "" && m.press(.Enter) is .Quit
+}
+
+test "more than three children fold until the row is opened" {
+    let m = menu("a b<a c<a d<a e<a f<e g")
+    assert seen(m) == "a|├─ b|├─ c|└─ 3 more|g"
+    for _ in 0..3 { m.press(.Down) }
+    assert m.press(.Enter) is .On
+    assert seen(m) == "a|├─ b|├─ c|├─ d|└─ e|   └─ f|g"
+    assert m.press(.Enter) is .Chosen("d")
+    m.press(.Tab)
+    assert seen(m) == "a|├─ b|├─ c|└─ 3 more|g" && m.selected == 0
+}
+
+test "lies about parents hide nothing and hang nothing" {
+    let m = menu("a<b b<a c<c")
+    assert m.rows().len() == 3
+    m.press(.Text("a"))
+    assert m.rows().len() == 2
+}
+
+test "the chosen row stays in view and the marks go no further than the list" {
+    let m = menu("a b c d e f")
+    for _ in 0..9 { m.press(.Down) }
+    assert m.selected == 5
+    let screen = m.draw(bc.holder.Size { rows: 6, cols: 40 })
+    assert m.top == 4 && screen.contains(" f  ") && !screen.contains(" a  ")
+    for _ in 0..9 { m.press(.Up) }
+    assert m.draw(bc.holder.Size { rows: 6, cols: 40 }).contains(" a") && m.top == 0
+    assert !m.draw(bc.holder.Size { rows: 1, cols: 1 }).is_empty()
+}
+
+test "a narrow screen cuts the text and keeps the status" {
+    let items: Vec<Item> = [
+        Item { value: "t1", head: "t1", cells: ["a long name", "", "cat"], tail: "running" },
+        Item { value: "t2", head: "t2", cells: ["b", "", "cat"], tail: "done" },
+    ]
+    let rows: Vec<Row> = [Row { item: 0, guide: "" }, Row { item: 1, guide: "" }]
+    let wide = laid_out(items, rows, 80)
+    assert wide[0].text == "t1  a long name  cat  " && wide[1].text == "t2  b            cat  "
+    let narrow = laid_out(items, rows, 20)
+    assert narrow[0].text == "t1  a long…  " && narrow[0].tail == "running"
+    assert narrow[1].text == "t2  b · cat  "
+    for one in laid_out(items, rows, 0) { assert std.text.char_count(one.text) <= 2 }
+}

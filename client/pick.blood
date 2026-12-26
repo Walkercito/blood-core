@@ -1,0 +1,142 @@
+namespace bc.pick
+
+const STDIN: i32 = 0
+const STDOUT: i32 = 1
+
+/// Colors of the terminal of the person.
+const RED: u8 = 31
+const GREEN: u8 = 32
+const YELLOW: u8 = 33
+const CYAN: u8 = 36
+const PLAIN: u8 = 39
+
+/// Whether there is a person to ask.
+pub fn can() -> bool needs { std.sys.Stdio } {
+    std.sys.Stdio.is_tty(STDIN) && std.sys.Stdio.is_tty(STDOUT)
+}
+
+/// Lets the person pick a terminal for `cmd`, and with `new` start one, here or on another machine. Without a person, `ask` false, the
+/// refusal names what there is.
+pub fn one(
+    mut l: bc.link.Link,
+    cmd: str,
+    new: bool,
+    ask: bool,
+    mut look: bc.look.Look,
+    s: bc.session.Session,
+) -> str needs { std.sys.Random, std.sys.Net, std.sys.Unix, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Tty, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Process, std.os.Libc, bc.pidfd.Sys, std.sys.ProcSys, bc.child.Linux, bc.native.Quic } fails { std.sys.IoError, std.json.Bad, bc.api.Refusal } {
+    let state = if cmd == "rm" { "finished" } else { "live" }
+    let all = std.json.decode<Listed>(l.ask(s, "terminal.list", "{\"all\":true}")?)?
+    let list = all.terminals.clone()
+    list.retain { t => t.state == state }
+    if !ask {
+        fail bc.api.refuse(
+            "needs_target",
+            if list.is_empty() { "no terminal given, and none is $state" } else {
+                "which terminal? ${std.text.join(list.map { t => named(t) }, ", ")}"
+            },
+        )
+    }
+    if list.is_empty() && !new { fail bc.api.refuse("not_found", "there is no $state terminal") }
+    let home = std.sys.Env.var("HOME") ?? ""
+    let first: Vec<bc.menu.Item> = if new { places(all.machines ?? []) } else { [] }
+    let orders = sorted(list).map { o =>
+        let items = first.clone()
+        for t in o.1 { items.push(item(t, home)) }
+        bc.menu.Order { name: o.0.clone(), items }
+    }
+    let title = if new { "bc" } else { "which terminal?" }
+    let .Some(value) = bc.menu.choose(title, move orders, mut look.typed)? else {
+        fail bc.api.refuse("cancelled", "nothing picked")
+    }
+    if value == HERE { return start(mut l, mut look, s.core, "")? }
+    if (try std.text.strip_prefix(value, THERE)) is .Ok(machine) {
+        return start(mut l, mut look, s.core, machine)?
+    }
+    value
+}
+
+/// What no address looks like: a new shell here, and one on the machine whose name follows.
+const HERE: str = "+"
+const THERE: str = "+ "
+
+/// A shell here and one on each machine that is there. A temporary machine belongs to an agent.
+priv fn places(machines: Vec<bc.api.Machine>) -> Vec<bc.menu.Item> {
+    let out: Vec<bc.menu.Item> = [
+        bc.menu.Item { value: HERE, mark: "+", color: CYAN, head: "new", cells: ["a shell here"] },
+    ]
+    for m in machines {
+        if m.state != "connected" || m.temporary { continue }
+        out.push(
+            bc.menu.Item {
+                value: "${THERE}${m.name}",
+                mark: "+",
+                color: CYAN,
+                head: "new on ${bc.api.clean(m.name)}",
+                cells: ["a shell there"],
+            },
+        )
+    }
+    out
+}
+
+priv fn item(t: bc.api.Terminal, home: str) -> bc.menu.Item {
+    let word = t.word() ?? ""
+    bc.menu.Item {
+        value: t.address.clone(),
+        mark: if t.live() && !word.is_empty() { "●" } else { "○" },
+        color: match word {
+            "working" => YELLOW,
+            "blocked" | "error" => RED,
+            "done" => GREEN,
+            _ => PLAIN,
+        },
+        head: bc.api.clean(t.address),
+        cells: bc.listing.facts(t, home),
+        tail: bc.listing.status(t),
+        parent: t.parent.clone(),
+    }
+}
+
+/// The orders of the menu: what changed last, what needs a person first, and by name.
+priv fn sorted(list: Vec<bc.api.Terminal>) -> Vec<(str, Vec<bc.api.Terminal>)> {
+    let recent = list.clone()
+    recent.sort_by_key { t => std.u64.MAX - (t.status_ms ?? t.created_ms) }
+    let urgent = recent.clone()
+    urgent.sort_by_key { t =>
+        match bc.listing.status(t) {
+            "blocked" | "error" => 0u64,
+            "working" => 1u64,
+            "done" | "idle" => 2u64,
+            _ => 3u64,
+        }
+    }
+    let named = list.clone()
+    named.sort_by_key { t => std.text.ascii_lower_str(t.name ?? bc.listing.facts(t, "")[3]) }
+    [("recent", recent), ("status", urgent), ("name", named)]
+}
+
+@derive(std.Json)
+struct Listed { terminals: Vec<bc.api.Terminal>, machines: Option<Vec<bc.api.Machine>> = .None }
+
+priv fn start(
+    mut l: bc.link.Link,
+    mut look: bc.look.Look,
+    core: str,
+    on: str,
+) -> str needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Tty, std.sys.Poll, std.sys.Clock, std.os.Libc } fails { std.sys.IoError, std.json.Bad, bc.api.Refusal } {
+    let ask = bc.args.Ask { words: [], fields: [], lists: [], switches: [] }
+    if !on.is_empty() { ask.text("on", on) }
+    bc.work.here(mut ask)?
+    let _ = bc.cli.name_caller(mut ask, core)
+    let size = bc.attach.window()
+    look.ask()?
+    ask.fields.push(
+        "\"size\":${std.json.encode(size)},\"display\":${std.json.encode(look.display)}",
+    )
+    std.json.decode<bc.api.Terminal>(l.call("terminal.run", ask.params())?)?.address.clone()
+}
+
+priv fn named(t: bc.api.Terminal) -> str {
+    if t.name is .Some(name) { "${t.address} (${name})" } else { t.address.clone() }
+}

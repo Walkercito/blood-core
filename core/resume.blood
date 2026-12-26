@@ -1,0 +1,329 @@
+namespace bc.resume
+
+const MAX_PIDS: u64 = 256
+const MAX_ANCESTORS: u64 = 128
+
+/// Seconds for which a pid that asks for nothing is remembered. An older report of it is refused by its own age.
+const REMEMBER_S: u64 = 60
+
+/// A program that restarts itself is gone for a moment, and still wants what it asked for.
+const GRACE_MS: u64 = 2000
+
+/// One that was started again and is lost within this time would be started without end.
+const RAPID_MS: u64 = 10000
+const TOKEN_LEN: u64 = 32
+const MAX_PROC: u64 = 65536
+const OTHERS: u32 = 63
+
+/// Above every time and offset that can be true, and low enough to add to.
+const MAX_COUNT: u64 = 1 << 62
+
+/// A process. The system gives a pid to others later, but not with the same start time.
+@derive(std.Json, Eq, Copy)
+pub struct Being { pub pid: u32, pub start: u64 }
+
+/// What a program asked for: to be started again if its terminal is lost.
+@derive(std.Json)
+pub struct Wanted {
+    pub owner: Being,
+    /// Its parents, up to the first program of the terminal.
+    pub ancestors: Vec<Being>,
+    pub argv: Vec<str>,
+    /// Where it asked to start.
+    pub cwd: Option<str>,
+    /// Where it was.
+    pub owner_cwd: Option<str>,
+    gone_ms: Option<u64>,
+}
+
+/// The last word of one pid.
+@derive(std.Json)
+struct Word { pid: u32, time: u64, at: u64, wanted: Option<Wanted> }
+
+/// What the programs of one terminal asked for since its first program started. Private: it never leaves the state file.
+@derive(std.Json)
+pub struct Resume {
+    pub token: str,
+    pub root: Option<Being> = .None,
+    words: Vec<Word> = [],
+    /// The program itself was started again.
+    pub rearmed: bool = false,
+    /// The file that tells its helper what to start.
+    pub launch: Option<str> = .None,
+}
+
+pub fn Resume.new() -> Resume needs { std.sys.Random } fails { std.os.Errno } {
+    Resume { token: std.enc.hex_str(std.sys.Random.bytes(TOKEN_LEN / 2)?) }
+}
+
+/// Makes what a state file says safe to use. `.None` without a token that a program could have.
+pub fn Resume.repaired(r: Resume) -> Option<Resume> {
+    if !is_token(r.token) { return .None }
+    let out = r.clone()
+    out.words.retain { w => !(w.wanted is .Some(wanted) && wanted.argv.is_empty()) }
+    out.words.truncate(MAX_PIDS)
+    for w in mut out.words { w.time = std.num.min(w.time, MAX_COUNT) }
+    .Some(out)
+}
+
+pub fn is_token(text: str) -> bool {
+    if text.len() != TOKEN_LEN { return false }
+    for i in 0..text.len() {
+        if !std.text.is_ascii_digit(text.byte(i)) && !(text.byte(i) >= 'a' && text.byte(i) <= 'f') {
+            return false
+        }
+    }
+    true
+}
+
+/// Whether `report`, which ends at offset `at` of the output, says something new. Output that is read again does not.
+pub fn Resume.takes(mut r: Resume, report: bc.report.Report, at: u64, now_s: u64) -> bool {
+    r.words.retain { w => w.wanted is .Some(_) || w.time + REMEMBER_S >= now_s }
+    let .Some(i) = r.place(report.pid) else { return r.words.len() < MAX_PIDS }
+    at > r.words[i].at && report.time >= r.words[i].time
+}
+
+priv fn Resume.place(r: Resume, pid: u32) -> Option<u64> {
+    for i in 0..r.words.len() { if r.words[i].pid == pid { return .Some(i) } }
+    .None
+}
+
+/// Notes a report that `takes` let through. One that is refused for its `owner` removes what the pid asked for before,
+/// but does not count as its latest: another program may have made it.
+pub fn Resume.note(mut r: Resume, report: bc.report.Report, at: u64, move owner: Option<Wanted>) {
+    let before = r.place(report.pid)
+    let accepted = owner is .Some(_) || report.wish is .Forget
+    let time = if accepted { report.time } else if before is .Some(i) { r.words[i].time } else { 0 }
+    let word = Word { pid: report.pid, time, at, wanted: owner }
+    if before is .Some(i) { r.words[i] = word } else { r.words.push(word) }
+}
+
+/// Forgets what may not be started again after the program that began at `started_ms` was lost.
+/// Returns why, when something that a program asked for is given up.
+pub fn Resume.lost(
+    mut r: Resume,
+    started_ms: u64,
+    now_ms: u64,
+    drop_root: bool,
+) -> Option<str> {
+    let before = r.wishes()
+    if r.rearmed && now_ms < started_ms + RAPID_MS {
+        r.words.clear()
+        return if before > 0 { .Some("it was lost again too soon") } else { .None }
+    }
+    if drop_root && r.root is .Some(root) { r.words.retain { w => w.pid != root.pid } }
+    if r.wishes() < before { .Some("a signal ended it") } else { .None }
+}
+
+priv fn Resume.wishes(r: Resume) -> u64 {
+    let n: u64 = 0
+    for w in r.words { if w.wanted is .Some(_) { n += 1 } }
+    n
+}
+
+/// Whether `repaired` drops something that a program asked for.
+pub fn Resume.damaged(r: Resume) -> bool {
+    r.wishes() > (if r.repaired() is .Some(good) { good.wishes() } else { 0 })
+}
+
+/// Whether a core began to start the program again and did not get to see it start. It may not be started once more.
+pub fn Resume.halfway(r: Resume) -> bool { r.launch is .Some(_) && r.root is .None }
+
+/// Whether `pid` has asked for something that still counts.
+pub fn Resume.has_wish(r: Resume, pid: u32) -> bool {
+    r.place(pid) is .Some(i) && r.words[i].wanted is .Some(_)
+}
+
+/// The latest wish. One below another that has a wish is left to that other: it will start its own children.
+pub fn Resume.choice(r: Resume) -> Option<Wanted> {
+    let best = Option<Wanted>.None
+    let latest: u64 = 0
+    for w in r.words {
+        let .Some(wanted) = w.wanted else { continue }
+        if best is .Some(_) && w.at <= latest || r.has_owner_among(wanted.ancestors) { continue }
+        best = .Some(wanted.clone())
+        latest = w.at
+    }
+    best
+}
+
+priv fn Resume.has_owner_among(r: Resume, beings: Vec<Being>) -> bool {
+    for w in r.words {
+        if w.wanted is .Some(wanted) && beings.contains(wanted.owner) { return true }
+    }
+    false
+}
+
+/// The programs with a wish, without those that a look has already found gone.
+pub fn Resume.owners(r: Resume) -> Vec<Being> {
+    let out: Vec<Being> = []
+    for w in r.words {
+        if w.wanted is .Some(wanted) && wanted.gone_ms is .None { out.push(wanted.owner) }
+    }
+    out
+}
+
+/// Drops the wishes of programs that have ended by themselves. Returns whether something changed, and whether an
+/// owner is gone whose time is not up yet.
+pub fn Resume.watch(mut r: Resume, now_ms: u64) -> (bool, bool) needs { std.sys.Fs } {
+    let changed = false
+    let waits = false
+    for i in 0..r.words.len() {
+        let .Some(wanted) = r.words[i].wanted else { continue }
+        let gone = gone(wanted.owner)
+        let next = wanted.clone()
+        next.gone_ms = if gone { .Some(wanted.gone_ms ?? now_ms) } else { .None }
+        let over = next.gone_ms is .Some(ms) && now_ms >= std.num.min(ms, MAX_COUNT) + GRACE_MS
+        if over || next.gone_ms != wanted.gone_ms { changed = true }
+        if gone && !over { waits = true }
+        r.words[i].wanted = if over { .None } else { .Some(next) }
+    }
+    (changed, waits)
+}
+
+/// What `pid` asks for, when it is a program of this user at or below the first one of this terminal.
+pub fn Resume.owner(r: Resume, pid: u32, argv: Vec<str>, cwd: Option<str>) -> Option<
+    Wanted,
+> needs { std.sys.Fs, std.sys.Process } {
+    let .Some(root) = r.root else { return .None }
+    let .Here(first) = look(pid) else { return .None }
+    if !(user() is .Some(me) && me == first.uid) { return .None }
+    let ancestors: Vec<Being> = []
+    let life = first.clone()
+    while life.being.pid != root.pid {
+        if ancestors.len() == MAX_ANCESTORS || life.parent == 0 || life.parent == life.being.pid {
+            return .None
+        }
+        let .Here(parent) = look(life.parent) else { return .None }
+        if parent.being.start > life.being.start { return .None }
+        ancestors.push(parent.being)
+        life = parent
+    }
+    if life.being != root { return .None }
+    let owner_cwd = std.sys.Fs.read_link("/proc/${pid}/cwd") catch {
+        std.sys.IoError { .. } => { return .None },
+    }
+    if !(look(pid) is .Here(still) && still.being == first.being) { return .None }
+    .Some(
+        Wanted {
+            owner: first.being,
+            ancestors,
+            argv: argv.clone(),
+            cwd: cwd.clone(),
+            owner_cwd: .Some(owner_cwd),
+            gone_ms: .None,
+        },
+    )
+}
+
+pub fn being(pid: u32) -> Option<Being> needs { std.sys.Fs } {
+    if look(pid) is .Here(life) { .Some(life.being) } else { .None }
+}
+
+/// A name for whoever runs this command outside a terminal: the shell or script above it. The start time is in it,
+/// because the system gives the number to another program later.
+pub fn asker() -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    let .Here(life) = look(std.sys.Process.pid()) else { return .None }
+    let .Here(above) = look(life.parent) else { return .None }
+    .Some("${bc.api.SCRIPT}${above.being.pid}:${above.being.start}")
+}
+
+/// Whether the system says clearly that this process is gone.
+pub fn gone(being: Being) -> bool needs { std.sys.Fs } {
+    match look(being.pid) {
+        .Here(life) => life.being != being,
+        .Gone => true,
+        .Unknown => false,
+    }
+}
+
+/// The user this program runs as. `.None` for root and for one with borrowed rights: what a program asks for must
+/// never start with more rights than it had.
+pub fn user() -> Option<u32> needs { std.sys.Fs, std.sys.Process } {
+    if look(std.sys.Process.pid()) is .Here(life) && life.uid != 0 && life.uid == life.real {
+        .Some(life.uid)
+    } else { .None }
+}
+
+/// Whether nobody but this user can change what is in the folder `path`.
+pub fn is_private(path: str) -> bool needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    let mode = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => { return false } }
+    mode.kind == .Dir && mode.mode.to_u32() & OTHERS == 0 && is_ours(path)
+}
+
+pub fn is_ours(path: str) -> bool needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    let owner = std.sys.stat_uid(
+        std.os.lstat(path) catch { std.os.Errno { .. } => { return false } },
+    )
+    user() is .Some(me) && me == owner
+}
+
+struct Life { being: Being, parent: u32, real: u32, uid: u32 }
+
+/// What the system says about a pid. Only a clear answer counts as gone.
+enum Look { Here(Life), Gone, Unknown }
+
+pub fn look(pid: u32) -> Look needs { std.sys.Fs } {
+    if proc_file(pid, "stat") is .Some(stat) && proc_file(pid, "status") is .Some(status) {
+        let life = life_of(pid, stat, status)
+        return if life is .Some(found) { .Here(found) } else if ended(stat) { .Gone } else {
+            .Unknown
+        }
+    }
+    let _ = std.sys.Fs.lstat("/proc/${pid}") catch {
+        std.sys.IoError { kind, .. } => { return if kind == .NotFound { .Gone } else { .Unknown } },
+    }
+    .Unknown
+}
+
+priv fn proc_file(pid: u32, name: str) -> Option<str> needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read_regular_bounded("/proc/${pid}/${name}", MAX_PROC) catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    .Some(std.text.from_utf8_lossy(bytes.view_of()))
+}
+
+/// The fields after the name, which is in parentheses and may hold anything, even more of those.
+priv fn fields_of(stat: str) -> Vec<str> {
+    std.text.split(
+        (std.text.rsplit_once(stat, ") ") catch { std.NotFound { .. } => { return [] } }).after,
+        " ",
+    )
+}
+
+/// One that has ended and waits for its parent to notice.
+priv fn ended(stat: str) -> bool {
+    let fields = fields_of(stat)
+    !fields.is_empty() && (fields[0] == "Z" || fields[0] == "X" || fields[0] == "x")
+}
+
+/// Fields 4 and 22 of `stat`, and the second number of `Uid:` in `status`, which is the effective user.
+priv fn life_of(pid: u32, stat: str, status: str) -> Option<Life> {
+    let fields = fields_of(stat)
+    if fields.len() < 20 || ended(stat) { return .None }
+    let .Some(parent) = number(fields[1]) else { return .None }
+    let .Some(start) = number(fields[19]) else { return .None }
+    for line in std.text.lines(status) {
+        if !line.starts_with("Uid:") { continue }
+        let ids = std.text.split(line, "\t")
+        if ids.len() < 3 { return .None }
+        let .Some(real) = number(ids[1]) else { return .None }
+        let .Some(uid) = number(ids[2]) else { return .None }
+        return .Some(
+            Life {
+                being: Being { pid, start },
+                parent: parent.to_u32(),
+                real: real.to_u32(),
+                uid: uid.to_u32(),
+            },
+        )
+    }
+    .None
+}
+
+priv fn number(text: str) -> Option<u64> {
+    try { Option<u64>.Some(std.text.parse_u64(text)?) } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}

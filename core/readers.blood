@@ -1,0 +1,181 @@
+namespace bc.core
+
+/// Programs that run what they read, or pass it on to something that this core cannot see. None of them is an agent,
+/// whatever it says about itself.
+const READERS: Vec<str> = [
+    "sh",
+    "ash",
+    "bash",
+    "csh",
+    "dash",
+    "elvish",
+    "fish",
+    "hush",
+    "ion",
+    "ksh",
+    "lksh",
+    "mksh",
+    "nu",
+    "nushell",
+    "oksh",
+    "osh",
+    "powershell",
+    "pwsh",
+    "rbash",
+    "rc",
+    "tcsh",
+    "toybox",
+    "busybox",
+    "xonsh",
+    "yash",
+    "ysh",
+    "zsh",
+    "clickhouse",
+    "duckdb",
+    "influx",
+    "litecli",
+    "mariadb",
+    "mongo",
+    "mongosh",
+    "mycli",
+    "mysql",
+    "pgcli",
+    "psql",
+    "redis-cli",
+    "sqlcmd",
+    "sqlite",
+    "sqlplus",
+    "usql",
+    "valkey-cli",
+    "gdb",
+    "ghci",
+    "iex",
+    "ipython",
+    "irb",
+    "jshell",
+    "lldb",
+    "pry",
+    "ptpython",
+    "bpython",
+    "scala",
+    "distrobox",
+    "doas",
+    "docker",
+    "expect",
+    "kubectl",
+    "lxc",
+    "machinectl",
+    "mosh",
+    "mosh-client",
+    "nc",
+    "ncat",
+    "nsenter",
+    "picocom",
+    "podman",
+    "screen",
+    "script",
+    "socat",
+    "ssh",
+    "su",
+    "sudo",
+    "telnet",
+    "tmux",
+    "toolbox",
+    "zellij",
+]
+
+/// Programs that run what they read unless they got a script.
+const INTERPRETERS: Vec<str> = [
+    "bun",
+    "deno",
+    "erl",
+    "guile",
+    "julia",
+    "lua",
+    "luajit",
+    "node",
+    "nodejs",
+    "octave",
+    "perl",
+    "php",
+    "pypy",
+    "python",
+    "R",
+    "ruby",
+    "swipl",
+    "tclsh",
+    "wish",
+]
+
+/// Options of those that take the next argument, which is then no script.
+const VALUED: Vec<str> = [
+    "-W",
+    "-X",
+    "-I",
+    "-C",
+    "-l",
+    "-r",
+    "-S",
+    "--require",
+    "--import",
+    "--loader",
+    "--conditions",
+    "--env-file",
+    "--title",
+]
+const CODE_GIVEN: Vec<str> = ["-c", "-e", "-m", "--eval"]
+
+/// Words that ask such a program for its prompt.
+const PROMPTS: Vec<str> = ["-", "repl", "console", "shell"]
+
+/// What the system adds to the file of a program that was replaced since it started.
+const DELETED: str = " (deleted)"
+
+/// Whether text that is typed for `f` may run as a command. A program that hides behind another name is told by its
+/// file; one whose file this core may not see counts as one that does.
+priv fn reads_commands(f: bc.api.Foreground) -> bool needs { std.sys.Fs } {
+    let file = std.sys.Fs.read_link("/proc/${f.pid}/exe") catch {
+        std.sys.IoError { .. } => return true,
+    }
+    is_reader(f.name, f.argv, std.text.strip_suffix(file, DELETED) ?? file)
+}
+
+/// An interpreter that gave itself another name runs a program already: a prompt keeps the name it was started with.
+priv fn is_reader(name: str, argv: [str], file: str) -> bool {
+    if argv.is_empty() { return true }
+    let called = family(argv[0])
+    READERS.contains(family(name)) || READERS.contains(called) || READERS.contains(family(file))
+        || INTERPRETERS.contains(called) && !has_script(argv)
+}
+
+/// `python3.12`, `-bash` and `/bin/bash` without what changes from one system to the next.
+priv fn family(path: str) -> str {
+    let from: u64 = 0
+    for i in 0..path.len() { if path.byte(i) == '/' { from = i + 1 } }
+    if from < path.len() && path.byte(from) == '-' { from += 1 }
+    let to = path.len()
+    while to > from
+        && (path.byte(to - 1) == '.' || path.byte(to - 1) >= '0' && path.byte(to - 1) <= '9') {
+        to -= 1
+    }
+    path[from..to].clone()
+}
+
+/// Whether an interpreter was started with something to run and without its prompt. In doubt it has a prompt.
+priv fn has_script(argv: [str]) -> bool {
+    let i: u64 = 1
+    while i < argv.len() {
+        let arg = argv[i]
+        if CODE_GIVEN.contains(arg) { return i + 1 < argv.len() }
+        if VALUED.contains(arg) { i += 1 } else if PROMPTS.contains(arg) {
+            return false
+        } else if !arg.starts_with(
+            "-",
+        ) { return true } else if arg == "--interactive"
+            || !arg.starts_with("--") && arg.contains("i") {
+            return false
+        }
+        i += 1
+    }
+    false
+}

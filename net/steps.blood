@@ -1,0 +1,228 @@
+/// What a refusal of a space is in the API of bc, and what helps then.
+namespace bc.net
+
+/// `kind` is one of the kinds of bc. Several codes share one, so `next` belongs to the code.
+@derive(Eq, Show)
+pub struct Step { pub code: str, pub kind: str, pub next: str }
+
+const STEPS: Vec<Step> = [
+    Step { code: "already_expired", kind: "invalid_params", next: "give a later time, or none" },
+    Step { code: "bad_base", kind: "conflict", next: "choose another entry of bc space log" },
+    Step {
+        code: "bad_entry",
+        kind: "invalid_params",
+        next: "use the command that is made for it; bc space shows them",
+    },
+    Step {
+        code: "bad_key_file",
+        kind: "io",
+        next: "chmod 600 on the key file if nobody else could read it; otherwise revoke this member and join again",
+    },
+    Step { code: "bad_name", kind: "invalid_params", next: "choose another name" },
+    Step {
+        code: "bad_proxy",
+        kind: "config",
+        next: "correct the proxy in the environment, then restart the core",
+    },
+    Step { code: "bad_time", kind: "invalid_params", next: "give an earlier time, or none" },
+    Step { code: "bad_value", kind: "invalid_params", next: "check the names and the addresses" },
+    Step { code: "base_full", kind: "conflict", next: "choose an older entry of bc space log" },
+    Step {
+        code: "damaged_card",
+        kind: "invalid_params",
+        next: "copy the whole string again, or ask for a new one",
+    },
+    Step {
+        code: "damaged_file",
+        kind: "io",
+        next: "let an admin revoke this member, then join again",
+    },
+    Step { code: "damaged_key", kind: "invalid_params", next: "copy the whole recovery key again" },
+    Step { code: "dir_used", kind: "conflict", next: "bc space ls shows the spaces of this core" },
+    Step {
+        code: "disk",
+        kind: "io",
+        next: "check the free space and the rights of the state folder, then repeat",
+    },
+    Step {
+        code: "expired",
+        kind: "denied",
+        next: "an admin of its space gives more time: bc space rights <name> --extend 7d",
+    },
+    Step { code: "in_use", kind: "busy", next: "stop the other program that runs this space" },
+    Step {
+        code: "invite_unknown",
+        kind: "denied",
+        next: "ask an admin for a new invite: bc space invite",
+    },
+    Step {
+        code: "invite_used",
+        kind: "conflict",
+        next: "ask an admin for a new invite: bc space invite",
+    },
+    Step {
+        code: "key_revoked",
+        kind: "denied",
+        next: "ask an admin for a new invite, and join again",
+    },
+    Step {
+        code: "last_admin",
+        kind: "conflict",
+        next: "make another member an admin first: bc space rights <name> --admin on",
+    },
+    Step { code: "member_exists", kind: "conflict", next: "bc space ls shows the members" },
+    Step {
+        code: "member_expires",
+        kind: "conflict",
+        next: "bc space rights <name> --no-expiry, then repeat",
+    },
+    Step {
+        code: "member_is_admin",
+        kind: "conflict",
+        next: "bc space rights <name> --admin off, then repeat",
+    },
+    Step {
+        code: "name_taken",
+        kind: "conflict",
+        next: "choose another name; bc space ls shows the ones that are used",
+    },
+    Step {
+        code: "no_address",
+        kind: "unavailable",
+        next: "connect this machine to a network, or add a relay: bc space relay add <url>",
+    },
+    Step {
+        code: "no_address_known",
+        kind: "unavailable",
+        next: "the line comes back when that machine calls: check that its bc runs there and has a network",
+    },
+    Step {
+        code: "no_admin_here",
+        kind: "unavailable",
+        next: "repeat it when an admin is connected; bc space ls shows who is",
+    },
+    Step { code: "no_base", kind: "invalid_params", next: "choose a later entry of bc space log" },
+    Step { code: "no_entry", kind: "invalid_params", next: "bc space log shows the entries" },
+    Step {
+        code: "no_invite",
+        kind: "invalid_params",
+        next: "bc space invite --list shows the open invites",
+    },
+    Step { code: "no_link", kind: "invalid_params", next: "bc space ls shows the links" },
+    Step { code: "no_member", kind: "machine_unknown", next: "bc space ls shows the members" },
+    Step { code: "no_relay", kind: "invalid_params", next: "bc space relay ls shows the relays" },
+    Step {
+        code: "no_socket",
+        kind: "unavailable",
+        next: "check the network of this machine, then repeat",
+    },
+    Step { code: "no_tls", kind: "internal", next: "build bc again with scripts/native.sh" },
+    Step {
+        code: "nobody_here",
+        kind: "unavailable",
+        next: "repeat it when another member is connected; bc space ls shows who is",
+    },
+    Step {
+        code: "not_a_card",
+        kind: "invalid_params",
+        next: "copy the whole string that bc printed",
+    },
+    Step {
+        code: "not_a_space_card",
+        kind: "invalid_params",
+        next: "ask the other space for its card: bc space link",
+    },
+    Step {
+        code: "not_admin",
+        kind: "denied",
+        next: "ask an admin of the space; bc space ls shows them",
+    },
+    Step {
+        code: "not_allowed",
+        kind: "denied",
+        next: "an admin can change it: bc space rights <name> --gets <level>, or --gives <level> for this machine",
+    },
+    Step {
+        code: "not_an_invite",
+        kind: "invalid_params",
+        next: "ask an admin for an invite: bc space invite",
+    },
+    Step {
+        code: "not_joined",
+        kind: "conflict",
+        next: "run bc space join again with the same invite",
+    },
+    Step {
+        code: "not_member",
+        kind: "denied",
+        next: "ask an admin for an invite: bc space invite",
+    },
+    Step { code: "not_offered", kind: "denied", next: "do it on that machine" },
+    Step {
+        code: "not_ready",
+        kind: "unavailable",
+        next: "wait until the join has ended; bc space ls shows it",
+    },
+    Step {
+        code: "port_taken",
+        kind: "unavailable",
+        next: "stop the other program, or choose another port with --port",
+    },
+    Step {
+        code: "recovery_too_long",
+        kind: "denied",
+        next: "the owner of that space recovers it from an older point, or makes a new space",
+    },
+    Step { code: "same_core", kind: "invalid_params", next: "do it here, without a machine" },
+    Step { code: "same_space", kind: "conflict", next: "ask for the card of the other space" },
+    Step {
+        code: "space_changed",
+        kind: "conflict",
+        next: "look at the change again, then confirm that one",
+    },
+    Step {
+        code: "space_full",
+        kind: "too_many",
+        next: "make a new space and invite its members again: bc space new",
+    },
+    Step {
+        code: "space_sealed",
+        kind: "conflict",
+        next: "bc space recover opens it with the recovery key; otherwise make a new space",
+    },
+    Step {
+        code: "too_many_invites",
+        kind: "too_many",
+        next: "cancel some: bc space invite --cancel <id>",
+    },
+    Step { code: "too_many_links", kind: "too_many", next: "remove one: bc space unlink <name>" },
+    Step { code: "too_many_members", kind: "too_many", next: "remove one: bc space revoke <name>" },
+    Step {
+        code: "too_many_out",
+        kind: "too_many",
+        next: "leave out fewer; an admin can remove the others afterwards",
+    },
+    Step { code: "too_many_relays", kind: "too_many", next: "remove one: bc space relay rm <url>" },
+    Step { code: "too_many_rounds", kind: "too_many", next: "make a new space: bc space new" },
+    Step {
+        code: "twice",
+        kind: "unavailable",
+        next: "wait some seconds and repeat: the line comes back by itself",
+    },
+    Step {
+        code: "unsafe_dir",
+        kind: "io",
+        next: "make the folder yours, and run chmod -R go-w on it",
+    },
+    Step {
+        code: "wrong_key",
+        kind: "denied",
+        next: "use the recovery key that was made with this space",
+    },
+]
+
+/// `None` for a code that is not ours. A peer can close with any word as its reason.
+pub fn step_after(code: str) -> Option<Step> {
+    for s in STEPS { if s.code == code { return .Some(s.clone()) } }
+    .None
+}

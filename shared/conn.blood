@@ -1,0 +1,126 @@
+namespace bc.conn
+
+/// Read at most this much per wake, so one busy peer cannot starve the others.
+pub const READ_CHUNK: u64 = 262144
+
+/// Nothing to watch for. The poller refuses such a registration, so the descriptor is taken out.
+pub const IDLE: Watch = Watch { read: false, write: false, hangup: false }
+
+pub linear struct Conn {
+    priv fd: Option<std.os.Fd>,
+    pub rx: std.bytes.Bytes,
+    pub tx: std.bytes.Bytes,
+    priv sent: u64,
+}
+
+/// An open descriptor cannot refuse `O_NONBLOCK`; if one ever did, the first read reports it.
+pub fn Conn.new(move fd: std.os.Fd) -> Conn needs { std.sys.Net } {
+    std.sys.Net.set_nonblocking(fd, true) ?? ()
+    Conn { fd: .Some(move fd), rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new(), sent: 0 }
+}
+
+/// A connection without a descriptor: whoever holds the line fills `rx`, and takes `rest` with `took`.
+pub fn Conn.carried() -> Conn {
+    Conn { fd: .None, rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new(), sent: 0 }
+}
+
+/// Has the poller watch its descriptor; one that is carried has none to watch.
+pub fn Conn.watch(
+    c: Conn,
+    mut p: std.sys.Poller,
+    token: std.sys.Token,
+    mut have: Watch,
+    want: Watch,
+) needs { std.sys.Poll } fails { std.sys.IoError } {
+    if c.fd is .Some(fd) { watch(mut p, fd.borrow().raw_fd(), token, mut have, want)? }
+}
+
+/// Sends no more, and still reads.
+pub fn Conn.finish(c: Conn) needs { std.sys.Net } {
+    if c.fd is .Some(fd) { std.sys.Net.shutdown_write(fd) ?? () }
+}
+
+/// What the peer has not taken yet.
+pub fn Conn.rest(c: Conn) -> [u8] { c.tx.view_range(c.sent, c.tx.len()) }
+
+/// The peer took `n` bytes more.
+pub fn Conn.took(mut c: Conn, n: u64) {
+    c.sent += n
+    if c.sent == c.tx.len() {
+        if c.tx.cap() > READ_CHUNK { c.tx = std.bytes.Bytes.new() } else { c.tx.clear() }
+        c.sent = 0
+    } else if c.sent > READ_CHUNK {
+        c.tx.consume(c.sent)
+        c.sent = 0
+    }
+}
+
+pub fn Conn.backlog(c: Conn) -> u64 { c.tx.len() - c.sent }
+
+/// Reads what has arrived into `rx`. `false` means the peer sends no more; it may still read.
+pub fn Conn.fill(mut c: Conn) -> bool needs { std.sys.Net } {
+    let .Some(fd) = c.fd else { return true }
+    let n = std.sys.Net.recv_upto(fd, mut c.rx, READ_CHUNK) catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => { return true },
+        std.sys.IoError { .. } => { return false },
+    }
+    n > 0
+}
+
+/// Sends what the peer will take now. `false` means the peer is gone.
+pub fn Conn.flush(mut c: Conn) -> bool needs { std.sys.Net } {
+    let .Some(fd) = c.fd else { return true }
+    let n: u64 = 0
+    while c.sent + n < c.tx.len() {
+        n += std.sys.Net.send_from(fd, c.tx, c.sent + n) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => { break },
+            std.sys.IoError { .. } => { return false },
+        }
+    }
+    c.took(n)
+    true
+}
+
+pub fn Conn.close(move c: Conn) needs { std.sys.Net } {
+    let Conn { fd, .. } = move c
+    match move fd { .Some(one) => std.sys.Net.close_quiet(move one), .None => {} }
+}
+
+/// What the poller currently watches a descriptor for. `hangup` alone still tells when the peer is gone.
+@derive(Copy, Eq)
+pub struct Watch { read: bool, write: bool, hangup: bool }
+
+pub fn watch(
+    mut p: std.sys.Poller,
+    fd: i32,
+    token: std.sys.Token,
+    mut have: Watch,
+    want: Watch,
+) needs { std.sys.Poll } fails { std.sys.IoError } {
+    if have == want { return }
+    if want == IDLE { std.sys.Poll.deregister(mut p, fd)? } else if have == IDLE {
+        std.sys.Poll.register(mut p, fd, token, interest(want))?
+    } else { std.sys.Poll.modify(mut p, fd, token, interest(want))? }
+    have = want
+}
+
+/// A hangup is always reported, but not to a registration that asks for nothing. Edge-triggered
+/// writability is the quietest thing to ask for: it wakes the loop once.
+priv fn interest(want: Watch) -> std.sys.Interest {
+    match (want.read, want.write) {
+        (true, true) => std.sys.Interest.of(.Readable).with(.Writable),
+        (true, false) => std.sys.Interest.of(.Readable),
+        (false, true) => std.sys.Interest.of(.Writable),
+        (false, false) => std.sys.Interest.of(.Writable).with(.Edge),
+    }
+}
+
+/// The earlier of a deadline, if there is one, and `other`.
+pub fn sooner(at: Option<u64>, other: u64) -> Option<u64> {
+    .Some(if at is .Some(a) && a < other { a } else { other })
+}
+
+/// What is left until `at`, as a poll takes it.
+pub fn left(at: Option<u64>, now: u64) -> Option<u64> {
+    if at is .Some(a) { .Some(if a > now { a - now } else { 0 }) } else { .None }
+}

@@ -1,0 +1,47 @@
+namespace bc.conn
+
+test "a backlog larger than the socket buffer arrives whole and in order" {
+    provide { std.sys.Host } {
+        let (a, b) = std.sys.Unix.pair()?
+        let tx = Conn.new(move a)
+        let rx = Conn.new(move b)
+        for i in 0..1000000 { tx.tx.push_byte((i % 251).to_u8()) }
+        assert tx.flush()
+        assert tx.backlog() > 0
+        while rx.rx.len() < 1000000 {
+            assert rx.fill()
+            assert tx.flush()
+        }
+        assert tx.backlog() == 0
+        for i in 0..1000000 { assert rx.rx.byte(i) == (i % 251).to_u8() }
+        Conn.close(move tx)
+        assert !rx.fill()
+        Conn.close(move rx)
+    }
+}
+
+test "a descriptor that is only watched for a hangup reports it, and is quiet until then" {
+    provide { std.sys.Host } {
+        let (a, b) = std.sys.Unix.pair()?
+        let kept = Conn.new(move a)
+        defer Conn.close(move kept)
+        let peer = Conn.new(move b)
+        defer Conn.close(move peer)
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let events: Vec<std.sys.PollEvent> = []
+        let have = IDLE
+        kept.watch(
+            mut poller,
+            std.sys.Token { raw: 1 },
+            mut have,
+            Watch { hangup: true, ..IDLE },
+        )?
+        std.sys.Poll.wait(mut poller, mut events, .Some(0))?
+        assert std.sys.Poll.wait(mut poller, mut events, .Some(20000000))? == 0
+        peer.finish()
+        kept.finish()
+        assert std.sys.Poll.wait(mut poller, mut events, .Some(5000000000))? == 1
+        assert events[0].hangup
+    }
+}

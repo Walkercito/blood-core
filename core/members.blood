@@ -1,0 +1,291 @@
+namespace bc.core
+
+/// A member of a space of this core, or of a space that is linked with it. The key is who it is.
+@derive(Eq, std.Json)
+struct Place {
+    /// The id of its space and its key, in hex.
+    space: str,
+    key: str,
+    /// Its name in its space, and the name of that space.
+    name: str,
+    within: str,
+    /// Its space gives this core a right there.
+    open: bool = false,
+    /// That right is enough to run programs.
+    runs: bool = false,
+    /// The commands that give this core the next right that it does not have there.
+    remedy: str = "an admin can change it: bc space rights",
+    /// It is a member now. The entry stays when that ends, so that its name does not come to mean another one.
+    there: bool = false,
+}
+
+/// `box.work`, which says it also when the machine is called `box`.
+fn Place.full(p: Place) -> str { "${p.name}.${p.within}" }
+
+fn Place.is(p: Place, other: Place) -> bool { p.space == other.space && p.key == other.key }
+
+/// Parts of a space name have no dot, so none of these can be an address or an option of a command.
+priv fn good_member_name(name: str) -> bool {
+    if name.is_empty() || name.len() > MAX_MEMBER_NAME || name.starts_with("-")
+        || number(name) is .Some(_) { return false }
+    for ch in name.chars() {
+        if !name_char(ch) && ch != '-' && ch != '_' && ch != '.' { return false }
+    }
+    true
+}
+
+/// `box.work.` and half of the key: two names of 32, and 16 digits.
+const MAX_MEMBER_NAME: u64 = 82
+const KEY_PART: u64 = 16
+
+/// Of all spaces together, with those that are gone and still have their name.
+const MAX_MEMBERS: u64 = 256
+
+priv fn full_of_members() -> bc.api.Refusal {
+    bc.api.advise(
+        "too_many",
+        "the space is full: this core has places for ${MAX_MEMBERS} members, and all are taken",
+        "an admin: bc space revoke <name>, then on that machine: bc machine rm <name>",
+    )
+}
+
+/// Why nothing goes to a machine that this core does not call.
+fn Known.no_way(k: Known, kind: str) -> bc.api.Refusal {
+    let .Some(place) = k.member else {
+        return bc.api.advise(
+            kind,
+            "${k.name} calls this machine; there is no way back to it",
+            "add one: bc machine add <target> --name ${k.name}",
+        )
+    }
+    if !place.there {
+        return bc.api.advise(
+            "unavailable",
+            "${k.name} is no longer in the space ${place.within}",
+            "forget it: bc machine rm ${k.name}",
+        )
+    }
+    if k.blocked {
+        return bc.api.advise(
+            "denied",
+            "${k.name} is blocked here",
+            "bc machine block ${k.name} --off",
+        )
+    }
+    bc.api.advise(
+        "denied",
+        "the space ${place.within} gives this core no right on ${k.name}",
+        place.remedy,
+    )
+}
+
+/// The members that this core sees, its own spaces before the linked ones and each by key: who comes first gets the
+/// short name.
+priv fn members_seen(c: Core) -> Vec<Place> {
+    let mine: Vec<bc.key.Key> = []
+    for r in 0..c.rooms.len() { mine.push(c.rooms[r].node.me) }
+    let own: Vec<Place> = []
+    let linked: Vec<Place> = []
+    for r in 0..c.rooms.len() {
+        let .Some(home) = c.rooms[r].node.home() else { continue }
+        let .Some(me) = home.member(c.rooms[r].node.me) else { continue }
+        for view in c.rooms[r].node.spaces() {
+            let gets = if view.state.id == home.id { me.rights.gets } else {
+                view.state.links.find(|l| l.space == home.id).map({ move l => l.gets }) ?? .Nothing
+            }
+            let members = view.state.members.clone()
+            members.sort_by_key { m => m.key }
+            for m in members {
+                if mine.contains(m.key) { continue }
+                let next = if me.rights.gets == .Nothing || gets == .Nothing
+                    || m.rights.gives == .Nothing { bc.space.Level.See } else {
+                    bc.space.Level.Full
+                }
+                let one = Place {
+                    space: std.enc.hex_str(view.state.id),
+                    key: std.enc.hex_str(m.key.raw),
+                    name: m.name.clone(),
+                    within: view.state.name.clone(),
+                    open: me.rights.gets != .Nothing && gets != .Nothing
+                        && m.rights.gives != .Nothing,
+                    runs: me.rights.gets == .Full && gets == .Full && m.rights.gives == .Full,
+                    remedy: view.state.remedy(m.key, me.key, home, next),
+                    there: true,
+                }
+                if view.state.id == home.id { note_place(mut own, one) } else {
+                    note_place(mut linked, one)
+                }
+            }
+        }
+    }
+    for one in linked { note_place(mut own, one) }
+    own
+}
+
+/// Two spaces of this core can see the same member.
+priv fn note_place(mut all: Vec<Place>, one: Place) {
+    for k in 0..all.len() {
+        if all[k].is(one) {
+            if one.runs || one.open && !all[k].open { all[k].remedy = one.remedy.clone() }
+            all[k].open = all[k].open || one.open
+            all[k].runs = all[k].runs || one.runs
+            return
+        }
+    }
+    all.push(one.clone())
+}
+
+/// Brings the machines up to date with the members of the spaces, when a log changed.
+priv fn note_members(
+    mut c: Core,
+) needs { std.sys.Clock, std.os.Libc } {
+    let fresh = false
+    for r in 0..c.rooms.len() {
+        let version = c.rooms[r].node.version()
+        if c.rooms[r].seen != version { fresh = true }
+        c.rooms[r].seen = version
+    }
+    if !fresh { return }
+    let seen = members_seen(c)
+    let changed = false
+    for m in 0..c.links.machines.len() {
+        let .Some(was) = c.links.machines[m].known.member.clone() else { continue }
+        let gone = Place { open: false, runs: false, there: false, ..was.clone() }
+        let now = seen.find(|p| p.is(was)) ?? gone
+        if now == was { continue }
+        changed = true
+        c.links.machines[m].known.member = .Some(now.clone())
+        if was.runs && !now.runs { end_checks(mut c, c.links.machines[m].n) }
+        if now.open == was.open || c.links.machines[m].known.blocked { continue }
+        if now.open { begin(mut c, m) } else {
+            give_up(mut c, m, c.links.machines[m].known.no_way("denied"))
+            shut_member(mut c, m)
+        }
+    }
+    for one in seen {
+        if c.links.of_place(one) is .Some(_) { continue }
+        if c.links.count(true) >= MAX_MEMBERS { break }
+        let .Some(name) = c.links.member_name(one) else { continue }
+        c.links.push(Known { name, member: .Some(one.clone()) }, std.sys.Clock.now())
+        changed = true
+    }
+    if changed { note_links(mut c) }
+}
+
+/// Nothing goes to this member until the space or a person here changes that, so nothing is tried again.
+priv fn shut_member(mut c: Core, m: u64) needs { std.sys.Clock } {
+    let known = c.links.machines[m].known.clone()
+    c.links.machines[m].retry_at = .None
+    mark(
+        mut c,
+        m,
+        if known.blocked { "blocked" } else { "unreachable" },
+        .Some(known.no_way("denied")),
+    )
+    refuse_unsent(mut c, m)
+}
+
+/// How many machines came from a space, or how many did not.
+fn Links.count(l: Links, members: bool) -> u64 {
+    let out: u64 = 0
+    for one in l.machines { if (one.known.member is .Some(_)) == members { out += 1 } }
+    out
+}
+
+/// Whether this core has blocked the owner of `key`, in whatever space it is.
+fn Links.blocks(l: Links, key: str) -> bool {
+    for one in l.machines {
+        if one.known.blocked && one.known.member is .Some(p) { if p.key == key { return true } }
+    }
+    false
+}
+
+fn Links.of_place(l: Links, place: Place) -> Option<u64> {
+    for m in 0..l.machines.len() {
+        if l.machines[m].known.member is .Some(p) { if p.is(place) { return .Some(m) } }
+    }
+    .None
+}
+
+/// The first of `box`, `box.work` and `box.work.<half of the key>` that means nobody yet.
+fn Links.member_name(l: Links, place: Place) -> Option<str> {
+    for name in [place.name.clone(), place.full(), "${place.full()}.${place.key[0..KEY_PART]}"] {
+        if good_member_name(name) && !l.means(name) { return .Some(name.clone()) }
+    }
+    .None
+}
+
+fn Links.means(l: Links, name: str) -> bool {
+    for one in l.machines {
+        if one.known.name == name { return true }
+        if one.known.member is .Some(p) { if p.full() == name { return true } }
+    }
+    false
+}
+
+/// The name here of the member at the end of `from`.
+priv fn name_of(c: Core, from: Origin) -> Option<str> {
+    let r = room_at(c, from.room)?
+    let caller = c.rooms[r].node.caller(from.link)?
+    let (space, key) = (std.enc.hex_str(caller.space), std.enc.hex_str(caller.key.raw))
+    for one in c.links.machines {
+        if one.known.member is .Some(p) {
+            if p.space == space && p.key == key { return .Some(one.known.name.clone()) }
+        }
+    }
+    .None
+}
+
+/// Opens the line to a member, or asks its space for a connection first; `News.Up` brings the core back here. Before the
+/// spaces are open the member stays `connecting`, and what is asked of it waits.
+priv fn call_member(
+    mut c: Core,
+    m: u64,
+    place: Place,
+    now: u64,
+) needs { std.sys.Clock, std.os.Libc, bc.native.Quic } {
+    if !c.links.machines[m].known.dials() {
+        shut_member(mut c, m)
+        return
+    }
+    if !c.entered { return }
+    let name = c.links.machines[m].known.name.clone()
+    let why = bc.api.refuse("unreachable", "no space of this core that is open has ${name}")
+    for r in 0..c.rooms.len() {
+        let .Some(key) = c.rooms[r].key_of(place) else { continue }
+        let up = c.rooms[r].node.reach(key, now) catch {
+            bc.space.Refusal { code, message } => {
+                why = in_words(code, message)
+                continue
+            },
+        }
+        let .Some(link) = up else {
+            c.links.machines[m].retry_at = .Some(now + CALL_AGAIN_NS)
+            return
+        }
+        let .Some(stream) = c.rooms[r].node.start(link) else {
+            why = bc.api.refuse("unreachable", "${name} takes no more lines from this core")
+            continue
+        }
+        let from = Origin { room: c.rooms[r].n, link }
+        speak_first(
+            mut c,
+            m,
+            bc.conn.Conn.carried(),
+            .Some(Wire { from, stream, more: false }),
+            now,
+        )
+        return
+    }
+    failed(mut c, m, why, now)
+}
+
+fn Room.key_of(r: Room, place: Place) -> Option<bc.key.Key> {
+    for view in r.node.spaces() {
+        if std.enc.hex_str(view.state.id) != place.space { continue }
+        for m in view.state.members {
+            if std.enc.hex_str(m.key.raw) == place.key { return .Some(m.key) }
+        }
+    }
+    .None
+}

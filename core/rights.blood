@@ -1,0 +1,229 @@
+namespace bc.core
+
+/// The connection that a call of a member came on. QUIC has proved whose key is at its end, so nothing that the caller
+/// says about itself counts.
+@derive(Copy, Eq, Show)
+struct Origin {
+    /// `Room.n`.
+    room: u64,
+    link: bc.quic.Id,
+}
+
+/// Digits of a key that tell a member without a name.
+const KEY_SHOWN: u64 = 8
+
+/// The author of what a core before this one took. Rooms count from 1, so it has no right any more.
+const LOST_ORIGIN: Origin = Origin { room: 0, link: bc.quic.Id { slot: 0, tag: 0 } }
+
+/// For whom something is typed that no local caller has asked for. Rights are looked up again for each step, so
+/// neither a right that fell nor an agent that ended leaves text on its way.
+@derive(Copy, Eq)
+struct Author {
+    from: Origin,
+    /// Tells the member also when its line is gone.
+    key: Option<bc.key.Key>,
+    /// Needs the right to everything, whatever runs there.
+    full: bool,
+}
+
+/// The process that reported a status. Numbers of processes are used again, so its start belongs to it.
+@derive(Copy, Eq, Show, std.Json)
+struct Reporter {
+    pid: u32,
+    /// In ticks since the machine started.
+    start: u64,
+}
+
+/// Fails when the member at `from` does not have the right `needed` at this moment.
+priv fn permit(
+    c: Core,
+    from: Origin,
+    needed: Option<bc.space.Level>,
+) -> bc.space.Caller fails { bc.api.Refusal } {
+    let who: Option<bc.space.Caller> = .None
+    let clock: u64 = 0
+    let remedy: Option<str> = .None
+    for k in 0..c.rooms.len() {
+        if c.rooms[k].n == from.room {
+            who = c.rooms[k].node.caller(from.link)
+            clock = c.rooms[k].node.clock()
+            if needed is .Some(level) && who is .Some(w) && w.level < level {
+                remedy = c.rooms[k].node.remedy(from.link, level)
+            }
+        }
+    }
+    bc.space.may(needed, who, clock) catch {
+        bc.space.Refusal { code, message } => {
+            let why = in_words(code, message)
+            if code == "not_allowed" && remedy is .Some(_) { why.hint = remedy }
+            fail why
+        },
+    }
+    let .Some(caller) = who else {
+        fail in_words("not_member", "this core no longer knows who asked for this")
+    }
+    if c.links.blocks(std.enc.hex_str(caller.key.raw)) {
+        fail bc.api.refuse("denied", "this machine takes nothing from ${caller.name}")
+    }
+    caller
+}
+
+/// What helps the member at `from`, whose right to everything was taken away.
+priv fn way_back(c: Core, from: Origin) -> Option<str> {
+    let _ = permit(c, from, .Some(.Full)) catch { bc.api.Refusal { hint, .. } => return hint }
+    .None
+}
+
+/// A refusal of a space in the words of the API. A code without a step came from the other side.
+pub fn in_words(code: str, message: str) -> bc.api.Refusal {
+    let .Some(step) = bc.net.step_after(code) else {
+        return bc.api.refuse(
+            "unreachable",
+            "the other core refused: ${bc.api.clip(bc.api.clean(message), MAX_NAME)}",
+        )
+    }
+    bc.api.advise(step.kind, message, step.next)
+}
+
+/// Whether whoever asks may type here. The wheel of a mouse is typed too, and a program can take it for a choice.
+priv fn may_type(c: Core, client: u64) -> bool {
+    let .Some(i) = seat(c, client) else { return false }
+    let .Some(from) = c.clients[i].side.member() else { return true }
+    let _ = permit(c, from, .Some(.Full)) catch { bc.api.Refusal { .. } => return false }
+    true
+}
+
+/// What a message to a terminal needs. Whatever is no agent may run it as a command.
+priv fn right_to_send(force: bool, agent: bool) -> bc.space.Level {
+    if agent && !force { .Talk } else { .Full }
+}
+
+/// Whether the program that has terminal `t` now is the one that reported the status. Read fresh each time: the record
+/// of the foreground is late.
+priv fn is_agent(t: bc.term.Term) -> bool needs { std.sys.Fs } {
+    if !t.up() || !t.info.reported || t.info.status is .None { return false }
+    let .Some(pid) = t.info.pid else { return false }
+    let .Some(reporter) = t.reporter else { return false }
+    let .Some(front) = foreground(pid) else { return false }
+    front.pid == reporter.pid && !reads_commands(front) && in_front(pid) == .Some(reporter)
+}
+
+/// The leader of the foreground in the terminal of `pid`.
+priv fn in_front(pid: u32) -> Option<Reporter> needs { std.sys.Fs } {
+    leader_of(pid)?.reporter()
+}
+
+priv fn author(c: Core, client: u64, full: bool) -> Option<Author> {
+    let from = c.clients[seat(c, client)?].side.member()?
+    .Some(Author { from, key: key_at(c, from), full })
+}
+
+/// Why nothing of `by` may be typed in terminal `i` now.
+priv fn bar(c: Core, i: u64, by: Author) -> Option<bc.api.Refusal> needs { std.sys.Fs } {
+    let needed = if by.full { bc.space.Level.Full } else {
+        right_to_send(false, is_agent(c.terms[i]))
+    }
+    barred(c, by.from, needed)
+}
+
+/// Why the client at `i` may not go on with something that needs everything. Only a member can lose a right.
+priv fn member_barred(c: Core, i: u64) -> Option<bc.api.Refusal> {
+    barred(c, c.clients[i].side.member()?, .Full)
+}
+
+/// What `permit` says, for whoever has no call to refuse.
+priv fn barred(c: Core, from: Origin, needed: bc.space.Level) -> Option<bc.api.Refusal> {
+    try {
+        let _ = permit(c, from, .Some(needed))?
+        Option<bc.api.Refusal>.None
+    } catch { why => .Some(why) }
+}
+
+/// The one place that says what a member of a space may ask of this core. Returns the params with the names that this
+/// core knows its terminals by.
+priv fn member_params(
+    c: Core,
+    from: Origin,
+    row: Method,
+    p: std.json.Cursor,
+) -> str needs { std.sys.Fs } fails { bc.api.Refusal, std.json.Bad } {
+    let forced = row.name == "terminal.send"
+        && try { p.decode<bc.ask.Send>()?.force } catch {
+            std.json.Bad { .. } => false,
+        }
+    let needed = if forced {
+        Option<bc.space.Level>.Some(.Full)
+    } else { row.right }
+    let _ = permit(c, from, needed)?
+    let name = called(c, from)
+    let parts = parts_of(
+        p,
+        if row.name == "hello" { ["core", "you"] } else { ["caller", "parent"] },
+    )?
+    for one in ["caller", "parent"] {
+        let .Some(said) = word(p, one)? else { continue }
+        if number(bare(said)) is .None && (one == "parent" || !good_caller(bare(said))) {
+            fail bc.api.refuse("denied", "a $one of another core is one of its terminals")
+        }
+        parts.push(part(one, "${name}/${bare(said)}"))
+    }
+    let own = "{${std.text.join(parts, ",")}}"
+    if row.name == "terminal.send" {
+        let a = std.json.Cursor.new(std.bytes.of_str(own).view_of()).decode<bc.ask.Send>()?
+        if std.text.contains(a.terminal, "/") {
+            fail bc.api.refuse("denied", "another machine reaches only this one")
+        }
+        let agent = is_agent(c.terms[named(c, a.terminal)?])
+        let _ = permit(c, from, .Some(right_to_send(a.force, agent)))?
+    }
+    own
+}
+
+/// The text of a member as an agent gets it, also when the notes are off. The tag comes first and later lines are set in,
+/// so no line can begin a command of the agent.
+priv fn marked(who: str, text: str) -> str {
+    let lines: Vec<str> = []
+    for line in std.text.split(text, "\n") { lines.push(untagged(bc.api.clean(line))) }
+    tag(who, std.text.join(lines, "\n  "), "")
+}
+
+/// `line` with no begin or end of a tag of ours, so nothing in it can speak for somebody else.
+priv fn untagged(line: str) -> str {
+    let out = ""
+    let parts = std.text.split(line, "<")
+    for k in 0..parts.len() {
+        let rest = std.text.trim_start(parts[k])
+        while rest.starts_with("/") { rest = std.text.trim_start(rest[1..rest.len()]) }
+        let ours = k > 0 && std.text.ascii_lower_str(rest).starts_with("bc")
+        out = "$out${if k == 0 { "" } else if ours { "(" } else { "<" }}${parts[k]}"
+    }
+    out
+}
+
+/// The text of `by` for terminal `i`; `.None` when no member wrote it. A program that never reported takes it as
+/// input, so it comes bare.
+priv fn said_by(
+    c: Core,
+    i: u64,
+    by: Option<Author>,
+    text: str,
+    caller: str,
+) -> Option<str> fails { bc.api.Refusal } {
+    let .Some(one) = by else { return .None }
+    let who = origin(c, one.from, caller)?
+    .Some(if c.terms[i].info.reported { marked(who, text) } else { text.clone() })
+}
+
+/// The member at the end of `from` as this machine names it, also after a rename. One without a name here is told by its
+/// key, in words that no machine can have as a name.
+priv fn called(c: Core, from: Origin) -> str {
+    if name_of(c, from) is .Some(name) { return name }
+    let .Some(key) = key_at(c, from) else { return "a member that left" }
+    "member ${std.enc.hex_str(key.raw)[0..KEY_SHOWN]}"
+}
+
+/// Whom the text of a member comes from: the terminal that it named, or the member.
+priv fn origin(c: Core, from: Origin, caller: str) -> str fails { bc.api.Refusal } {
+    let _ = permit(c, from, .Some(.Talk))?
+    in_tag(if caller.is_empty() { called(c, from) } else { caller.clone() })
+}

@@ -1,0 +1,21 @@
+namespace bc.relay
+
+test "a relay listens where its address says, or everywhere when that address is not its own" {
+    provide { bc.native.Quic } {
+        assert door_of("127.0.0.1:7000")?.text() == "127.0.0.1:7000"
+        assert door_of("[::1]:7000")?.text() == "[::1]:7000"
+        for far in ["relay.test:7000", "192.0.2.1:7000", "[2001:db8::1]:7000"] {
+            assert door_of(far)?.text() == "[::]:7000"
+        }
+        for bad in ["relay.test", "relay.test:0", ":7000", "relay test:7000"] {
+            let why = try { door_of(bad)?.text() } catch { bc.args.Misuse { why } => why }
+            assert why.contains("HOST:PORT")
+        }
+    }
+}
+
+test "the rate of a relay is in MiB, and 0 or more than it can count is no limit" {
+    assert bytes_of(1) == 1048576
+    assert bytes_of(64) == 67108864
+    for all in [0u64, 999999999999999999] { assert bytes_of(all) == std.u64.MAX }
+}

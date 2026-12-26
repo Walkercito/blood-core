@@ -1,0 +1,100 @@
+namespace bc.quic
+
+/// A wire between a client and `far` that can lose, repeat and swap packets, and change its own port as a NAT does.
+linear struct Tap {
+    near: std.os.Fd,
+    out: std.os.Fd,
+    client: bc.native.Addr,
+    far: bc.native.Addr,
+    faults: u64,
+    late: Option<Late>,
+    passed: u64,
+}
+
+struct Late { data: std.bytes.Bytes, up: bool }
+
+const HOME: str = "127.0.0.1:0"
+
+fn socket() -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    std.sys.bind_udp(to_socket(to_native(std.sys.SocketAddr.parse(HOME)?)))?
+}
+
+fn address(port: u32) -> bc.native.Addr fails { std.Malformed } {
+    to_native(std.sys.SocketAddr.parse("127.0.0.1:$port")?)
+}
+
+/// `faults` of 100 packets go wrong.
+fn Tap.new(
+    far: bc.native.Addr,
+    faults: u64,
+) -> Tap needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    let near = socket()?
+    let out = socket() catch {
+        e => {
+            std.sys.Net.close_quiet(move near)
+            fail e
+        },
+    }
+    Tap { near, out, client: NOWHERE, far, faults, late: .None, passed: 0 }
+}
+
+fn Tap.at(t: Tap) -> bc.native.Addr needs { bc.native.Quic } fails { std.Malformed } {
+    address(bc.native.Quic.udp_port(t.near.borrow().raw_fd()))?
+}
+
+fn Tap.rebind(mut t: Tap) needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    let old = std.mem.replace(mut t.out, socket()?)
+    std.sys.Net.close_quiet(move old)
+}
+
+fn Tap.close(move t: Tap) needs { std.sys.Net } {
+    let Tap { near, out, .. } = move t
+    std.sys.Net.close_quiet(move near)
+    std.sys.Net.close_quiet(move out)
+}
+
+fn Tap.pass(mut t: Tap, mut dice: std.rand.Rng) needs { bc.native.Quic } {
+    let packet = std.bytes.Bytes.zeroed(bc.native.MAX_PACKET)
+    let from = NOWHERE
+    for up in [true, false] {
+        while true {
+            let fd = if up { t.near.borrow().raw_fd() } else { t.out.borrow().raw_fd() }
+            let n = bc.native.Quic.udp_recv(
+                fd,
+                mut packet.slice_mut(0, bc.native.MAX_PACKET),
+                mut from,
+            )
+            if n < 0 { break }
+            if up { t.client = from }
+            let data = packet.view_range(0, n.to_u64())
+            if dice.below(100) >= t.faults {
+                t.send(data, up)
+                continue
+            }
+            match dice.below(3) {
+                0 => {},
+                1 => {
+                    t.send(data, up)
+                    t.send(data, up)
+                },
+                _ => {
+                    let late = std.mem.replace(mut t.late, .Some(Late { data: copy(data), up }))
+                    if late is .Some(l) { t.send(l.data.view_of(), l.up) }
+                },
+            }
+        }
+    }
+}
+
+fn Tap.send(mut t: Tap, data: [u8], up: bool) needs { bc.native.Quic } {
+    t.passed += 1
+    let _ = if up { bc.native.Quic.udp_send(t.out.borrow().raw_fd(), data, t.far) } else {
+        bc.native.Quic.udp_send(t.near.borrow().raw_fd(), data, t.client)
+    }
+}
+
+fn copy(data: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(data.len())
+    out.push_bytes(data)
+    out
+}

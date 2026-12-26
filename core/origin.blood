@@ -1,0 +1,70 @@
+namespace bc.core
+
+const COMPARED: u64 = 262144
+
+/// W_OK and X_OK of access(2): a file can be made there.
+const MAY_ADD: i32 = 3
+
+pub const SYSTEM: str = "system package manager"
+
+/// Folders of package managers that bring their own update.
+const KEEPERS: Vec<(str, str)> = [
+    ("/Cellar/", "homebrew"),
+    ("/nix/store/", "nix"),
+    ("/mise/installs/", "mise"),
+]
+
+priv fn holder_now(l: Link, terms: [bc.term.Term]) -> Option<bc.api.Holder> needs { std.sys.Fs } {
+    let .Some(who) = l.who else { return .None }
+    let live: u64 = 0
+    for t in terms { if t.live() && l.ids.contains(t.id) { live += 1 } }
+    .Some(
+        bc.api.Holder {
+            pid: who.pid,
+            instance: who.instance.clone(),
+            current: same_program("/proc/${who.pid}/exe", bc.child.SELF) ?? false,
+            terminals: live,
+        },
+    )
+}
+
+/// A copy of the same program is the same: an update may put one in the place of the other.
+fn same_program(one: str, other: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let a = std.sys.Fs.open(one, .Read)?
+    defer std.sys.Fs.close_quiet(move a)
+    let b = std.sys.Fs.open(other, .Read)?
+    defer std.sys.Fs.close_quiet(move b)
+    let left = std.sys.Fs.stat_fd(a)?
+    let right = std.sys.Fs.stat_fd(b)?
+    if left.dev == right.dev && left.inode == right.inode { return true }
+    if left.len != right.len { return false }
+    let at: u64 = 0
+    while at < left.len {
+        let n = std.num.min(COMPARED, left.len - at)
+        if std.sys.Fs.read_exact_at(a, at, n)? != std.sys.Fs.read_exact_at(b, at, n)? {
+            return false
+        }
+        at += n
+    }
+    true
+}
+
+/// Who brought this program and updates it, or nothing when `bc update` may.
+priv fn installed_by() -> Option<str> needs { std.sys.Fs, std.os.Libc } {
+    let path = std.sys.Fs.read_link(bc.child.SELF) catch {
+        std.sys.IoError { .. } => { return .None },
+    }
+    keeper_of(std.text.strip_suffix(path, DELETED) ?? path)
+}
+
+/// The same for the program at `path`.
+pub fn keeper_of(path: str) -> Option<str> needs { std.os.Libc } {
+    for (folder, name) in KEEPERS { if path.contains(folder) { return .Some(name.clone()) } }
+    if may_replace(std.path.parent(path) ?? "/") ?? true { .None } else { .Some(SYSTEM.clone()) }
+}
+
+priv fn may_replace(folder: str) -> bool needs { std.os.Libc } fails { std.os.Errno } {
+    let dir = std.os.DirFd.open_dir(folder)?
+    defer std.os.DirFd.close_quiet(move dir)
+    dir.access_bytes(b".", MAY_ADD)
+}

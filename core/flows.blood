@@ -1,0 +1,618 @@
+namespace bc.core
+
+/// At the same time for one line, so that its other channels stay for terminals.
+const MAX_FLOWS: u64 = 32
+
+/// A stream puts nothing more on a line that has this much to send: a key typed in a terminal waits behind it.
+const FLOW_ROOM: u64 = 131072
+
+/// `F_DUPFD_CLOEXEC`
+const DUP_CLOSED: i32 = 1030
+
+/// What another core streams here.
+enum Target {
+    Program(Own),
+    /// A port of this computer. No other address: a member reaches this computer, not its network.
+    Port(u16),
+}
+
+enum Stage {
+    /// The next step starts it.
+    New,
+    /// Waits for the port. With `true` it is the last address to try.
+    Dialing(bool),
+    Open,
+    /// How it ended, as a `bc.api.StreamEnd`. What it wrote goes first.
+    Over(str),
+}
+
+/// A program or a port behind a channel of another core.
+linear struct Flow {
+    /// The line, or `NOBODY` once that does not want it any more: a program stays until it has exited.
+    client: u64,
+    channel: u32,
+    request: str,
+    target: Target,
+    stage: Stage,
+    /// The first of four tokens: output, errors, exit, feed.
+    token: u64,
+    /// Bytes that may still go to the other core.
+    credit: u64,
+    /// One at most, and only for a program.
+    kid: Vec<bc.child.Child>,
+    /// One at most, and only for a port: the reading half.
+    port: Vec<std.os.Fd>,
+    /// One at most: where the input goes. None once nothing takes it any more; then it is dropped.
+    feed: Vec<std.os.Fd>,
+    feed_watch: bc.conn.Watch,
+    input: std.bytes.Bytes,
+    /// No more input comes.
+    fed: bool,
+    /// Input that is done, and not yet given back as credit.
+    owed: u64,
+    out: Sink,
+    err: Sink,
+    /// The other core knows that the output is over.
+    told: bool,
+}
+
+/// Takes in a `stream.open` from another core. The bytes follow on the channel in the answer.
+priv fn open_flow(
+    mut c: Core,
+    i: u64,
+    request: str,
+    a: bc.ask.StreamOpen,
+) -> str needs { std.sys.Env, std.sys.Fs, std.os.Libc } fails { bc.api.Refusal } {
+    if a.on is .Some(_) || c.clients[i].side == .Local || !c.clients[i].framed {
+        fail no_stream(a.on)
+    }
+    let target = target_of(a, c.desktop.known)?
+    let client = c.clients[i].id
+    let open: u64 = 0
+    for f in c.flows { if f.client == client { open += 1 } }
+    if open >= MAX_FLOWS {
+        fail bc.api.refuse("unavailable", "${MAX_FLOWS} streams are already open on this line")
+    }
+    if target is .Program(_) { check_jobs(c, client)? }
+    let channel = open_channel(mut c, i)?
+    let token = c.next_client
+    c.next_client += 4
+    c.flows.push_linear(
+        Flow {
+            client,
+            channel,
+            request: request.clone(),
+            target,
+            stage: .New,
+            token,
+            credit: bc.wire.FIRST_CREDIT,
+            kid: Vec.new(),
+            port: Vec.new(),
+            feed: Vec.new(),
+            feed_watch: bc.conn.IDLE,
+            input: std.bytes.Bytes.new(),
+            fed: false,
+            owed: 0,
+            out: sink(PIPE_MAX * 2),
+            err: sink(PIPE_MAX * 2),
+            told: false,
+        },
+    )
+    std.json.encode(bc.api.StreamOpened { ready: true, channel })
+}
+
+/// This core opens a stream only for another one.
+priv fn no_stream(on: Option<str>) -> bc.api.Refusal {
+    let .Some(name) = on else {
+        return bc.api.refuse("invalid_params", "name the machine that the stream goes to in on")
+    }
+    bc.api.advise(
+        "invalid_params",
+        "${bc.api.clip(bc.api.clean(name), MAX_NAME)} is this machine, and a stream goes to another one",
+        "leave out bc and --on: the command and the port are here already",
+    )
+}
+
+/// The one check of what a stream is for, on both sides of the line.
+priv fn target_of(
+    a: bc.ask.StreamOpen,
+    desktop: std.Map<str, str>,
+) -> Target needs { std.sys.Env, std.sys.Fs, std.os.Libc } fails { bc.api.Refusal } {
+    check_stream(a)?
+    if a.port is .Some(port) { return .Port(port) }
+    .Program(planned(desktop, a.argv, a.line, a.cwd, std.Map.new())?)
+}
+
+priv fn check_stream(a: bc.ask.StreamOpen) fails { bc.api.Refusal } {
+    let bare = a.argv.is_empty() && a.line is .None
+    let good = if a.kind == "tcp" {
+        (a.port ?? 0) > 0 && bare && a.cwd is .None
+    } else { a.kind == "exec" && a.port is .None && (a.argv.is_empty() == (a.line is .Some(_))) }
+    if !good {
+        fail bc.api.refuse("invalid_params", "give tcp with port, or exec with argv or line")
+    }
+}
+
+priv fn flows_of(c: Core, client: u64) -> u64 {
+    let n: u64 = 0
+    for f in c.flows { if f.client == client { n += 1 } }
+    n
+}
+
+/// Starts what was asked for since the last step.
+priv fn start_flows(
+    mut c: Core,
+) needs { std.sys.Poll, std.sys.Net, std.os.Libc, std.sys.ProcSys, bc.pidfd.Sys, std.sys.Unix } fails { std.sys.IoError } {
+    for i in 0..c.flows.len() {
+        if !(c.flows[i].stage is .New) { continue }
+        let .Some(at) = seat(c, c.flows[i].client) else { continue }
+        if member_barred(c, at) is .Some(why) {
+            c.flows[i].fault(why)
+            continue
+        }
+        match c.flows[i].target {
+            .Port(port) => dial_port(mut c, i, port, false)?,
+            .Program(own) => run_flow(mut c, i, own.clone())?,
+        }
+    }
+}
+
+priv fn run_flow(
+    mut c: Core,
+    i: u64,
+    own: Own,
+) needs { std.sys.Poll, std.sys.Net, std.os.Libc, std.sys.ProcSys, bc.pidfd.Sys, std.sys.Unix } fails { std.sys.IoError } {
+    let started = try { Option.Some(bc.child.start_fed(own.argv, own.cwd, own.env)?) } catch {
+        std.sys.IoError { kind, .. } => {
+            c.flows[i].fault(not_started(own.argv[0], kind))
+            Option<(bc.child.Child, std.os.Fd)>.None
+        },
+        std.os.Errno { code } => {
+            c.flows[i].fault(not_started(own.argv[0], std.sys.io_of(code, "").kind))
+            Option<(bc.child.Child, std.os.Fd)>.None
+        },
+    }
+    let .Some((kid, feed)) = move started else { return }
+    c.flows[i].kid.push_linear(move kid)
+    c.flows[i].feed.push_linear(move feed)
+    c.flows[i].stage = .Open
+    std.sys.Poll.register_fd(
+        mut c.poller,
+        c.flows[i].kid[0].exit.borrow(),
+        std.sys.Token { raw: c.flows[i].token + 2 },
+        std.sys.Interest.of(.Readable),
+    )?
+}
+
+/// Goes on with the second address when the first one refuses: a program may listen on only one of them.
+priv fn dial_port(
+    mut c: Core,
+    i: u64,
+    port: u16,
+    last: bool,
+) needs { std.sys.Poll, std.sys.Net, std.os.Libc } fails { std.sys.IoError } {
+    if last && !has_v6() {
+        c.flows[i].fault(unanswered(port))
+        return
+    }
+    let to = if last { std.sys.SocketAddr.localhost_v6(port) } else {
+        std.sys.SocketAddr.localhost(port)
+    }
+    let begun = try { Option.Some(std.sys.Net.connect_start(to)?) } catch {
+        std.sys.IoError { .. } => Option<std.os.TcpConnectStart>.None,
+    }
+    let .Some(start) = move begun else {
+        if last { c.flows[i].fault(unanswered(port)) } else { dial_port(mut c, i, port, true)? }
+        return
+    }
+    match move start {
+        .Connected { fd } => {
+            c.flows[i].feed.push_linear(move fd)
+            c.flows[i].join()
+        },
+        .InProgress { fd } => {
+            c.flows[i].feed.push_linear(move fd)
+            c.flows[i].stage = .Dialing(last)
+        },
+    }
+}
+
+/// Where IPv6 is off on the loopback device, as some VPNs do it, the system looks for `::1` in the network: what is
+/// said would leave this computer, and the refusal would take minutes.
+priv fn has_v6() -> bool needs { std.sys.Net } {
+    try {
+        std.sys.Net.close_quiet(
+            std.sys.Net.listen(std.sys.SocketAddr.localhost_v6(0), std.sys.ListenOptions {})?,
+        )
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn unanswered(port: u16) -> bc.api.Refusal {
+    bc.api.advise(
+        "unavailable",
+        "nothing answers on port ${port} there",
+        "start the server there first; it must listen on the loopback address",
+    )
+}
+
+/// The port has answered. Each half gets its own descriptor, because the loop watches them apart.
+fn Flow.join(mut f: Flow) needs { std.os.Libc } {
+    let raw = f.feed[0].borrow().raw_fd()
+    let half = std.os.Libc.fcntl(raw, DUP_CLOSED, 0) catch {
+        std.os.Errno { code } => {
+            f.fault(bc.api.refuse("io", "no connection there: ${std.sys.io_of(code, "").kind}"))
+            return
+        },
+    }
+    f.port.push_linear(std.os.from_raw(half))
+    f.stage = .Open
+}
+
+/// Ends it with an error, once what it wrote is sent.
+fn Flow.fault(mut f: Flow, why: bc.api.Refusal) {
+    f.stage = .Over(std.json.encode(bc.api.StreamEnd { error: .Some(why.clone()) }))
+}
+
+fn Flow.fill(mut f: Flow) needs { std.sys.Fs } {
+    let _ = if !f.kid.is_empty() { f.out.fill(f.kid[0].out) } else if !f.port.is_empty() {
+        f.out.fill(f.port[0])
+    } else { 0 }
+}
+
+/// An event for a stream. `false` when the token is not of one.
+priv fn attend_flow(
+    mut c: Core,
+    token: u64,
+) -> bool needs { std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.ProcSys, std.os.Libc } fails { std.sys.IoError } {
+    for i in 0..c.flows.len() {
+        if token < c.flows[i].token || token > c.flows[i].token + 3 { continue }
+        match token - c.flows[i].token {
+            0 => c.flows[i].fill(),
+            1 => {
+                if !c.flows[i].kid.is_empty() {
+                    let _ = c.flows[i].err.fill(c.flows[i].kid[0].err)
+                }
+            },
+            2 => conclude_flow(mut c, i)?,
+            _ => {
+                if c.flows[i].stage is .Dialing(last) { dialed(mut c, i, last)? }
+            },
+        }
+        return true
+    }
+    false
+}
+
+priv fn dialed(
+    mut c: Core,
+    i: u64,
+    last: bool,
+) needs { std.sys.Poll, std.sys.Net, std.os.Libc } fails { std.sys.IoError } {
+    let good = try {
+        std.sys.Net.connect_finish(c.flows[i].feed[0])?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if good {
+        c.flows[i].join()
+        return
+    }
+    starve(mut c, i)?
+    let .Port(port) = c.flows[i].target else { return }
+    if last { c.flows[i].fault(unanswered(port)) } else { dial_port(mut c, i, port, true)? }
+}
+
+/// The program has exited, and with it what it left behind in its group.
+priv fn conclude_flow(
+    mut c: Core,
+    i: u64,
+) needs { std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.ProcSys } fails { std.sys.IoError } {
+    if c.flows[i].kid.is_empty() { return }
+    c.flows[i].out.drain(c.flows[i].kid[0].out)
+    c.flows[i].err.drain(c.flows[i].kid[0].err)
+    let ending = c.flows[i].kid[0].ending()
+    release_flow(mut c, i)?
+    if ending.errno is .Some(code) && c.flows[i].target is .Program(own) {
+        let why = not_started(own.argv[0], std.sys.io_of(code, "").kind)
+        c.flows[i].fault(why)
+        return
+    }
+    let end = bc.api.StreamEnd {}
+    match std.sys.wait_exit(ending.status ?? UNKNOWN) {
+        .Code { code } => { end.code = .Some(code.to_i32()) },
+        .Signal { number } => { end.signal = .Some(number.to_i32()) },
+        .Unknown => {},
+    }
+    c.flows[i].stage = .Over(std.json.encode(end))
+}
+
+/// Gives back the descriptors of flow `i`. A program that still runs ends with that.
+priv fn release_flow(
+    mut c: Core,
+    i: u64,
+) needs { std.sys.Poll, std.sys.Net } fails { std.sys.IoError } {
+    c.flows[i].out.open = false
+    c.flows[i].err.open = false
+    watch_flow(mut c, i)?
+    starve(mut c, i)?
+    if c.flows[i].port.try_remove(0) is .Some(fd) { std.sys.Net.close_quiet(move fd) }
+    if c.flows[i].kid.is_empty() { return }
+    std.sys.Poll.deregister_fd(mut c.poller, c.flows[i].kid[0].exit.borrow())?
+    if c.flows[i].kid.try_remove(0) is .Some(kid) { bc.child.Child.close(move kid) }
+}
+
+/// Nothing takes the input any more. What comes still counts as done, or the other core would wait.
+priv fn starve(
+    mut c: Core,
+    i: u64,
+) needs { std.sys.Poll, std.sys.Net } fails { std.sys.IoError } {
+    c.flows[i].owed += c.flows[i].input.len()
+    c.flows[i].input.clear()
+    if c.flows[i].feed.is_empty() { return }
+    bc.conn.watch(
+        mut c.poller,
+        c.flows[i].feed[0].borrow().raw_fd(),
+        std.sys.Token { raw: c.flows[i].token + 3 },
+        mut c.flows[i].feed_watch,
+        bc.conn.IDLE,
+    )?
+    let .Some(fd) = c.flows[i].feed.try_remove(0) else { return }
+    std.sys.Net.shutdown_write(fd) ?? ()
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// Its pipes are read only when what came before is sent, so a program that nobody reads stands still.
+priv fn watch_flow(mut c: Core, i: u64) needs { std.sys.Poll } fails { std.sys.IoError } {
+    let token = c.flows[i].token
+    let more = c.flows[i].out.open && c.flows[i].out.bytes.is_empty()
+    let out = bc.conn.Watch { read: more, write: false, hangup: false }
+    let kid = !c.flows[i].kid.is_empty()
+    if kid || !c.flows[i].port.is_empty() {
+        bc.conn.watch(
+            mut c.poller,
+            if kid { c.flows[i].kid[0].out.borrow().raw_fd() } else {
+                c.flows[i].port[0].borrow().raw_fd()
+            },
+            std.sys.Token { raw: token },
+            mut c.flows[i].out.watch,
+            out,
+        )?
+    }
+    if kid {
+        let more = c.flows[i].err.open && c.flows[i].err.bytes.is_empty()
+        bc.conn.watch(
+            mut c.poller,
+            c.flows[i].kid[0].err.borrow().raw_fd(),
+            std.sys.Token { raw: token + 1 },
+            mut c.flows[i].err.watch,
+            bc.conn.Watch { read: more, write: false, hangup: false },
+        )?
+    }
+    if c.flows[i].feed.is_empty() { return }
+    bc.conn.watch(
+        mut c.poller,
+        c.flows[i].feed[0].borrow().raw_fd(),
+        std.sys.Token { raw: token + 3 },
+        mut c.flows[i].feed_watch,
+        bc.conn.Watch {
+            read: false,
+            write: c.flows[i].stage is .Dialing(_) || !c.flows[i].input.is_empty(),
+            hangup: false,
+        },
+    )?
+}
+
+/// Moves what can move, and ends what is over.
+priv fn settle_flows(
+    mut c: Core,
+) needs { std.sys.Poll, std.sys.Net, std.os.Libc } fails { std.sys.IoError } {
+    let n = c.flows.len()
+    for k in 0..n {
+        let i = (c.turn + k) % n
+        feed_flow(mut c, i)?
+        give_flow(mut c, i)
+    }
+    let i: u64 = 0
+    while i < c.flows.len() {
+        if !flow_done(mut c, i) {
+            watch_flow(mut c, i)?
+            i += 1
+            continue
+        }
+        release_flow(mut c, i)?
+        if c.flows.try_remove(i) is .Some(one) { close_flow(move one) }
+    }
+}
+
+/// Hands input `i` to its program or port.
+priv fn feed_flow(
+    mut c: Core,
+    i: u64,
+) needs { std.sys.Poll, std.sys.Net, std.os.Libc } fails { std.sys.IoError } {
+    if !(c.flows[i].stage is .Open) { return }
+    if !c.flows[i].feed.is_empty() {
+        let fd = c.flows[i].feed[0].borrow().raw_fd()
+        let refused = false
+        while !c.flows[i].input.is_empty() && !refused {
+            let took = std.os.Libc.write(fd, c.flows[i].input.view_of()) catch {
+                std.os.Errno { code } => match std.sys.io_of(code, "").kind {
+                    .WouldBlock => break,
+                    _ => {
+                        refused = true
+                        0
+                    },
+                },
+            }
+            c.flows[i].input.consume(took.to_u64())
+            c.flows[i].owed += took.to_u64()
+        }
+        if refused || c.flows[i].fed && c.flows[i].input.is_empty() { starve(mut c, i)? }
+    }
+    if c.flows[i].owed < bc.wire.CREDIT_LUMP { return }
+    let .Some(l) = seat(c, c.flows[i].client) else { return }
+    bc.wire.push_u32(
+        mut c.clients[l].conn.tx,
+        c.flows[i].channel,
+        bc.wire.CREDIT,
+        c.flows[i].owed.to_u32(),
+    )
+    c.flows[i].owed = 0
+}
+
+/// Sends output, a piece of each kind in turn.
+priv fn give_flow(mut c: Core, i: u64) {
+    let .Some(l) = seat(c, c.flows[i].client) else { return }
+    let channel = c.flows[i].channel
+    let more = true
+    while more {
+        let err = send_piece(
+            mut c.clients[l],
+            channel,
+            bc.wire.ERRORS,
+            mut c.flows[i].err.bytes,
+            mut c.flows[i].credit,
+        )
+        let out = send_piece(
+            mut c.clients[l],
+            channel,
+            bc.wire.DATA,
+            mut c.flows[i].out.bytes,
+            mut c.flows[i].credit,
+        )
+        more = err || out
+    }
+    if c.flows[i].told || c.flows[i].out.open || c.flows[i].out.broken
+        || !c.flows[i].out.bytes.is_empty() || !(c.flows[i].stage is .Open) { return }
+    c.flows[i].told = true
+    c.clients[l].put(channel, bc.wire.END, [])
+}
+
+/// `false` when nothing went.
+priv fn send_piece(
+    mut to: Client,
+    channel: u32,
+    kind: u8,
+    mut from: std.bytes.Bytes,
+    mut credit: u64,
+) -> bool {
+    let n = std.num.min(std.num.min(from.len(), credit), bc.wire.MAX_PIECE)
+    if n == 0 || to.conn.backlog() >= FLOW_ROOM { return false }
+    to.put(channel, kind, from.view_range(0, n))
+    from.consume(n)
+    credit -= n
+    true
+}
+
+/// Whether flow `i` can go. It says to the other core how it ended.
+priv fn flow_done(mut c: Core, i: u64) -> bool {
+    let .Some(l) = seat(c, c.flows[i].client) else { return c.flows[i].kid.is_empty() }
+    if c.flows[i].stage is .Open && !c.flows[i].port.is_empty() {
+        if c.flows[i].out.broken {
+            c.flows[i].fault(bc.api.refuse("io", "the connection there was cut"))
+        } else if c.flows[i].told && c.flows[i].feed.is_empty() {
+            c.flows[i].stage = .Over(std.json.encode(bc.api.StreamEnd {}))
+        }
+    }
+    let .Over(end) = c.flows[i].stage else { return false }
+    if !c.flows[i].out.bytes.is_empty() || !c.flows[i].err.bytes.is_empty() { return false }
+    close_channel(mut c.clients[l], c.flows[i].channel, end)
+    true
+}
+
+/// Whether a stream could go on without news from anywhere.
+priv fn flows_ready(c: Core) -> bool {
+    for f in c.flows {
+        if f.credit == 0 || f.out.bytes.is_empty() && f.err.bytes.is_empty() { continue }
+        let .Some(l) = seat(c, f.client) else { continue }
+        if c.clients[l].conn.backlog() < FLOW_ROOM { return true }
+    }
+    false
+}
+
+/// A frame from the other core. `.None` when the channel is not one of a flow, and `false` when it breaks the protocol.
+priv fn flow_frame(
+    mut c: Core,
+    i: u64,
+    head: bc.frame.Head,
+    payload: [u8],
+) -> Option<bool> needs { std.sys.Net, std.sys.ProcSys } {
+    let client = c.clients[i].id
+    for k in 0..c.flows.len() {
+        if c.flows[k].client != client || c.flows[k].channel != head.channel { continue }
+        if member_barred(c, i) is .Some(why) {
+            cut_flow(mut c, k, why)
+            return .Some(true)
+        }
+        if head.kind == bc.wire.CLOSE {
+            c.flows[k].drop()
+            return .Some(true)
+        }
+        return .Some(c.flows[k].hear(head.kind, payload))
+    }
+    .None
+}
+
+fn Flow.hear(mut f: Flow, kind: u8, payload: [u8]) -> bool {
+    if kind == bc.wire.CREDIT {
+        if payload.len() != 4 { return false }
+        f.credit += std.bytes.load_u32_le(payload, 0).to_u64()
+        return f.credit <= bc.wire.FIRST_CREDIT
+    }
+    if f.fed { return false }
+    if kind == bc.wire.END {
+        f.fed = true
+        return payload.len() == 0
+    }
+    let held = f.input.len() + f.owed + payload.len()
+    if kind != bc.wire.DATA || payload.len() > bc.wire.MAX_PIECE || held > bc.wire.FIRST_CREDIT {
+        return false
+    }
+    if f.feed.is_empty() && (f.stage is .Open || f.stage is .Over(_)) {
+        f.owed += payload.len()
+    } else { f.input.push_bytes(payload) }
+    true
+}
+
+/// The other core does not want it any more.
+fn Flow.drop(mut f: Flow) needs { std.sys.Net, std.sys.ProcSys } {
+    f.client = NOBODY
+    f.out.open = false
+    f.err.open = false
+    if !f.kid.is_empty() { f.kid[0].stop() }
+}
+
+/// Ends it from this side.
+priv fn cut_flow(
+    mut c: Core,
+    k: u64,
+    why: bc.api.Refusal,
+) needs { std.sys.Net, std.sys.ProcSys } {
+    if seat(c, c.flows[k].client) is .Some(l) {
+        close_channel(
+            mut c.clients[l],
+            c.flows[k].channel,
+            std.json.encode(bc.api.StreamEnd { error: .Some(why.clone()) }),
+        )
+    }
+    c.flows[k].drop()
+}
+
+/// A line that broke takes its streams with it, or that of one `request`.
+priv fn drop_flows(
+    mut c: Core,
+    client: u64,
+    request: Option<str>,
+) needs { std.sys.Net, std.sys.ProcSys } {
+    for k in 0..c.flows.len() {
+        if c.flows[k].client != client
+            || !(request is .None || request == .Some(c.flows[k].request.clone())) { continue }
+        c.flows[k].drop()
+    }
+}
+
+priv fn close_flow(move one: Flow) needs { std.sys.Net } {
+    let Flow { kid, port, feed, .. } = move one
+    for x in move kid { bc.child.Child.close(move x) }
+    for x in move port { std.sys.Net.close_quiet(move x) }
+    for x in move feed { std.sys.Net.close_quiet(move x) }
+}

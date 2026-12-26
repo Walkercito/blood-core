@@ -1,0 +1,111 @@
+namespace bc.space
+
+/// Whom this core talks to, and what they may do on it. `space` is the id of the space they came from.
+@derive(Eq)
+pub struct Caller {
+    pub key: bc.key.Key,
+    pub name: str,
+    pub space: [u8; 32],
+    pub level: Level,
+    pub until: u64,
+}
+
+pub fn Member.is_over(m: Member, clock: u64) -> bool { m.until != NEVER && m.until <= clock }
+
+/// `theirs` is the space that the caller speaks for: this one, or one where both name each other. `None`: a stranger, or
+/// a key that was removed here, whatever other space it is in.
+pub fn State.caller(
+    home: State,
+    me: bc.key.Key,
+    key: bc.key.Key,
+    theirs: State,
+    clock: u64,
+) -> Option<Caller> {
+    let own = home.member(me)?
+    if own.is_over(clock) { return .None }
+    if home.revoked.contains(key) { return .None }
+    let m = theirs.member(key)?
+    if m.is_over(clock) { return .None }
+    let level = lower(m.rights.gets, own.rights.gives)
+    if theirs.id != home.id {
+        let link = home.links.find(|x| x.space == theirs.id)?
+        if !theirs.links.any(|x| x.space == home.id) { return .None }
+        level = lower(level, link.gets)
+    }
+    .Some(Caller { key, name: m.name.clone(), space: theirs.id, level, until: m.until })
+}
+
+/// What is left of `rights`, which a member of `theirs` has there, between that space and this one.
+pub fn State.across(home: State, theirs: State, rights: Rights) -> Rights {
+    if theirs.id == home.id { return rights }
+    let none = Rights { gets: .Nothing, gives: .Nothing }
+    let .Some(here) = home.links.find(|x| x.space == theirs.id) else { return none }
+    let .Some(there) = theirs.links.find(|x| x.space == home.id) else { return none }
+    Rights { gets: lower(rights.gets, here.gets), gives: lower(rights.gives, there.gets) }
+}
+
+/// The commands that give the caller `needed` on `me`. The lowest of up to three levels counts, so more than one can be
+/// in the way.
+pub fn State.remedy(
+    home: State,
+    me: bc.key.Key,
+    key: bc.key.Key,
+    theirs: State,
+    needed: Level,
+) -> str {
+    let ways: Vec<str> = []
+    let level = needed.word()
+    if theirs.member(key) is .Some(m) && m.rights.gets < needed {
+        ways.push("bc space rights ${m.name} --gets ${level}")
+    }
+    if home.member(me) is .Some(own) && own.rights.gives < needed {
+        ways.push("bc space rights ${own.name} --gives ${level}")
+    }
+    if theirs.id != home.id && home.links.find(|x| x.space == theirs.id) is .Some(link)
+        && link.gets < needed {
+        ways.push("bc space link <card of ${theirs.name}> --gets ${level}")
+    }
+    "an admin can change it: ${std.text.join(ways, "; ")}"
+}
+
+/// The same question for a relay of this space, which is no member: it lets the same cores in and offers no calls.
+pub fn State.client(home: State, key: bc.key.Key, theirs: State, clock: u64) -> Option<Caller> {
+    if home.revoked.contains(key) { return .None }
+    let m = theirs.member(key)?
+    if m.is_over(clock) { return .None }
+    if theirs.id != home.id
+        && !(home.links.any(|x| x.space == theirs.id) && theirs.links.any(|x| x.space == home.id)) {
+        return .None
+    }
+    .Some(Caller { key, name: m.name.clone(), space: theirs.id, level: .Nothing, until: m.until })
+}
+
+pub fn Level.word(l: Level) -> str {
+    match l { .Nothing => "none", .See => "see", .Talk => "talk", .Full => "full" }
+}
+
+/// Returns when a call that needs this right may go on. `None`: no other machine may make this call, whatever its right.
+/// Ask again right before text is typed: the agent can end while the text waits, and then the call needs more.
+pub fn may(needed: Option<Level>, caller: Option<Caller>, clock: u64) fails { Refusal } {
+    let .Some(who) = caller else {
+        fail refuse(
+            "not_member",
+            "this core does not know the caller; join its space or link the two spaces",
+        )
+    }
+    if who.until != NEVER && who.until <= clock {
+        fail refuse(
+            "expired",
+            "the membership of ${who.name} is over; ask an admin of its space for more time",
+        )
+    }
+    let .Some(level) = needed else {
+        fail refuse("not_offered", "this call is not offered to other machines")
+    }
+    if level == .Nothing || who.level < level {
+        fail refuse(
+            "not_allowed",
+            "this needs the right '${level.word()}' here and ${who.name} has '${who.level.word()}'",
+        )
+    }
+}

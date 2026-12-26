@@ -1,0 +1,53 @@
+namespace bc.net
+
+/// Every kind that bc had when this was written. A new kind there needs no change here.
+const KINDS: Vec<str> = [
+    "busy",
+    "config",
+    "conflict",
+    "denied",
+    "internal",
+    "invalid_params",
+    "io",
+    "machine_unknown",
+    "too_many",
+    "unavailable",
+]
+const CALL: str = "refuse("
+const MAX_SOURCE: u64 = 1048576
+
+/// Reads the sources, so a code that someone adds without a step is found.
+test "every code that a space refuses with has one step, and no step is without a code" {
+    provide { std.sys.Host } {
+        let source = ""
+        for dir in ["space", "net"] {
+            for entry in std.sys.Fs.list(dir)? {
+                let name = entry.name.clone()
+                if !name.ends_with(".blood") || name.ends_with("_tests.blood")
+                    || name == "steps.blood" { continue }
+                source.push(
+                    std.sys.Fs.read_regular_bounded("$dir/$name", MAX_SOURCE)?.into_str_lossy(),
+                )
+            }
+        }
+        let missing: Vec<str> = []
+        let parts = std.text.split(source, CALL)
+        assert parts.len() > STEPS.len()
+        for i in 1..parts.len() {
+            let given = std.text.trim(parts[i])
+            if !given.starts_with("\"") { continue }
+            let code = std.text.split(given, "\"")[1].clone()
+            if step_after(code) is .None { missing.push(code) }
+        }
+        assert missing == []
+        for i in 0..STEPS.len() {
+            assert source.contains("\"${STEPS[i].code}\"") && KINDS.contains(STEPS[i].kind)
+                && !STEPS[i].next.is_empty()
+            assert i == 0 || STEPS[i - 1].code < STEPS[i].code
+        }
+    }
+}
+
+test "a word that a peer made up has no step" {
+    assert step_after("") is .None && step_after("disk ") is .None
+}

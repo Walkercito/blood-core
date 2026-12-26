@@ -1,0 +1,222 @@
+namespace bc.listing
+
+const HEADS: Vec<str> = ["", "NAME", "AGENT", "TEMPLATE", "WHERE", "STATUS"]
+const INDENT: str = "  "
+
+/// The columns that give way when a line is too long, the first one first, and how short one can be. The address
+/// and the status always stay.
+const YIELDS: Vec<u64> = [4, 3, 2, 1]
+const SHORTEST: u64 = 3
+
+/// The terminals as a person reads them, children below their parent, in lines of at most `width` characters.
+/// A column that holds nothing is left out, and one that has no room too.
+/// `home` is the folder that is written `~`.
+pub fn table(all: bc.api.Terminals, width: u64, home: str) -> str {
+    let out = ""
+    if all.terminals.is_empty() { out = "no live terminals\n" } else {
+        let rows: Vec<Vec<str>> = [HEADS.clone()]
+        let kin = all.terminals.map { t =>
+            Kin { address: t.address.clone(), parent: t.parent.clone() }
+        }
+        for (i, depth) in family(kin) {
+            let t = all.terminals[i]
+            let cells: Vec<str> = [
+                "${std.text.repeat(INDENT, depth)}${bc.api.clean(t.address)}",
+            ]
+            cells.append_move(facts(t, home))
+            cells.push(status(t))
+            rows.push(cells)
+        }
+        let lines = laid_out(rows)
+        for c in YIELDS {
+            let over = longest(lines).saturating_sub(width)
+            if over == 0 { break }
+            let room = longest(rows.map { row => row[c].clone() }).saturating_sub(over)
+            for row in mut rows {
+                row[c] = if room < SHORTEST { "" } else { cut(row[c], room) }
+            }
+            lines = laid_out(rows)
+        }
+        for line in lines { out = "${out}${cut(line, width)}\n" }
+    }
+    for m in all.machines ?? [] {
+        if m.state == "connected" { continue }
+        let why = if m.why is .Some(w) { " (${w})" } else { "" }
+        let next = if m.hint is .Some(h) { "; ${h}" } else { "" }
+        out = "${out}${cut(bc.api.clean("${m.name}: ${m.state}${why}${next}"), width)}\n"
+    }
+    if all.hidden_finished > 0 { out = "${out}${all.hidden_finished} finished hidden (--all)\n" }
+    out
+}
+
+/// The rows in columns, without those that are empty below their head.
+priv fn laid_out(rows: [Vec<str>]) -> Vec<str> {
+    let used: Vec<u64> = []
+    for c in 0..HEADS.len() {
+        if rows[1..rows.len()].any(|r| !r[c].is_empty()) { used.push(c) }
+    }
+    let shown = rows.to_vec().map { row => used.map { c => row[c].clone() } }
+    let widths = std.text.column_widths(shown.clone())
+    shown.map { row =>
+        let line = ""
+        std.text.push_row(mut line, row, widths)
+        std.text.trim_end(line)
+    }
+}
+
+priv fn longest(lines: [str]) -> u64 {
+    let most: u64 = 0
+    for line in lines { most = std.num.max(most, std.text.char_count(line)) }
+    most
+}
+
+/// One terminal as a person reads it.
+pub fn card(t: bc.api.Terminal) -> str {
+    let labels: Vec<str> = []
+    for (k, v) in t.labels.entries() { labels.push("${k}=${v}") }
+    let lines = [
+        "${t.address} ${t.state}, ${status(t)} (turn ${t.turn})",
+        "  name: ${t.name ?? "-"}",
+        "  parent: ${t.parent ?? "-"}",
+        "  command: ${std.text.join(t.argv, " ")}",
+        "  cwd: ${t.cwd}",
+        "  pid: ${if t.pid is .Some(pid) { "$pid" } else { "-" }}",
+        "  labels: ${if labels.is_empty() { "-" } else { std.text.join(labels, " ") }}",
+    ].to_vec()
+    if t.template is .Some(name) { lines.push("  template: $name") }
+    if t.first_message is .Some(first) && !first.sent {
+        lines.push("  first message NOT sent: ${first.reason ?? "?"}")
+    }
+    std.text.join(lines.map { line => bc.api.clean(line) }, "\n")
+}
+
+/// Who stands below whom.
+pub struct Kin { address: str, parent: Option<str> }
+
+/// The order of the rows, each with its depth. Another machine says what it likes about parents, so a circle of
+/// them must neither hang this nor hide a row.
+pub fn family(list: [Kin]) -> Vec<(u64, u64)> {
+    let below = std.Map<str, Vec<u64>>.new()
+    let known = std.Map<str, bool>.new()
+    for t in list { known.insert(t.address.clone(), true) }
+    let next: Vec<(u64, u64)> = []
+    for k in 0..list.len() {
+        let i = list.len() - 1 - k
+        if list[i].parent is .Some(p) && p != list[i].address && known.contains(p) {
+            let those = below.remove(p) ?? []
+            those.push(i)
+            below.insert(p.clone(), those)
+        } else { next.push((i, 0)) }
+    }
+    let seen: Vec<bool> = []
+    for _ in list { seen.push(false) }
+    let out: Vec<(u64, u64)> = []
+    while !next.is_empty() {
+        let (i, depth) = next.try_remove(next.len() - 1) ?? (0, 0)
+        if seen[i] { continue }
+        seen[i] = true
+        out.push((i, depth))
+        for child in below.remove(list[i].address) ?? [] { next.push((child, depth + 1)) }
+    }
+    for i in 0..list.len() { if !seen[i] { out.push((i, 0)) } }
+    out
+}
+
+/// What a person tells a terminal by: its name, who runs in it, its template and where, safe to draw.
+pub fn facts(t: bc.api.Terminal, home: str) -> Vec<str> {
+    [
+        bc.api.clean(t.name ?? ""),
+        bc.api.clean(agent(t)),
+        bc.api.clean(t.template ?? ""),
+        bc.api.clean(place(t, home)),
+    ]
+}
+
+/// The label `where`, or else the last folder.
+priv fn place(t: bc.api.Terminal, home: str) -> str {
+    let said = t.labels.lookup("where") ?? ""
+    if !said.is_empty() { return said }
+    let folder = if t.foreground is .Some(f) { f.cwd ?? t.cwd } else { t.cwd.clone() }
+    if folder == home { "~" } else { bc.launch.file_name(folder) }
+}
+
+/// The app that reports, or else the program.
+priv fn agent(t: bc.api.Terminal) -> str {
+    if t.status is .Some(s) && s.app is .Some(app) { return app.clone() }
+    if t.argv.is_empty() { "" } else { bc.launch.file_name(t.argv[0]) }
+}
+
+pub fn brief(t: bc.api.Terminal) -> bc.api.Brief {
+    let place = t.labels.lookup("where") ?? ""
+    bc.api.Brief {
+        address: t.address.clone(),
+        name: t.name.clone(),
+        template: t.template.clone(),
+        parent: t.parent.clone(),
+        state: t.state.clone(),
+        turn: t.turn,
+        exit_code: t.exit_code,
+        signal: t.signal,
+        reason: t.reason.clone(),
+        cwd: t.cwd.clone(),
+        status: t.word(),
+        agent: agent(t),
+        where: if place.is_empty() { .None } else { .Some(place) },
+        first_message: t.first_message.clone(),
+    }
+}
+
+pub fn brief_run(r: bc.api.Finished) -> str {
+    std.json.encode(
+        bc.api.Brief {
+            wait: r.wait.clone(),
+            output: .Some(r.output.clone()),
+            ..brief(r.terminal),
+        },
+    )
+}
+
+/// The rows of `ls` for a program. Machines are there only if there are some.
+pub fn brief_list(all: bc.api.Terminals) -> str {
+    let machines: Vec<bc.api.BriefMachine> = []
+    for m in all.machines ?? [] {
+        machines.push(
+            bc.api.BriefMachine {
+                name: m.name.clone(),
+                state: m.state.clone(),
+                since_ms: m.since_ms,
+                why: m.why.clone(),
+            },
+        )
+    }
+    std.json.encode(
+        bc.api.BriefList {
+            terminals: all.terminals.map { t => brief(t) },
+            hidden_finished: all.hidden_finished,
+            machines: if machines.is_empty() { .None } else { .Some(machines) },
+        },
+    )
+}
+
+/// Its own word, or how it ended, safe to draw.
+pub fn status(t: bc.api.Terminal) -> str {
+    if t.state == "live" { return bc.api.clean(t.word() ?? "running") }
+    if t.exit_code is .Some(n) { return "exit ${n}" }
+    if t.signal is .Some(n) { return "signal ${n}" }
+    if t.reason is .Some(why) { bc.api.clean(why) } else {
+        t.state.clone()
+    }
+}
+
+/// At most `width` characters of `line`.
+pub fn cut(line: str, width: u64) -> str {
+    if std.text.char_count(line) <= width { return line.clone() }
+    let out = ""
+    let n: u64 = 0
+    for ch in line.chars() {
+        if n == width { break }
+        std.text.push_scalar(mut out, ch)
+        n += 1
+    }
+    out
+}

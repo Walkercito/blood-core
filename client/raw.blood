@@ -1,0 +1,67 @@
+namespace bc.raw
+
+/// The requests of the Linux kernel. `std.sys.Tty` only has the one that forgets what is typed already.
+const TCGETS: u64 = 0x5401
+const TCSETS: u64 = 0x5402
+const TCSETSF: u64 = 0x5404
+
+/// Where `struct termios` has its flags, and how long and for how many bytes a read waits.
+const IFLAG: u64 = 0
+const OFLAG: u64 = 4
+const CFLAG: u64 = 8
+const LFLAG: u64 = 12
+const VTIME: u64 = 22
+const VMIN: u64 = 23
+
+/// What `cfmakeraw` switches off, and the eight bits that it switches on.
+const RAW_IFLAG: u32 = 0x5eb
+const RAW_OFLAG: u32 = 0x1
+const RAW_CFLAG: u32 = 0x130
+const RAW_LFLAG: u32 = 0x804b
+const CS8: u32 = 0x30
+
+/// How a terminal was before `enter`.
+pub struct Mode { priv was: std.os.SockValue }
+
+/// Gives every key as it is typed. What is typed already stays: a person types on while one part of the client
+/// hands over to the next.
+pub fn enter(tty: std.os.Fd) -> Mode needs { std.os.Libc } fails { std.sys.IoError } {
+    let was = std.os.SockValue { bytes: [0u8; 128] }
+    request(tty, TCGETS, mut was)?
+    let raw = was
+    clear(mut raw, IFLAG, RAW_IFLAG)
+    clear(mut raw, OFLAG, RAW_OFLAG)
+    clear(mut raw, CFLAG, RAW_CFLAG)
+    clear(mut raw, LFLAG, RAW_LFLAG)
+    std.os.SockValue.put_u32_le(mut raw, CFLAG, std.os.SockValue.load_u32_le(raw, CFLAG) | CS8)
+    raw.bytes[VTIME] = 0
+    raw.bytes[VMIN] = 1
+    request(tty, TCSETS, mut raw)?
+    Mode { was }
+}
+
+/// For the next part of the client: what is typed already stays.
+pub fn Mode.hand_over(m: Mode, tty: std.os.Fd) needs { std.os.Libc } {
+    let was = m.was
+    request(tty, TCSETS, mut was) ?? ()
+}
+
+/// For the shell of the person, who must not get the late answers of the terminal as typed text.
+pub fn Mode.leave(m: Mode, tty: std.os.Fd) needs { std.os.Libc } {
+    let was = m.was
+    request(tty, TCSETSF, mut was) ?? ()
+}
+
+priv fn clear(mut all: std.os.SockValue, at: u64, bits: u32) requires at <= 124 {
+    std.os.SockValue.put_u32_le(mut all, at, std.os.SockValue.load_u32_le(all, at) & ~bits)
+}
+
+priv fn request(
+    tty: std.os.Fd,
+    what: u64,
+    mut all: std.os.SockValue,
+) needs { std.os.Libc } fails { std.sys.IoError } {
+    let _ = std.os.Libc.ioctl(tty.borrow().raw_fd(), what, mut all) catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, "the terminal"),
+    }
+}

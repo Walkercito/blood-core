@@ -1,0 +1,125 @@
+namespace bc.join
+
+const STDIN: i32 = 0
+const STDOUT: i32 = 1
+const INPUT: std.sys.Token = std.sys.Token { raw: 0 }
+const OUTPUT: std.sys.Token = std.sys.Token { raw: 1 }
+const CORE: std.sys.Token = std.sys.Token { raw: 2 }
+
+/// Bytes on their way in one direction. Above it that direction waits for its reader.
+const MAX_AHEAD: u64 = 1048576
+
+/// What a pipe or a socket takes without a wait when the kernel says that it takes something. Stdin and stdout keep
+/// their mode: another program of the same command line can have them too, and it may not expect `O_NONBLOCK`.
+const ALWAYS_FITS: u64 = 4096
+
+/// Joins stdin and stdout with the core until the core ends the connection or nobody reads any more.
+/// It is what a core on another machine starts here, so nothing else may be printed.
+pub fn run(
+    move core: std.os.Fd,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let c = bc.conn.Conn.new(move core)
+    defer bc.conn.Conn.close(move c)
+    let input = std.os.from_raw(STDIN)
+    defer {
+        let _ = std.os.into_raw(move input)
+    }
+    let poller = std.sys.Poll.open()?
+    defer std.sys.Poll.close(mut poller) ?? ()
+    let events: Vec<std.sys.PollEvent> = []
+    let (from, to, link) = (bc.conn.IDLE, bc.conn.IDLE, bc.conn.IDLE)
+    let (open, there, told) = (true, true, false)
+    let (input_waits, output_waits) = (true, true)
+    loop {
+        if !write(mut c.rx)? || !there && c.rx.is_empty() { return }
+        if !c.flush() {
+            open = false
+            c.took(c.backlog())
+        }
+        if !open && !told && c.backlog() == 0 {
+            told = true
+            c.finish()
+        }
+        let takes = open && c.backlog() < MAX_AHEAD
+        if input_waits {
+            let want = bc.conn.Watch { read: takes, ..bc.conn.IDLE }
+            input_waits = waits(mut poller, STDIN, INPUT, mut from, want)
+        }
+        if output_waits {
+            let want = bc.conn.Watch { write: !c.rx.is_empty(), hangup: true, ..bc.conn.IDLE }
+            output_waits = waits(mut poller, STDOUT, OUTPUT, mut to, want)
+        }
+        c.watch(
+            mut poller,
+            CORE,
+            mut link,
+            if there {
+                bc.conn.Watch {
+                    read: c.rx.len() < MAX_AHEAD,
+                    write: c.backlog() > 0,
+                    hangup: false,
+                }
+            } else { bc.conn.IDLE },
+        )?
+        let now = takes && !input_waits
+        std.sys.Poll.wait(mut poller, mut events, if now { .Some(0) } else { .None })?
+        if now { open = take(input, mut c.tx) }
+        for event in events {
+            if event.token == INPUT { open = open && take(input, mut c.tx) }
+            if event.token == CORE && event.readable && c.rx.len() < MAX_AHEAD { there = c.fill() }
+            if event.token == OUTPUT && (event.hangup || event.error) { return }
+        }
+    }
+}
+
+/// `false` for a file and `/dev/null`: the kernel refuses to watch them, because they are always ready.
+priv fn waits(
+    mut poller: std.sys.Poller,
+    fd: i32,
+    token: std.sys.Token,
+    mut have: bc.conn.Watch,
+    want: bc.conn.Watch,
+) -> bool needs { std.sys.Poll } {
+    bc.conn.watch(mut poller, fd, token, mut have, want) catch {
+        std.sys.IoError { .. } => { return false },
+    }
+    true
+}
+
+priv fn take(input: std.os.Fd, mut into: std.bytes.Bytes) -> bool needs { std.sys.Fs } {
+    let n = std.sys.Fs.read_some(input, mut into) catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => { return true },
+        std.sys.IoError { .. } => { return false },
+    }
+    n > 0
+}
+
+/// `false` means that nobody reads stdout any more.
+priv fn write(
+    mut bytes: std.bytes.Bytes,
+) -> bool needs { std.os.Libc } fails { std.sys.IoError } {
+    let sent: u64 = 0
+    let there = true
+    while sent < bytes.len() && takes_more() {
+        let end = std.num.min(sent + ALWAYS_FITS, bytes.len())
+        let n = std.os.Libc.write(STDOUT, bytes.view_range(sent, end)) catch {
+            std.os.Errno { code } => {
+                if code == std.os.EPIPE { there = false } else if code != std.os.EAGAIN
+                    && code != std.os.EINTR { fail std.sys.io_of(code, "<stdout>") }
+                break
+            },
+        }
+        sent += n.to_u64()
+    }
+    bytes.consume(sent)
+    there
+}
+
+/// An end that is gone counts too: the write tells it.
+priv fn takes_more() -> bool needs { std.os.Libc } {
+    let one = std.os.poll_batch(STDOUT, std.os.POLLOUT)
+    (std.os.Libc.poll(mut one, std.ffi.CNfds.from_u64(1), 0) catch {
+        std.os.Errno { .. } => { return false },
+    })
+        > 0
+}

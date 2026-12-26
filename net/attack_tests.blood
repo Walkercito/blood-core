@@ -1,0 +1,359 @@
+/// What strangers, members of a linked space and stolen keys tried against a core, each once more.
+namespace bc.net
+
+/// Connections with keys of their own, spread over a few addresses of the loopback. One that ends is dialed again.
+priv linear struct Siege { links: Vec<bc.quic.Link>, on: Vec<bool> }
+
+priv fn Siege.new(
+    seeds: Vec<bc.key.Seed>,
+    hosts: u64,
+) -> Siege needs { std.sys.Net, bc.native.Quic } fails { std.sys.IoError, bc.quic.NoTls, std.Malformed } {
+    let links = Vec.new_linear<bc.quic.Link>()
+    errdefer links.drain_with(|move l| l.shut())
+    let on: Vec<bool> = []
+    for i in 0..seeds.len() {
+        links.push_linear(
+            bc.quic.Link.open(seeds[i], std.sys.SocketAddr.parse("127.0.0.${i % hosts + 2}:0")?)?,
+        )
+        on.push(false)
+    }
+    Siege { links: move links, on }
+}
+
+priv fn Siege.end(move s: Siege) needs { std.sys.Net, bc.native.Quic } {
+    let Siege { links, .. } = move s
+    links.drain_with(|move l| l.shut())
+}
+
+priv fn strangers(count: u64) -> Vec<bc.key.Seed> needs { std.sys.Host, bc.native.Quic } {
+    let out: Vec<bc.key.Seed> = []
+    for _ in 0..count { out.push(bc.key.Seed.new()) }
+    out
+}
+
+/// Each new connection says `words` and then nothing.
+priv fn World.besiege(
+    mut w: World,
+    mut s: Siege,
+    i: u64,
+    words: [u8],
+    seconds: u64,
+    want: |World| -> bool,
+) -> bool needs { std.sys.Host, bc.native.Quic } {
+    let to = w.cores[i].node[0].places()[0]
+    let me = w.cores[i].node[0].me
+    for _ in 0..seconds * 100 {
+        if want(w) { return true }
+        w.turn(10 * MS)
+        for k in 0..s.links.len() {
+            if !s.on[k] { s.on[k] = s.links[k].dial(me, to, w.now) is .Some(_) }
+            s.links[k].readable(w.now)
+            s.links[k].tick(w.now)
+            while s.links[k].next(w.now) is .Some(e) {
+                match e {
+                    .Connected { id } => {
+                        let _ = s.links[k].start(id)
+                        let _ = s.links[k].send(id, CONTROL, words)
+                    },
+                    .Closed { .. } => { s.on[k] = false },
+                    _ => {},
+                }
+            }
+            s.links[k].flush(w.now)
+        }
+    }
+    want(w)
+}
+
+priv fn World.has_up(w: World, i: u64, key: bc.key.Key) -> bool {
+    w.cores[i].node[0].peers.any(|p| p.stage == .Up && p.key == key)
+}
+
+/// `work` with a, `home` with x; they are linked and give each other nothing.
+priv fn World.neighbours(mut w: World) -> (
+    u64,
+    u64,
+) needs { std.sys.Host, bc.native.Quic } fails { bc.space.Refusal, Lost } {
+    let a = w.found("work", "a")?
+    let x = w.found("home", "x")?
+    w.link(a, x, .Nothing)?
+    w.link(x, a, .Nothing)?
+    if !w.until(60, |w| w.up(a, x)) { fail Lost { at: "the link" } }
+    (a, x)
+}
+
+/// What the first admin of `space` says to bring in `seeds`, as one that does not follow the rules.
+priv fn World.bring(
+    w: World,
+    boss: u64,
+    seeds: Vec<bc.key.Seed>,
+    until: u64,
+) -> std.bytes.Bytes needs { bc.native.Quic } {
+    let space = w.space(boss)
+    let last = w.cores[boss].node[0].logs[0].mark().heads
+    let said = hello(space, false)
+    for i in 0..seeds.len() {
+        let raw = bc.space.sign(
+            w.cores[boss].node[0].seed,
+            space,
+            last,
+            .Add { key: seeds[i].key(), name: "z$i", rights: bc.space.FULL, until },
+        )
+        last = [bc.key.hash(raw.view_of())]
+        push_entry(mut said, space, raw.view_of())
+    }
+    said
+}
+
+test "a time without end from a linked space does not stop a core" {
+    provide { std.sys.Host, bc.native.Quic } {
+        let w = World.new()?
+        defer w.close()
+        let (a, x) = w.neighbours()?
+        let seeds = strangers(1)
+        let said = w.bring(x, seeds, 18446744074)
+        let boss = w.cores[x].node[0].seed
+        let words = hello(w.space(x), false)
+        w.stop(x)?
+        let _ = w.provoke(boss, a, said.view_of())?
+        let s = Siege.new(seeds, 1)?
+        let key = seeds[0].key()
+        defer s.end()
+        assert w.besiege(mut s, a, words.view_of(), 5, |w| w.has_up(a, key))
+        assert w.cores[a].node[0].deadline(w.now) >= w.now
+    }
+}
+
+test "a removed admin cannot remove anybody by way of a linked space" {
+    provide { std.sys.Host, bc.native.Quic } {
+        let w = World.new()?
+        defer w.close()
+        let (a, x) = w.neighbours()?
+        let b = w.add_member(a, "b")?
+        w.act(a, .Admin { key: w.key(b) })?
+        w.pass(2)
+        let old = w.cores[b].node[0].logs[0].mark().heads
+        let bad = w.cores[b].node[0].seed
+        w.act(a, .Revoke { key: w.key(b) })?
+        w.pass(2)
+        let friend = w.cores[x].node[0].seed
+        let said = hello(w.space(x), false)
+        push_entry(
+            mut said,
+            w.space(a),
+            bc.space.sign(bad, w.space(a), old, .Revoke { key: w.key(a) }).view_of(),
+        )
+        w.stop(x)?
+        w.pass(1)
+        let before = w.cores[a].node[0].logs[0].mark().heads
+        let _ = w.provoke(friend, a, said.view_of())?
+        assert w.names(a) == "a" && w.cores[a].node[0].logs[0].mark().heads == before
+    }
+}
+
+test "a key that is revoked here does not come back as a member of a linked space" {
+    provide { std.sys.Host, bc.native.Quic } {
+        let w = World.new()?
+        defer w.close()
+        let p = w.pair()?
+        let key = w.key(p.b)
+        let seed = w.cores[p.b].node[0].seed
+        w.act(p.a, .Revoke { key })?
+        w.act(p.x, .Add { key, name: "guest", rights: bc.space.FULL, until: bc.space.NEVER })?
+        w.pass(3)
+        let said = hello(w.space(p.x), false)
+        push_frame(mut said, .Done { space: w.space(p.x) })
+        assert w.provoke(seed, p.a, said.view_of())? == "key_revoked"
+    }
+}
+
+test "a linked space has a share of the connections and no more" {
+    provide { std.sys.Host, bc.native.Quic } {
+        let w = World.new()?
+        defer w.close()
+        let (a, x) = w.neighbours()?
+        let seeds = strangers(LINKED_SHARE + 8)
+        let said = w.bring(x, seeds, bc.space.NEVER)
+        let space = w.space(x)
+        let boss = w.cores[x].node[0].seed
+        w.stop(x)?
+        let _ = w.provoke(boss, a, said.view_of())?
+        let s = Siege.new(seeds, 20)?
+        defer s.end()
+        assert !w.besiege(
+            mut s,
+            a,
+            hello(space, false).view_of(),
+            8,
+            |w| w.cores[a].node[0].peers.count(|p| !p.gone && p.stage == .Up) > LINKED_SHARE,
+        )
+        assert w.cores[a].node[0].peers.count(|p| !p.gone && p.stage == .Up) == LINKED_SHARE
+    }
+}
+
+test "strangers of a few addresses do not keep an invited core out" {
+    provide { std.sys.Host, bc.native.Quic } {
+        let w = World.new()?
+        defer w.close()
+        let a = w.found("work", "a")?
+        let text = w.invite(a)?
+        let s = Siege.new(strangers(36), 3)?
+        defer s.end()
+        let _ = w.besiege(mut s, a, [], 3, |_| false)
+        let b = w.join(text, "b")?
+        assert w.besiege(mut s, a, [], 5, |w| w.told(b, "ready"))
+    }
+}
+
+test "strangers that never finish do not keep out a member that has to prove itself" {
+    provide { std.sys.Host, bc.native.Quic } {
+        let w = World.new()?
+        defer w.close()
+        w.gather(["b"])?
+        w.act(0, .Admin { key: w.key(1) })?
+        w.pass(2)
+        w.stop(0)?
+        let c = w.add_member(1, "c")?
+        w.stop(1)?
+        w.stop(c)?
+        w.start(0)?
+        let words = hello(w.space(0), false)
+        let liar = bc.key.Seed.new()
+        push_entry(
+            mut words,
+            w.space(0),
+            bc.space.sign(liar, w.space(0), [[9u8; 32]], .Demote { key: liar.key() }).view_of(),
+        )
+        let s = Siege.new(strangers(8), 8)?
+        defer s.end()
+        let _ = w.besiege(mut s, 0, words.view_of(), 1, |_| false)
+        w.start(c)?
+        assert w.besiege(mut s, 0, words.view_of(), 30, |w| w.up(0, c))
+    }
+}
+
+test "strangers that know how a linked space began do not keep its log out" {
+    provide { std.sys.Host, bc.native.Quic } {
+        let w = World.new()?
+        defer w.close()
+        let a = w.found("work", "a")?
+        let x = w.found("home", "x")?
+        w.link(x, a, .Nothing)?
+        let card = w.cores[x].node[0].card()?
+        let words = hello(w.space(x), false)
+        push_entry(mut words, w.space(x), w.cores[x].node[0].logs[0].log[0].raw(0))
+        w.stop(x)?
+        w.cores[a].node[0].link_with(card.text(), .Nothing, w.now)?
+        let s = Siege.new(strangers(8), 8)?
+        defer s.end()
+        let _ = w.besiege(mut s, a, words.view_of(), 1, |_| false)
+        assert w.cores[a].node[0].peers.count(|p| !p.trial.is_empty()) == MAX_TRIALS
+        w.start(x)?
+        assert w.besiege(mut s, a, words.view_of(), 5, |w| w.up(a, x))
+    }
+}
+
+test "a full address book keeps the members of this space and takes new ones" {
+    provide { std.sys.Host, bc.native.Quic } {
+        let w = World.new()?
+        defer w.close()
+        let (a, x) = w.neighbours()?
+        let b = w.add_member(a, "b")?
+        w.pass(1)
+        let n = 0u64
+        while w.cores[a].node[0].book.all.len() < MAX_CONTACTS {
+            let raw = [0u8; 32]
+            std.bytes.store_u32_be_slice(mut raw, 0, n.to_u32())
+            assert w.cores[a].node[0].book.put(
+                Contact {
+                    key: bc.key.Key { raw },
+                    time: 1,
+                    places: [],
+                    raw: std.bytes.Bytes.new(),
+                },
+            )
+            n += 1
+        }
+        let c = w.add_member(a, "c")?
+        w.pass(2)
+        for i in [a, b, c, x] { assert w.cores[a].node[0].book.find(w.key(i)) is .Some(_) }
+        assert w.cores[a].node[0].book.all.len() == MAX_CONTACTS
+    }
+}
+
+test "a peer that did not say yet that this core is in learns no address" {
+    provide { std.sys.Host, bc.native.Quic } {
+        let w = World.new()?
+        defer w.close()
+        w.gather(["b", "c"])?
+        assert w.until(40, |w| w.up(1, 2))
+        let i = w.cores[1].node[0].peers.find_index(|p| p.dialed && p.stage == .Up && !p.gone) ?? 99
+        let space = w.cores[1].node[0].logs[0].id
+        let mark = w.cores[1].node[0].logs[0].mark()
+        let told: Vec<u64> = []
+        for stage in [Stage.Greeting, Stage.Up] {
+            w.cores[1].node[0].peers[i].stage = stage
+            w.cores[1].node[0].peers[i].named = []
+            w.cores[1].node[0].peers[i].owed = []
+            assert w.cores[1].node[0].take(i, .Heads { space, mark: mark.clone() }, w.now)
+            told.push(w.cores[1].node[0].peers[i].owed.count(|o| o is .Place { .. }))
+        }
+        assert told[0] == 0 && told[1] == 2
+    }
+}
+
+test "only an admin can say that a leave arrived" {
+    provide { std.sys.Host, bc.native.Quic } {
+        let w = World.new()?
+        defer w.close()
+        w.gather(["b", "c"])?
+        assert w.until(40, |w| w.up(1, 2))
+        w.cores[1].node[0].leaving = true
+        let there = w.cores[2].node[0].peers.find_index(|p| p.key == w.key(1) && !p.gone) ?? 0
+        w.cores[2].node[0].end(there, CODE_REFUSED, "key_revoked", w.now)
+        w.pass(1)
+        assert !w.told(1, "out") && w.cores[1].node[0].out is .None
+    }
+}
+
+test "a linked space chooses few of the names that this core looks up" {
+    provide { std.sys.Host, bc.native.Quic } {
+        let w = World.new()?
+        defer w.close()
+        let (a, x) = w.neighbours()?
+        for i in 0..MAX_LINKED_RELAYS + 3 {
+            w.act(x, .Relay { key: bc.key.Seed.new().key(), at: "h$i.example:443" })?
+        }
+        assert w.until(10, |w| w.cores[a].node[0].relay_names().len() > 0)
+        w.pass(2)
+        assert w.cores[a].node[0].relay_names().len() == MAX_LINKED_RELAYS
+    }
+}
+
+test "a member that moves all the time does not fill the connections of the others" {
+    provide { std.sys.Host, bc.native.Quic } {
+        let w = World.new()?
+        defer w.close()
+        w.gather(["b", "c"])?
+        w.pass(5)
+        let seed = w.cores[1].node[0].seed
+        w.stop(1)?
+        let seen: Vec<u64> = []
+        let last = w.seconds() * 2
+        for k in 0..100u64 {
+            last += 1
+            w.cores[0].node[0].learn_place(
+                sign_place(seed, last, [to("10.0.0.1:${k + 1}")]),
+                .None,
+                w.now,
+            )
+            w.turn(10 * MS)
+            if w.cores[2].node[0].book.find(seed.key()) is .Some(c) && !seen.contains(c.time) {
+                seen.push(c.time)
+            }
+        }
+        assert seen.len() <= 3
+        w.pass(2)
+        assert w.cores[2].node[0].book.find(seed.key()) is .Some(c) && c.time == last
+    }
+}

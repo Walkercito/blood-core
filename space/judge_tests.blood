@@ -1,0 +1,81 @@
+namespace bc.space
+
+/// The rule in its plain form, without a memory of the views before: slow, and hard to get wrong. `Log.view` must agree.
+struct Plain { view: std.BitSet, known: std.BitSet, valid: std.BitSet }
+
+fn Plain.counts(mut j: Plain, l: Log, i: u64) -> bool {
+    if i == 0 || l.entries[i].act.is_removal() { return true }
+    if j.known.get(i) { return j.valid.get(i) }
+    let .Some(p) = l.who(l.entries[i].author) else { return false }
+    let valid = !j.is_cut(l, l.people[p], i) && j.leads(l, l.people[p], l.views[i].seen)
+    j.known.set(i)
+    if valid { j.valid.set(i) }
+    valid
+}
+
+fn Plain.is_cut(j: Plain, l: Log, author: Person, i: u64) -> bool {
+    let gone = author.revokes.clone()
+    for r in author.admin.off.to_vec() { gone.push(r) }
+    gone.any(|r| j.view.get(r) && !l.views[r].seen.get(i) && !l.views[i].seen.get(r))
+}
+
+fn Plain.leads(mut j: Plain, l: Log, p: Person, seen: std.BitSet) -> bool {
+    if p.revokes.any(|r| seen.get(r)) { return false }
+    let member = false
+    for a in p.adds { if seen.get(a) && j.counts(l, a) { member = true } }
+    let on = false
+    for a in p.admin.on {
+        if seen.get(a) && j.counts(l, a)
+            && p.admin.off.intersection(seen).is_subset(l.views[a].seen) { on = true }
+    }
+    member && on
+}
+
+test "the judge that remembers agrees with the plain rule at every point of a log"(seed: u64) {
+    provide { std.sys.Host, bc.native.Quic } {
+        let rng = std.rand.seeded(seed)
+        for _ in 0..4 {
+            let k = seeds(6)
+            let all = founded(k[0..3])?
+            let cores = [copy_of(all), copy_of(all), copy_of(all)]
+            for _ in 0..50 {
+                let c = rng.below(3)
+                let act = random_act(mut rng, k)
+                let _ = cores[c].append(k[rng.below(6)], act) catch { BadEntry { .. } => .Old }
+                if rng.below(4) == 0 {
+                    let from = copy_of(cores[rng.below(3)])
+                    pour(mut cores[c], from)?
+                }
+            }
+            for c in cores { pour(mut all, c)? }
+            for i in 0..all.len() + 1 {
+                let v = if i < all.len() { all.views[i].clone() } else { all.view(all.heads) }
+                let plain = Plain {
+                    view: v.seen.clone(),
+                    known: std.BitSet.new(),
+                    valid: std.BitSet.new(),
+                }
+                for e in 0..i { if v.seen.get(e) { assert v.counts(e) == plain.counts(all, e) } }
+            }
+        }
+    }
+}
+
+/// Each admin adds the next one, which makes the longest chain that an entry can rest on.
+test "a full log of admins who add each other is read in a moment" {
+    provide { std.sys.Host, bc.native.Quic } {
+        let last = bc.key.Seed.new()
+        let log = founded([last])?
+        while log.has_room(2, 0) {
+            let next = bc.key.Seed.new()
+            log.append(last, add(next, "n${log.len()}"))?
+            log.append(last, .Admin { key: next.key() })?
+            last = next
+        }
+        let from = std.sys.Clock.now()
+        let again = unpack(log.pack().view_of(), log.limits)?
+        let took = std.sys.Clock.now() - from
+        assert again.state().members.len() == log.len() / 2 + 1
+        assert took < 1_500_000_000
+    }
+}

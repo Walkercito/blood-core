@@ -1,0 +1,48 @@
+namespace bc.net
+
+fn sight(key: u64, place: u64) -> Sight {
+    let s = Sight { key: bc.key.Key { raw: [0; 32] }, place: [0; 16] }
+    std.bytes.store_u32_be_slice(mut s.key.raw, 0, key.to_u32())
+    std.bytes.store_u32_be_slice(mut s.place, 0, place.to_u32())
+    s
+}
+
+test "a member keeps its last four addresses and cannot push out those of others"(seed: u64) {
+    let dice = std.rand.seeded(seed)
+    let sights: Vec<Sight> = []
+    for key in 1..100 { see(mut sights, sight(key, key)) }
+    for _ in 0..500 { see(mut sights, sight(0, dice.below(1000))) }
+    for place in 0..4 { see(mut sights, sight(0, place)) }
+    see(mut sights, sight(0, 0))
+    see(mut sights, sight(0, 7))
+    assert sights.len() == 103
+    for key in 1..100 { assert sights.contains(sight(key, key)) }
+    for place in [2u64, 3, 0, 7] { assert sights.contains(sight(0, place)) }
+    assert unpack_sights(pack_sights(sights).view_of()) == sights
+    for key in 200..800 { see(mut sights, sight(key, key)) }
+    assert sights.len() == MAX_SIGHTS && pack_sights(sights).len() == MAX_SIGHTS * SIGHT_BYTES
+}
+
+fn World.saw(w: World, at: u64, who: u64) -> bool {
+    w.cores[at].node[0].sights.any(|s| s.key == w.key(who))
+}
+
+test "addresses of members are kept over a restart, and strangers and revoked members have none" {
+    provide { std.sys.Host, bc.native.Quic } {
+        let w = World.new()?
+        defer w.close()
+        w.gather(["b", "c"])?
+        let other = w.found("other", "x")?
+        let card = w.cores[0].node[0].card()?
+        let _ = w.cores[other].node[0].link_with(card.text(), .See, w.now)?
+        assert w.until(40, |w| w.cores[0].node[0].sights.len() == 2)
+        w.pass(5)
+        assert w.saw(0, 1) && w.saw(0, 2) && !w.saw(0, other)
+        w.stop(0)?
+        w.start(0)?
+        assert w.cores[0].node[0].sights.len() == 2
+        w.act(0, .Revoke { key: w.key(2) })?
+        w.pass(3)
+        assert w.saw(0, 1) && !w.saw(0, 2)
+    }
+}

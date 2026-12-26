@@ -1,0 +1,31 @@
+namespace bc.core
+
+test "the next piece of a file is as large as the line carries in a third of a second" {
+    let ms: u64 = 1000000
+    assert fitting(FIRST_PIECE, 0) == 2 * FIRST_PIECE
+    assert fitting(30000, 350 * ms) == 30000
+    assert fitting(30000, 700 * ms) == 15000
+    assert fitting(30000, 3500 * ms) == FIRST_PIECE
+    assert fitting(LAST_PIECE, ms) == LAST_PIECE
+    for took in [1 * ms, 77 * ms, 351 * ms, 999 * ms] { assert fitting(100002, took) % 3 == 0 }
+}
+
+test "the size of a file is known without a copy of it" {
+    for n in [0u64, 1, 2, 3, 49151, 49152, 49153, 200000] {
+        let data = std.enc.base64_str(Vec.filled(n, 7).view_of(), .Standard)
+        assert decoded_size(data, 200000)? == n
+    }
+    for bad in ["YQ", "a%==", "YWJjé", "${std.text.repeat("A", 65535)}é"] {
+        let why = try {
+            let _ = decoded_size(bad, 200000)?
+            ""
+        } catch { bc.api.Refusal { message, .. } => message }
+        assert why == "the bytes are not base64"
+    }
+    let large = std.enc.base64_str(Vec.filled(200001, 7).view_of(), .Standard)
+    let why = try {
+        let _ = decoded_size(large, 200000)?
+        ""
+    } catch { bc.api.Refusal { kind, .. } => kind }
+    assert why == "invalid_params"
+}

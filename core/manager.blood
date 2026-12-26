@@ -1,0 +1,78 @@
+namespace bc.manager
+
+const MAX_USER: u64 = 64
+
+/// Tests set it, so that nothing here reaches the systemd of the account they run in. A path is the root of a false
+/// system with its tools in `bin`; every other value stands for a system without systemd.
+const ISOLATED: str = "BC_TEST_ISOLATED"
+
+/// What systemd gives to one service. A program of a core is not that service.
+pub const SERVICE: Vec<str> = [
+    "INVOCATION_ID",
+    "RUNTIME_DIRECTORY",
+    "JOURNAL_STREAM",
+    "SYSTEMD_EXEC_PID",
+    "MANAGERPID",
+    "MANAGERPIDFDID",
+    "MEMORY_PRESSURE_WATCH",
+    "MEMORY_PRESSURE_WRITE",
+    "NOTIFY_SOCKET",
+    "WATCHDOG_PID",
+    "WATCHDOG_USEC",
+    "LISTEN_PID",
+    "LISTEN_FDS",
+    "LISTEN_FDNAMES",
+]
+
+/// The systemd manager that runs as long as this user has a login, or lingers.
+pub struct Manager {
+    user: str,
+    /// Its runtime directory.
+    run: str,
+    /// Exists while the user lingers.
+    mark: str,
+    /// Before the name of a tool of systemd.
+    priv bin: str,
+    log: str,
+}
+
+/// `.None` also for a session with another runtime directory: that one is apart from the account on purpose.
+pub fn find(
+    log: str,
+) -> Option<Manager> needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process } {
+    let root = std.sys.Env.var_non_empty(ISOLATED) ?? ""
+    if root != "" && !root.starts_with("/") { return .None }
+    let .Some(me) = bc.resume.user() else { return .None }
+    let run = "${root}/run/user/${me}"
+    if (std.sys.Env.var_non_empty("XDG_RUNTIME_DIR") ?? run.clone()) != run { return .None }
+    if !(std.sys.Fs.exists("${run}/systemd/private") ?? false) { return .None }
+    let .Some(fields) = bc.login.account() else { return .None }
+    if !plain(fields[0]) { return .None }
+    .Some(
+        Manager {
+            user: fields[0].clone(),
+            run,
+            mark: "${root}/var/lib/systemd/linger/${fields[0]}",
+            bin: if root == "" { "" } else { "${root}/bin/" },
+            log: log.clone(),
+        },
+    )
+}
+
+pub fn Manager.tool(m: Manager, name: str) -> str { "${m.bin}${name}" }
+
+pub fn Manager.lingers(m: Manager) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(m.mark) ?? false
+}
+
+/// Whether the name of a user is safe in a path, and in a command that a person copies.
+pub fn plain(user: str) -> bool {
+    if user.is_empty() || user.len() > MAX_USER || user.starts_with("-") || user.starts_with(".") {
+        return false
+    }
+    for ch in user.chars() {
+        if !(ch >= 'a' && ch <= 'z' || ch >= 'A' && ch <= 'Z' || ch >= '0' && ch <= '9' || ch == '-'
+            || ch == '_' || ch == '.' || ch == '@') { return false }
+    }
+    true
+}

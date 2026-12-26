@@ -1,0 +1,431 @@
+namespace bc.forward
+
+/// As many as the core carries to one machine.
+const MAX_PAIRS: u64 = 32
+
+/// More than this is not taken in while it waits to go out.
+const MAX_UNSENT: u64 = 65536
+
+/// How long no connection is taken after the system refused one, which would refuse the next one too.
+const REST_NS: u64 = 100_000_000
+
+const SIGNALS: std.sys.Token = std.sys.Token { raw: 0 }
+const DOOR: std.sys.Token = std.sys.Token { raw: 1 }
+const LINE: std.sys.Token = std.sys.Token { raw: 2 }
+const FIRST_PAIR: u64 = 3
+
+/// A connection to the port here, and the one to the core that carries it.
+linear struct Pair {
+    /// Of `near`; the next one is of `core`.
+    token: u64,
+    near: bc.conn.Conn,
+    near_watch: bc.conn.Watch,
+    core: bc.conn.Conn,
+    core_watch: bc.conn.Watch,
+    /// The core has answered; frames follow.
+    ready: bool,
+    /// The core has sent all that it will send.
+    gone: bool,
+    /// The program here has said all.
+    near_over: bool,
+    /// The other side has said all; it may still listen.
+    far_over: bool,
+    /// `far_over` is passed on.
+    finished: bool,
+    /// The core has ended the stream: nothing goes either way, except what waits for `near`. That one is closed
+    /// only when the reason is told, so a program that sees the end can rely on it.
+    ended: bool,
+    over: bool,
+    /// Why it ended, if that was not the wish of a program.
+    why: str,
+}
+
+linear struct Relay {
+    poller: std.sys.Poller,
+    door: std.os.Fd,
+    door_watch: bc.conn.Watch,
+    line: bc.conn.Conn,
+    line_watch: bc.conn.Watch,
+    pairs: Vec<Pair>,
+    next: u64,
+    rest_until: u64,
+    /// The last reason that was told: a caller that tries again and again gets it once.
+    said: str,
+}
+
+fn Relay.close(move r: Relay) needs { std.sys.Net, std.sys.Poll } {
+    let Relay { poller, door, line, pairs, .. } = move r
+    std.sys.Net.close_quiet(move door)
+    bc.conn.Conn.close(move line)
+    for p in move pairs { close_pair(move p) }
+    std.sys.Poll.close(mut poller) ?? ()
+}
+
+priv fn close_pair(move p: Pair) needs { std.sys.Net } {
+    let Pair { near, core, .. } = move p
+    bc.conn.Conn.close(move near)
+    bc.conn.Conn.close(move core)
+}
+
+/// `80` is the same port on both sides, `8080:80` is the port here and the one there.
+pub fn ports(text: str) -> (u16, u16) fails { bc.args.Misuse } {
+    let pair = std.text.split_once(text, ":") catch {
+        std.NotFound { .. } => {
+            let same = port(text)?
+            return (same, same)
+        },
+    }
+    (port(pair.before)?, port(pair.after)?)
+}
+
+priv fn port(text: str) -> u16 fails { bc.args.Misuse } {
+    let digits = !text.is_empty() && text.len() <= 5
+    for i in 0..text.len() { if text.byte(i) < '0' || text.byte(i) > '9' { digits = false } }
+    let n = if digits { std.num.parse_u64(text) ?? 0 } else { 0 }
+    if n == 0 || n > 65535 { fail bc.args.misuse("ports must be 1-65535, as 80 or 8080:80") }
+    n.to_u16()
+}
+
+/// `bc forward M PORT|LOCAL:REMOTE`. Runs until a signal, or until the line to the machine ends.
+pub fn run(
+    ask: bc.args.Ask,
+    s: bc.session.Session,
+) -> u8 needs { std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Poll, std.sys.Signals, std.os.Libc, bc.pidfd.Sys, std.sys.ProcSys, bc.child.Linux, bc.native.Quic, std.sys.Random } fails { std.sys.IoError, std.json.Bad, bc.api.Refusal, bc.args.Misuse } {
+    if ask.words.len() != 2 || !ask.fields.is_empty() {
+        fail bc.args.misuse("forward needs a machine and a port, as 80 or 8080:80")
+    }
+    let on = ask.words[0].clone()
+    let (here, there) = ports(ask.words[1])?
+    let signals = std.sys.Signals.open([.Int, .Term, .Hup, .Quit])?
+    defer std.sys.Signals.close(move signals) ?? ()
+    let l = bc.link.Link.new(bc.server.open(s)?)
+    let ready = try {
+        let line = l.call("stream.check", "{\"on\":${std.json.encode(on)}}")?
+        std.json.decode<bc.api.StreamReady>(line)?
+    } catch {
+        e => {
+            bc.link.Link.close(move l)
+            fail e
+        },
+    }
+    let params = "{\"on\":${std.json.encode(on)},\"kind\":\"tcp\",\"port\":${there},\"session\":${std.json.encode(ready.session ?? "")}}"
+    let line = l.stream()
+    let door = listen(here) catch {
+        e => {
+            bc.conn.Conn.close(move line)
+            fail e
+        },
+    }
+    let poller = std.sys.Poll.open() catch {
+        e => {
+            bc.conn.Conn.close(move line)
+            std.sys.Net.close_quiet(move door)
+            fail e
+        },
+    }
+    let r = Relay {
+        poller,
+        door,
+        door_watch: bc.conn.IDLE,
+        line,
+        line_watch: bc.conn.IDLE,
+        pairs: Vec.new(),
+        next: FIRST_PAIR,
+        rest_until: 0,
+        said: "",
+    }
+    defer Relay.close(move r)
+    if std.sys.Signals.poll_fd(signals) is .Some(fd) {
+        std.sys.Poll.register_fd(mut r.poller, fd, SIGNALS, std.sys.Interest.of(.Readable))?
+    }
+    let local = "127.0.0.1:${here}"
+    let remote = "${on}:${there}"
+    let raw = ask.on("--json")
+    if raw || !std.sys.Stdio.is_tty(1) {
+        let said = "{\"local\":${std.json.encode(local)},\"remote\":${std.json.encode(remote)}}"
+        bc.cli.print(said)?
+    }
+    if !raw { std.os.eprint("${local} -> ${remote}\n") ?? () }
+    let events: Vec<std.sys.PollEvent> = []
+    loop {
+        r.settle()?
+        let now = std.sys.Clock.now()
+        let rest: Option<u64> = if r.rest_until > now { .Some(r.rest_until - now) } else { .None }
+        std.sys.Poll.wait(mut r.poller, mut events, rest)?
+        let knocked = false
+        for event in events {
+            if event.token == SIGNALS {
+                let .Some(signal) = std.sys.Signals.try_recv(signals)? else { continue }
+                return bc.stream.by_signal(signal)
+            }
+            if event.token == DOOR { knocked = true } else if event.token == LINE {
+                if !r.line.fill() {
+                    fail bc.api.advise(
+                        "lost",
+                        "the line to ${on} has ended, and the connections through it",
+                        "start bc forward again once bc machine ls shows that ${on} is connected",
+                    )
+                }
+                r.line.rx.clear()
+            } else { r.attend(event) }
+        }
+        if knocked { r.admit(params, s)? }
+    }
+}
+
+priv fn listen(
+    port: u16,
+) -> std.os.Fd from {} needs { std.sys.Net } fails { std.sys.IoError, bc.api.Refusal } {
+    let door = std.sys.Net.listen(
+        std.sys.SocketAddr.localhost(port),
+        std.sys.ListenOptions {},
+    ) catch {
+        std.sys.IoError { kind, .. } => fail bc.api.advise(
+            "unavailable",
+            "cannot listen on 127.0.0.1:${port}: ${kind}",
+            "give another port for this side: bc forward <M> LOCAL:REMOTE",
+        ),
+    }
+    std.sys.Net.set_nonblocking(door, true) catch {
+        e => {
+            std.sys.Net.close_quiet(move door)
+            fail e
+        },
+    }
+    move door
+}
+
+/// Takes a connection and asks the core to carry it. Comes after `attend`, so that a connection
+/// that made place for this one has already gone. Now and then the poller tells of the new one first.
+fn Relay.admit(
+    mut r: Relay,
+    params: str,
+    s: bc.session.Session,
+) needs { std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Poll, std.os.Libc, bc.pidfd.Sys, std.sys.ProcSys, bc.child.Linux, bc.native.Quic, std.sys.Random } fails { std.sys.IoError, bc.api.Refusal } {
+    if r.pairs.len() >= MAX_PAIRS { r.find_leavers() }
+    if r.must_wait() { return }
+    let near = std.sys.Net.accept_nonblocking(r.door) catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => return,
+        std.sys.IoError { .. } => {
+            r.rest_until = std.sys.Clock.now() + REST_NS
+            return
+        },
+    }
+    if r.pairs.len() >= MAX_PAIRS {
+        std.sys.Net.close_quiet(move near)
+        r.say("too many connections; at most ${MAX_PAIRS} at the same time")
+        return
+    }
+    let fd = bc.server.open(s) catch {
+        e => {
+            std.sys.Net.close_quiet(move near)
+            fail e
+        },
+    }
+    let core = bc.conn.Conn.new(move fd)
+    core.tx.push_str(bc.link.request("stream.open", params))
+    core.tx.push_byte('\n')
+    r.pairs.push_linear(Pair.new(r.next, bc.conn.Conn.new(move near), move core))
+    r.next += 2
+}
+
+fn Pair.new(token: u64, move near: bc.conn.Conn, move core: bc.conn.Conn) -> Pair {
+    Pair {
+        token,
+        near,
+        near_watch: bc.conn.IDLE,
+        core,
+        core_watch: bc.conn.IDLE,
+        ready: false,
+        gone: false,
+        near_over: false,
+        far_over: false,
+        finished: false,
+        ended: false,
+        over: false,
+        why: "",
+    }
+}
+
+/// Hears the ends of connections here that the poller has not told yet.
+fn Relay.find_leavers(mut r: Relay) needs { std.sys.Net } {
+    for i in 0..r.pairs.len() { if r.pairs[i].finished { r.pairs[i].hear_near() } }
+}
+
+/// All places are taken, and one is about to be free: only the core has not said so yet.
+fn Relay.must_wait(r: Relay) -> bool {
+    if r.pairs.len() < MAX_PAIRS { return false }
+    for i in 0..r.pairs.len() { if r.pairs[i].near_over && r.pairs[i].finished { return true } }
+    false
+}
+
+fn Relay.attend(mut r: Relay, event: std.sys.PollEvent) needs { std.sys.Net, std.os.Libc } {
+    for i in 0..r.pairs.len() {
+        if event.token.raw == r.pairs[i].token {
+            let reset = event.hangup && r.pairs[i].near_over && !r.pairs[i].finished
+            if event.error || reset { r.pairs[i].over = true }
+            if event.readable { r.pairs[i].hear_near() }
+            return
+        }
+        if event.token.raw == r.pairs[i].token + 1 {
+            if event.readable && r.pairs[i].takes_far() && !r.pairs[i].core.fill() {
+                r.pairs[i].gone = true
+            }
+            return
+        }
+    }
+}
+
+fn Pair.hear_near(mut p: Pair) needs { std.sys.Net } {
+    if !p.takes_near() || p.near.fill() { return }
+    p.near_over = true
+    bc.stream.push(mut p.core.tx, mut p.near.rx, true)
+}
+
+fn Pair.takes_near(p: Pair) -> bool {
+    p.ready && !p.near_over && p.core.backlog() < MAX_UNSENT
+}
+
+fn Pair.takes_far(p: Pair) -> bool { !p.ended && p.near.backlog() < MAX_UNSENT }
+
+/// Sorts what the core has sent.
+fn Pair.hear(mut p: Pair) {
+    if !p.ready {
+        let end = std.bytes.find_byte(p.core.rx.view_of(), 0, p.core.rx.len(), '\n')
+        if end == p.core.rx.len() {
+            p.over = p.gone
+            return
+        }
+        let line = p.core.rx.view_range(0, end).to_vec()
+        p.core.rx.consume(end + 1)
+        let _ = bc.link.unwrap(line) catch {
+            bc.api.Refusal { message, .. } => {
+                p.why = message.clone()
+                p.over = true
+                return
+            },
+            std.json.Bad { .. } => {
+                p.over = true
+                return
+            },
+        }
+        p.ready = true
+    }
+    let at: u64 = 0
+    while p.takes_far() && !p.over {
+        let next = bc.stream.next_frame(p.core.rx, at) catch {
+            bc.api.Refusal { .. } => {
+                p.over = true
+                return
+            },
+        }
+        let .Some(head) = next else { break }
+        at = head.to
+        let bytes = p.core.rx.view_range(head.from, head.to)
+        match (head.channel, head.kind) {
+            (bc.wire.STREAM, bc.wire.DATA) => if !p.far_over { p.near.tx.push_bytes(bytes) },
+            (bc.wire.STREAM, bc.wire.CLOSE) => { p.far_over = true },
+            (bc.wire.CONTROL, bc.wire.CLOSE) => {
+                p.end()
+                let end = bc.stream.end_of(bytes) catch {
+                    bc.api.Refusal { .. } => {
+                        p.over = true
+                        return
+                    },
+                }
+                if end.error is .Some(why) { p.why = why.message.clone() }
+            },
+            _ => {},
+        }
+    }
+    p.core.rx.consume(at)
+    if p.gone && p.takes_far() { p.end() }
+}
+
+fn Pair.end(mut p: Pair) {
+    p.ended = true
+    p.far_over = true
+    p.near_over = true
+    p.core.took(p.core.backlog())
+}
+
+fn Relay.say(mut r: Relay, why: str) needs { std.os.Libc } {
+    if why == r.said { return }
+    r.said = why.clone()
+    std.os.eprint("bc: ${bc.api.clean(why)}\n") ?? ()
+}
+
+/// Moves what can move, and drops the pairs that are over.
+fn Relay.settle(
+    mut r: Relay,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc } fails { std.sys.IoError } {
+    r.line.watch(
+        mut r.poller,
+        LINE,
+        mut r.line_watch,
+        bc.conn.Watch { read: true, ..bc.conn.IDLE },
+    )?
+    let i: u64 = 0
+    while i < r.pairs.len() {
+        if r.pairs[i].move_on() {
+            r.pairs[i].watch(mut r.poller)?
+            i += 1
+            continue
+        }
+        r.pairs[i].leave(mut r.poller)?
+        let why = r.pairs[i].why.clone()
+        if why == "" { r.said = "" } else { r.say(why) }
+        if r.pairs.try_remove(i) is .Some(p) { close_pair(move p) }
+    }
+    let open = r.rest_until <= std.sys.Clock.now() && !r.must_wait()
+    bc.conn.watch(
+        mut r.poller,
+        r.door.borrow().raw_fd(),
+        DOOR,
+        mut r.door_watch,
+        bc.conn.Watch { read: open, ..bc.conn.IDLE },
+    )?
+}
+
+/// `false` when it is over.
+fn Pair.move_on(mut p: Pair) -> bool needs { std.sys.Net } {
+    loop {
+        p.hear()
+        let full = !p.takes_far()
+        if p.over || !p.near.flush() { return false }
+        if !full || !p.takes_far() { break }
+    }
+    if p.far_over && !p.finished && p.near.backlog() == 0 {
+        p.finished = true
+        if !p.ended { p.near.finish() }
+    }
+    if !p.near.rx.is_empty() { bc.stream.push(mut p.core.tx, mut p.near.rx, false) }
+    if !p.core.flush() { p.core.took(p.core.backlog()) }
+    !(p.ended && p.finished)
+}
+
+fn Pair.watch(
+    mut p: Pair,
+    mut poller: std.sys.Poller,
+) needs { std.sys.Poll } fails { std.sys.IoError } {
+    let near = bc.conn.Watch {
+        read: p.takes_near(),
+        write: p.near.backlog() > 0,
+        hangup: false,
+    }
+    p.near.watch(mut poller, std.sys.Token { raw: p.token }, mut p.near_watch, near)?
+    let core = bc.conn.Watch {
+        read: p.takes_far() && !p.gone,
+        write: p.core.backlog() > 0,
+        hangup: false,
+    }
+    p.core.watch(mut poller, std.sys.Token { raw: p.token + 1 }, mut p.core_watch, core)?
+}
+
+fn Pair.leave(
+    mut p: Pair,
+    mut poller: std.sys.Poller,
+) needs { std.sys.Poll } fails { std.sys.IoError } {
+    p.near.watch(mut poller, std.sys.Token { raw: p.token }, mut p.near_watch, bc.conn.IDLE)?
+    p.core.watch(mut poller, std.sys.Token { raw: p.token + 1 }, mut p.core_watch, bc.conn.IDLE)?
+}

@@ -1,0 +1,331 @@
+namespace bc.quic
+
+/// `r` is a relay, `a` and `b` are its clients and see each other only through it.
+linear struct Star {
+    a: Link,
+    b: Link,
+    r: Vec<Link>,
+    tap: Tap,
+    ra: Id,
+    rb: Id,
+    ar: Id,
+    br: Id,
+    channel: u64,
+    now: u64,
+}
+
+/// `a` reaches the relay over a wire with faults.
+fn star(
+    faults: u64,
+    seed: u64,
+) -> Star needs { std.sys.Net, bc.native.Quic } fails { std.sys.IoError, NoTls, std.Malformed } {
+    let relay = open_at(bc.key.Seed.new(), HOME)?
+    let tap = wire(relay, faults) catch {
+        e => {
+            relay.shut()
+            fail e
+        },
+    }
+    let a = open_at(bc.key.Seed.new(), HOME) catch {
+        e => {
+            relay.shut()
+            tap.close()
+            fail e
+        },
+    }
+    let b = open_at(bc.key.Seed.new(), HOME) catch {
+        e => {
+            relay.shut()
+            tap.close()
+            a.shut()
+            fail e
+        },
+    }
+    let r = Vec.new_linear<Link>()
+    r.push_linear(move relay)
+    let none = Id { slot: 9, tag: 0 }
+    let s = Star {
+        a: move a,
+        b: move b,
+        r: move r,
+        tap: move tap,
+        ra: none,
+        rb: none,
+        ar: none,
+        br: none,
+        channel: 0,
+        now: 1000 * MS,
+    }
+    s.gather(seed) catch {
+        e => {
+            s.close()
+            fail e
+        },
+    }
+    s
+}
+
+fn wire(
+    relay: Link,
+    faults: u64,
+) -> Tap needs { std.sys.Net, bc.native.Quic } fails { std.sys.IoError, std.Malformed } {
+    Tap.new(here(relay)?, faults)?
+}
+
+fn Star.gather(mut s: Star, seed: u64) needs { bc.native.Quic } fails { std.Malformed } {
+    let dice = std.rand.seeded(seed)
+    let relay = s.r[0].key
+    s.ar = s.a.dial(relay, s.tap.at()?, s.now) ?? s.ar
+    s.br = s.b.dial(relay, here(s.r[0])?, s.now) ?? s.br
+    let up: u64 = 0
+    for _ in 0..5000 {
+        if up == 4 { break }
+        s.now += MS
+        s.tap.pass(mut dice)
+        for e in turn(mut s.a, s.now) { if e is .Connected { .. } { up += 1 } }
+        for e in turn(mut s.b, s.now) { if e is .Connected { .. } { up += 1 } }
+        for e in turn(mut s.r[0], s.now) {
+            if e is .Arrived { id, key, .. } {
+                s.r[0].admit(id)
+                up += 1
+                if key == s.a.key { s.ra = id } else { s.rb = id }
+            }
+        }
+    }
+    s.a.trust_relay(s.ar)
+    s.b.trust_relay(s.br)
+    s.channel = s.r[0].pipe(s.ra, s.rb, s.now) ?? 0
+}
+
+fn Star.close(move s: Star) needs { std.sys.Net, bc.native.Quic } {
+    let Star { a, b, r, tap, .. } = move s
+    Link.shut(move a)
+    Link.shut(move b)
+    drop_links(move r)
+    Tap.close(move tap)
+}
+
+fn Star.turn(mut s: Star) -> (Vec<Event>, Vec<Event>) needs { bc.native.Quic } {
+    s.now += MS
+    let dice = std.rand.seeded(1)
+    s.tap.pass(mut dice)
+    let near = turn(mut s.a, s.now)
+    let _ = turn(mut s.r[0], s.now)
+    let far = turn(mut s.b, s.now)
+    (near, far)
+}
+
+/// Dials from `a` through the relay and says whether `b` proved its key within a second.
+fn Star.reaches(mut s: Star, peer: bc.key.Key, channel: u64) -> bool needs { bc.native.Quic } {
+    let _ = s.a.dial(peer, through(s.ar, channel), s.now)
+    for _ in 0..1000 {
+        let (near, _) = s.turn()
+        for e in near { if e is .Connected { .. } { return true } }
+    }
+    false
+}
+
+test "bytes come back whole through a relay" {
+    provide { std.sys.Host, bc.native.Quic } {
+        let s = star(0, 1)?
+        defer s.close()
+        assert echo(
+            mut s.a,
+            mut s.b,
+            mut s.tap,
+            mut s.r,
+            through(s.ar, s.channel),
+            2000000,
+            1,
+            s.now,
+        )
+        assert s.b.riders(s.br).len() == 1
+    }
+}
+
+test "bytes come back whole through a relay whose wire loses, repeats and swaps packets"(
+    seed: u64,
+) {
+    provide { std.sys.Host, bc.native.Quic } {
+        let s = star(10, seed)?
+        defer s.close()
+        assert echo(
+            mut s.a,
+            mut s.b,
+            mut s.tap,
+            mut s.r,
+            through(s.ar, s.channel),
+            100000,
+            seed,
+            s.now,
+        )
+    }
+}
+
+test "the core behind a relay still has to prove its key" {
+    provide { std.sys.Host, bc.native.Quic } {
+        let s = star(0, 1)?
+        defer s.close()
+        assert !s.reaches(bc.key.Seed.new().key(), s.channel)
+        assert s.reaches(s.b.key, s.channel)
+    }
+}
+
+test "a channel that the relay did not open leads nowhere" {
+    provide { std.sys.Host, bc.native.Quic } {
+        let s = star(0, 1)?
+        defer s.close()
+        assert !s.reaches(s.b.key, s.channel ^ 1)
+    }
+}
+
+test "somebody who knows a channel can neither use it nor speak for the relay" {
+    provide { std.sys.Host, bc.native.Quic } {
+        let s = star(0, 1)?
+        defer s.close()
+        let thief = socket()?
+        defer std.sys.Net.close_quiet(move thief)
+        let packet = std.bytes.Bytes.new()
+        packet.push_byte(WRAPPED)
+        packet.push_u64_be(s.channel)
+        packet.resize(1300, 0)
+        for to in [here(s.r[0])?, here(s.b)?] {
+            let _ = bc.native.Quic.udp_send(thief.borrow().raw_fd(), packet.view_of(), to)
+        }
+        let _ = s.turn()
+        assert s.r[0].even_at.is_empty()
+        assert s.b.slots.len() == 1
+    }
+}
+
+test "a relay passes on no more than its rate, and is never silent for long" {
+    provide { std.sys.Host, bc.native.Quic } {
+        let s = star(0, 1)?
+        defer s.close()
+        s.r[0].pass_rate = 50000
+        let packet = std.bytes.Bytes.new()
+        packet.push_byte(WRAPPED)
+        packet.push_u64_be(s.channel)
+        packet.resize(1000, 0)
+        for _ in 0..20 {
+            let _ = bc.native.Quic.udp_send(
+                s.b.fd.borrow().raw_fd(),
+                packet.view_of(),
+                here(s.r[0])?,
+            )
+        }
+        let _ = s.turn()
+        assert s.r[0].even_at.lookup(s.b.key) == .Some(s.now + 120 * MS)
+        s.now += 19 * MS
+        let _ = bc.native.Quic.udp_send(s.b.fd.borrow().raw_fd(), packet.view_of(), here(s.r[0])?)
+        let _ = s.turn()
+        assert s.r[0].even_at.lookup(s.b.key) == .Some(s.now + 120 * MS)
+    }
+}
+
+test "a client with two connections has one rate" {
+    provide { std.sys.Host, bc.native.Quic } {
+        let s = star(0, 1)?
+        defer s.close()
+        s.r[0].pass_rate = 50000
+        let relay = s.r[0].key
+        let _ = s.b.dial(relay, here(s.r[0])?, s.now)
+        let second = s.rb
+        for _ in 0..500 {
+            s.now += MS
+            let _ = turn(mut s.b, s.now)
+            for e in turn(mut s.r[0], s.now) { if e is .Arrived { id, .. } { second = id } }
+        }
+        assert second != s.rb
+        let passed: u64 = 0
+        for _ in 0..20 {
+            for one in [s.rb, second] {
+                let .Some((client, _)) = s.r[0].peer(one) else { continue }
+                if s.r[0].may_pass(client, 1000, s.now) { passed += 1 }
+            }
+        }
+        assert passed == 6
+    }
+}
+
+test "a pipe ends with silence or with one of its ends" {
+    provide { std.sys.Host, bc.native.Quic } {
+        let s = star(0, 1)?
+        defer s.close()
+        assert s.r[0].pipe(s.rb, s.ra, s.now) == .Some(s.channel)
+        s.r[0].settle_pipes(s.now + PIPE_IDLE + SECOND_NS)
+        assert s.r[0].pipes.is_empty()
+        s.r[0].pipes_checked = s.now
+        let again = s.r[0].pipe(s.ra, s.rb, s.now)
+        assert again is .Some(_)
+        s.r[0].close(s.rb, CODE_DONE, "gone", s.now)
+        for _ in 0..2500 {
+            let _ = s.turn()
+        }
+        assert s.r[0].pipes.is_empty()
+    }
+}
+
+test "a relayed connection moves to a direct path, and stays when that path is dead" {
+    provide { std.sys.Host, bc.native.Quic } {
+        let s = star(0, 1)?
+        defer s.close()
+        let far: Option<Id> = .None
+        let near = s.a.dial(s.b.key, through(s.ar, s.channel), s.now) ?? s.ar
+        for _ in 0..200 {
+            let (_, events) = s.turn()
+            for e in events {
+                if e is .Arrived { id, .. } {
+                    s.b.admit(id)
+                    far = .Some(id)
+                }
+            }
+        }
+        let there = far ?? s.br
+        let dead = socket()?
+        defer std.sys.Net.close_quiet(move dead)
+        s.a.redirect(near, address(bc.native.Quic.udp_port(dead.borrow().raw_fd()))?, s.now)
+        for _ in 0..3000 {
+            let _ = s.turn()
+        }
+        assert s.a.peer(near) is .Some((_, x)) && is_relayed(x)
+        s.a.redirect(near, here(s.b)?, s.now)
+        for _ in 0..3000 {
+            let _ = s.turn()
+        }
+        assert s.a.peer(near) is .Some((_, y)) && y == here(s.b)?
+        assert s.b.peer(there) is .Some((_, z)) && z == here(s.a)?
+        assert s.b.riders(s.br).is_empty()
+    }
+}
+
+test "a second change of path during the first one counts, and the connection stays" {
+    provide { std.sys.Host, bc.native.Quic } {
+        for gap in [0u64, 1, 40, 400] {
+            let s = star(0, 1)?
+            defer s.close()
+            let near = s.a.dial(s.b.key, through(s.ar, s.channel), s.now) ?? s.ar
+            for _ in 0..200 {
+                let (_, events) = s.turn()
+                for e in events { if e is .Arrived { id, .. } { s.b.admit(id) } }
+            }
+            let dead = socket()?
+            defer std.sys.Net.close_quiet(move dead)
+            let first = s.a.redirect(
+                near,
+                address(bc.native.Quic.udp_port(dead.borrow().raw_fd()))?,
+                s.now,
+            )
+            for _ in 0..gap {
+                let _ = s.turn()
+            }
+            let second = s.a.redirect(near, here(s.b)?, s.now)
+            for _ in 0..3000 {
+                let _ = s.turn()
+            }
+            let y = (s.a.peer(near) ?? (s.a.key, NOWHERE)).1
+            assert "$gap $first $second ${y == here(s.b)?} ${is_relayed(y)}"
+                == "$gap true true true false"
+        }
+    }
+}

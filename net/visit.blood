@@ -1,0 +1,261 @@
+/// Where this core is, where the others are, and when to call them.
+namespace bc.net
+
+/// Where others can try to reach this core.
+pub fn Node.places(n: Node) -> Vec<bc.native.Addr> needs { bc.native.Quic } {
+    let port = n.link.port().to_u32()
+    let own = bc.quic.to_native(n.bound)
+    let any = n.bound.ip() == std.sys.SocketAddr.unspecified(0).ip()
+        || n.bound.ip() == std.sys.SocketAddr.unspecified_v6(0).ip()
+    let local: Vec<bc.native.Addr> = if any { bc.quic.local_addrs(bc.space.MAX_PLACES) } else {
+        [own]
+    }
+    let out = n.given.clone()
+    for a in n.seen { if !out.contains(a) { out.push(a) } }
+    for a in local {
+        let at = bc.native.Addr { ip: a.ip, scope: 0, port, near: bc.quic.ANY }
+        if !out.contains(at) { out.push(at) }
+    }
+    out.truncate(bc.space.MAX_PLACES)
+    out
+}
+
+/// The address of this core as another member sees it. It can be a lie, so it is only one more place to try.
+fn Node.saw(mut n: Node, at: bc.native.Addr, now: u64) needs { bc.native.Quic } {
+    if n.places().contains(at) { return }
+    n.seen.insert(0, at) ?? ()
+    n.seen.truncate(MAX_SEEN)
+    n.announce(now)
+}
+
+/// Signs and sends the addresses of this core when they are not the ones that it signed last.
+fn Node.announce(mut n: Node, now: u64) needs { bc.native.Quic } {
+    if n.serves { return }
+    let places = n.places()
+    let last = n.book.find(n.me)
+    if last is .Some(c) && c.places == places { return }
+    let after = if last is .Some(c) { c.time.saturating_add(1) } else { 1 }
+    n.learn_place(sign_place(n.seed, std.num.max(n.clock(), after), places), .None, now)
+}
+
+/// Keeps the newest record of a member and passes it on to those who may know the member. The entry that adds the member
+/// can have come just before.
+fn Node.learn_place(
+    mut n: Node,
+    move c: Contact,
+    from: Option<u64>,
+    now: u64,
+) needs { bc.native.Quic } {
+    n.refresh()
+    let key = c.key
+    if key != n.me && !n.logs.any(|h| h.member(key) is .Some(_)) { return }
+    if n.book.is_full_for(key) && !n.make_room(key) { return }
+    if !n.book.put(c) { return }
+    n.unsaved_book = true
+    n.save_soon(now + SAVE_AFTER)
+    if !n.moved.contains(key) { n.moved.push(key) }
+    if key == n.me && from is .Some(_) { n.announce(now) }
+}
+
+/// The newest record of each member that moved goes to everybody at most once in `SPREAD_EVERY`, so that one who signs a
+/// new one all the time does not fill the connections of the others.
+fn Node.spread(mut n: Node, now: u64) {
+    if n.moved.is_empty() || now < n.spread_at { return }
+    n.spread_at = now + SPREAD_EVERY
+    for key in std.mem.replace(mut n.moved, []) {
+        for i in 0..n.peers.len() {
+            if !n.peers[i].gone && n.peers[i].stage == .Up && n.peers[i].key != key
+                && n.may_know(i, key) { n.peers[i].owed.push(.Place { key }) }
+        }
+    }
+}
+
+/// A full book gives up what matters least, so the members of a linked space cannot push out those of this one.
+priv fn Node.make_room(mut n: Node, key: bc.key.Key) -> bool {
+    let (least, at, time) = (n.worth(key), n.book.all.len(), 0u64)
+    for i in 0..n.book.all.len() {
+        let c = n.book.all[i]
+        let worth = n.worth(c.key)
+        if worth < least || worth == least && (at == n.book.all.len() || c.time < time) {
+            least = worth
+            at = i
+            time = c.time
+        }
+    }
+    if at == n.book.all.len() { return false }
+    let _ = n.book.all.swap_remove(at) catch { std.NotFound { .. } => return false }
+    true
+}
+
+priv fn Node.worth(n: Node, key: bc.key.Key) -> u64 {
+    if key == n.me { 3 } else if n.logs[0].member(key) is .Some(_) { 2 } else if n.logs.any(
+        |h| h.member(key) is .Some(_),
+    ) { 1 } else { 0 }
+}
+
+priv fn Node.may_know(n: Node, i: u64, key: bc.key.Key) -> bool {
+    for h in 0..n.logs.len() {
+        if n.shares(i, h) && n.logs[h].member(key) is .Some(_) { return true }
+    }
+    false
+}
+
+/// The connection to this member. `None`: it is being called, and `News.Up` or `News.Unreachable` follows.
+pub fn Node.reach(mut n: Node, key: bc.key.Key, now: u64) -> Option<
+    bc.quic.Id,
+> needs { bc.native.Quic } fails { bc.space.Refusal } {
+    if n.peers.find(|p| p.key == key && p.level is .Some(_) && !p.gone) is .Some(p) {
+        return .Some(p.id)
+    }
+    if n.peers.find_index(|p| p.key == key && !p.gone) is .Some(i) {
+        n.peers[i].asked = true
+        return .None
+    }
+    if key == n.me { fail bc.space.refuse("same_core", "this is the core you are on") }
+    let .Some(h) = n.found_in(key) else {
+        fail bc.space.refuse(
+            "no_member",
+            "no space of this core has such a member; see bc space ls",
+        )
+    }
+    n.seek(key, n.logs[h].id, false, true, now)
+    .None
+}
+
+/// Another core could name an address of this computer and so send packets to the programs here.
+fn Node.in_reach(n: Node, places: Vec<bc.native.Addr>) -> Vec<bc.native.Addr> {
+    let here = bc.quic.is_loopback(bc.quic.to_native(n.bound))
+    places.filter(|a| bc.quic.is_place(a) && (here || !bc.quic.is_loopback(a)))
+}
+
+/// `space` is where the key is a member. With `vouched` only a card says so.
+fn Node.seek(mut n: Node, key: bc.key.Key, space: [u8; 32], vouched: bool, asked: bool, now: u64) {
+    if n.tries.find_index(|t| t.key == key) is .Some(t) {
+        n.tries[t].asked = n.tries[t].asked || asked
+        return
+    }
+    let places = if n.book.find(key) is .Some(c) { c.places.clone() } else { [] }
+    if n.doors.find(|c| c.key == key) is .Some(door) {
+        for p in door.places { if !places.contains(p) { places.push(p) } }
+    }
+    places = n.in_reach(places)
+    n.tries.push(
+        Try {
+            key,
+            space,
+            places,
+            ids: [],
+            next: now,
+            vouched,
+            asked,
+            relay: false,
+            via: n.relays_for(key, space),
+            waiting: [],
+            until: now + RELAY_TIME,
+            why: "no_address_known",
+            carry_at: .None,
+        },
+    )
+}
+
+/// Calls the places of a member one after the other without waiting for the answers. The first one that proves the
+/// right key wins.
+fn Node.visit(mut n: Node, now: u64) needs { bc.native.Quic } {
+    if n.serves {
+        n.tries = []
+        n.next_visit = now + VISIT_EVERY
+        return
+    }
+    if now >= n.next_visit {
+        let often = !n.is_done() || n.bears || n.logs[0].waiting.len() > 0
+        n.next_visit = now + if often { VISIT_EVERY } else { RETURN_EVERY }
+        if n.is_done() { n.seek_any(0, now) } else { n.seek_company(now) }
+    }
+    let t = 0
+    while t < n.tries.len() {
+        while now >= n.tries[t].next && n.tries[t].places.len() > 0 {
+            let to = n.tries[t].places.remove(0) ?? n.tries[t].places[0]
+            if n.link.dial(n.tries[t].key, to, now) is .Some(id) {
+                n.tries[t].ids.push(id)
+                n.tries[t].next = now + NEXT_PLACE
+            }
+        }
+        if n.tries[t].places.is_empty() { n.ask_relays(t, now) }
+        if n.tries[t].carry_at is .Some(at) && now >= at {
+            n.tries[t].carry_at = .None
+            n.carry(t, now)
+        }
+        let x = n.tries[t]
+        if x.places.len() + x.ids.len() + x.via.len() + x.waiting.len() > 0
+            || x.carry_at is .Some(_) {
+            t += 1
+            continue
+        }
+        let lost = n.tries.swap_remove(t) catch { std.NotFound { .. } => return }
+        if lost.relay { n.forget_relay(lost.key) }
+        if lost.asked { n.news.push(.Unreachable { key: lost.key, why: lost.why }) }
+    }
+}
+
+/// A call that finds its way late would take the place of the connection that is already in use, and cut what runs there.
+/// The other side cannot use it yet, because it has not answered.
+fn Node.stop_seeking(mut n: Node, key: bc.key.Key, now: u64) needs { bc.native.Quic } {
+    let .Some(t) = n.tries.find_index(|t| t.key == key) else { return }
+    for id in n.tries[t].ids.clone() { n.link.close(id, bc.quic.CODE_DONE, "", now) }
+    n.tries.retain(|t| t.key != key)
+}
+
+fn Node.is_done(n: Node) -> bool { n.out is .Some(why) && why != "expired" }
+
+/// A revocation reaches this core only through others, so it keeps some connections even when nobody uses them.
+priv fn Node.seek_company(mut n: Node, now: u64) needs { bc.native.Quic } {
+    let own = n.logs[0].id
+    if n.joining is .None {
+        let doors = std.mem.replace(mut n.doors, [])
+        doors.retain(|c| c.space == own || n.is_linked(c.space))
+        n.doors = doors
+    }
+    for c in n.doors.clone() {
+        if !n.peers.any(|p| p.key == c.key && !p.gone) { n.seek(c.key, c.space, true, false, now) }
+    }
+    if n.joining is .Some(_) { return }
+    n.announce(now)
+    n.keep_relays(now)
+    let more = now >= n.next_rotation || n.logs.any(|h| h.waiting.len() > 0)
+    if more { n.next_rotation = now + ROTATE_EVERY }
+    for h in 0..n.logs.len() {
+        let space = n.logs[h].id
+        let here = n.peers.count(|p| p.space == space && !p.relay && !p.gone)
+        let wanted = if h == 0 { COMPANY } else { LINKED_COMPANY }
+        if more && here >= wanted {
+            here = wanted - 1
+            n.let_one_go(h, wanted, now)
+        }
+        for _ in here..std.num.max(here, wanted) { n.seek_any(h, now) }
+    }
+}
+
+priv fn Node.seek_any(mut n: Node, h: u64, now: u64) needs { bc.native.Quic } {
+    let .Some(state) = n.logs[h].state.clone() else { return }
+    if h > 0 && !n.is_linked(state.id) { return }
+    let known: Vec<bc.key.Key> = []
+    for m in state.members {
+        if m.key == n.me || n.peers.any(|p| p.key == m.key && !p.gone)
+            || n.tries.any(|t| t.key == m.key) { continue }
+        if n.book.find(m.key) is .Some(c) && c.places.len() > 0 { known.push(m.key) }
+    }
+    if known.is_empty() { return }
+    let dice = bc.key.random32()
+    n.seek(known[std.bytes.load_u64_be(dice, 0) % known.len()], state.id, false, false, now)
+}
+
+priv fn Node.let_one_go(mut n: Node, h: u64, wanted: u64, now: u64) needs { bc.native.Quic } {
+    let space = n.logs[h].id
+    if n.peers.count(|p| p.space == space && !p.relay && !p.gone && p.stage == .Up) <= wanted {
+        return
+    }
+    if n.peers.find_index(
+        |p| p.space == space && !p.gone && p.stage == .Up && p.dialed && !p.relay && !p.used
+            && !p.asked,
+    ) is .Some(i) { n.end(i, CODE_IDLE, "idle", now) }
+}

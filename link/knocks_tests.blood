@@ -1,0 +1,63 @@
+namespace bc.quic
+
+fn some(n: u64, standing: Standing, first: u64) -> Vec<Place> {
+    let out: Vec<Place> = []
+    for i in 0..n {
+        let ip = [0u8; 16]
+        ip[15] = (first + i).to_u8()
+        out.push(Place { ip, standing })
+    }
+    out
+}
+
+test "in any order strangers and relays leave a quarter of the places to members"(seed: u64) {
+    let dice = std.rand.seeded(seed)
+    let taken: Vec<Place> = []
+    for _ in 0..2000 {
+        let p = some(1, if dice.below(3) == 0 { .Relayed } else { .Stranger }, dice.below(200))[0]
+        if has_room(64, taken, p) { taken.push(p) }
+        if dice.below(4) == 0 && taken.len() > 0 {
+            let _ = taken.swap_remove(dice.below(taken.len()))?
+        }
+        assert taken.count(|t| t.standing == .Stranger) <= 32
+            && taken.count(|t| t.standing == .Relayed) <= 16
+        assert has_room(64, taken, some(1, .Known, 7)[0])
+    }
+    let four = some(1, .Known, 9)[0]
+    for _ in 0..4 { taken.push(four) }
+    assert !has_room(64, taken, four)
+}
+
+test "strangers with many addresses do not keep a member out" {
+    provide { std.sys.Host, bc.native.Quic } {
+        let b = open_at(bc.key.Seed.new(), HOME)?
+        defer Link.shut(move b)
+        let to = here(b)?
+        let now = 1000 * MS
+        let crowd: Vec<Link> = []
+        defer drop_links(move crowd)
+        for i in 1..11 {
+            crowd.push(open_at(bc.key.Seed.new(), "127.0.1.$i:0")?)
+            for _ in 0..5 {
+                let _ = crowd[i - 1].dial(b.key, to, now)
+            }
+        }
+        for _ in 0..3 {
+            for i in 0..crowd.len() {
+                let _ = turn(mut crowd[i], now)
+            }
+            let _ = turn(mut b, now)
+        }
+        assert b.slots.count(|s| s.phase == .Shaking) == MAX_KNOCKS / 2
+        let member = open_at(bc.key.Seed.new(), "127.0.2.1:0")?
+        defer Link.shut(move member)
+        assert meet(mut member, mut b, to, now) is .None
+        let home = neighbourhood(to_native(std.sys.SocketAddr.parse("127.0.2.1:1")?))
+        b.expect([home])
+        let .Some((_, far)) = meet(mut member, mut b, to, now + 2000 * MS) else {
+            fail Lost { at: "a member seen before" }
+        }
+        assert b.place(far) == .Some(home)
+        assert b.slots.count(|s| s.phase == .Shaking) == MAX_KNOCKS / 2
+    }
+}

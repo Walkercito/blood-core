@@ -1,0 +1,360 @@
+namespace bc.core
+
+/// A viewer here of a terminal on another machine. It stays while the line is away.
+struct Relay {
+    n: u64,
+    pipe: Pipe,
+    /// `Machine.n`.
+    machine: u64,
+    terminal: str,
+    /// The channel on the line, once the other core has opened it.
+    far: Option<u32>,
+    parts: Vec<str>,
+    size: bc.holder.Size,
+    /// The width that the other core told last to a viewer that follows the grid there.
+    grid_cols: Option<u16>,
+    display: bc.display.Display,
+    /// Its facts may name a size, as for `Viewer.told_control`.
+    told_control: bool,
+    /// The viewer changed its size while the stream was away.
+    resized: bool,
+    /// Bytes that left the pipe since the other core last got credit, so it never sends more than a viewer
+    /// here can take.
+    owed: u64,
+    ending: Option<str>,
+    ended: bool,
+}
+
+/// Marks that wait for a viewer here. A core that sends more only wants to fill this one.
+const MAX_MARKS: u64 = 256
+
+/// Of a RESIZE frame, and the start of a SIZE_CONTROL frame.
+const SIZE_LEN: u64 = 4
+
+/// The most that a viewer reads about why its stream ended.
+const MAX_ENDING: u64 = 4096
+
+priv fn attach_far(
+    mut c: Core,
+    i: u64,
+    request: str,
+    m: u64,
+    bare: str,
+    p: std.json.Cursor,
+) needs { std.sys.Clock, std.sys.Fs, std.os.Libc } fails { bc.api.Refusal, std.json.Bad } {
+    let size = bc.holder.Size {
+        rows: p.field("rows")?.decode<u16>()?,
+        cols: p.field("cols")?.decode<u16>()?,
+    }
+    if !c.clients[i].framed {
+        fail bc.api.refuse(
+            "needs_framed",
+            "attach needs a framed connection; say hello with framed first",
+        )
+    }
+    check_sides(size)?
+    let asked = p.decode<bc.ask.Attach>()?
+    let display = checked_display(asked.display)?
+    let told_control = asked.size_control
+    let parts = parts_of(p, ["terminal", "caller", "rows", "cols", "resumed", "display", "on"])?
+    parts.push(part("terminal", bare))
+    let client = c.clients[i].id
+    let n = c.links.next_relay
+    let first: Vec<str> = parts.clone()
+    first.push("\"display\":${std.json.encode(display)}")
+    if p.bool_or("resumed", false)? { first.push("\"resumed\":true") }
+    submit(
+        mut c,
+        m,
+        Call {
+            machine: c.links.machines[m].n,
+            client,
+            request: request.clone(),
+            method: "terminal.attach",
+            kind: .Attach(n),
+            parts: sized(first, size),
+            there: bare.clone(),
+        },
+    )?
+    c.links.next_relay += 1
+    let channel = open_channel(mut c, i) catch {
+        why => {
+            drop_calls(mut c, client, .Some(request.clone()), false)
+            fail why
+        },
+    }
+    c.links.relays.push(
+        Relay {
+            n,
+            pipe: Pipe.new(client, channel),
+            machine: c.links.machines[m].n,
+            terminal: "${c.links.machines[m].known.name}/${bare}",
+            far: .None,
+            parts,
+            size,
+            grid_cols: .None,
+            display,
+            told_control,
+            resized: false,
+            owed: 0,
+            ending: .None,
+            ended: false,
+        },
+    )
+}
+
+priv fn sized(move parts: Vec<str>, size: bc.holder.Size) -> Vec<str> {
+    parts.push("\"rows\":${size.rows}")
+    parts.push("\"cols\":${size.cols}")
+    parts
+}
+
+priv fn relay_at(c: Core, n: u64) -> Option<u64> {
+    for k in 0..c.links.relays.len() {
+        if c.links.relays[k].n == n && !c.links.relays[k].ended { return .Some(k) }
+    }
+    .None
+}
+
+/// The other core has opened the stream. A viewer that was attached before needs no second answer.
+priv fn relayed(mut c: Core, m: u64, one: Call, n: u64, result: std.json.Cursor) -> Option<
+    str,
+> fails { std.json.Bad } {
+    let there = result.decode<bc.api.Attached>()?
+    let .Some(k) = relay_at(c, n) else {
+        tell_far(mut c, m, there.channel, bc.wire.CLOSE, [])
+        return .None
+    }
+    c.links.relays[k].far = .Some(there.channel)
+    if one.client == NOBODY {
+        let now = bc.display.text(
+            bc.display.Facts {
+                display: c.links.relays[k].display.clone(),
+                size: .Some(c.links.relays[k].size),
+            },
+        )
+        tell_far(mut c, m, there.channel, bc.wire.FACTS, std.bytes.of_str(now).view_of())
+        if c.links.relays[k].resized {
+            tell_far(
+                mut c,
+                m,
+                there.channel,
+                bc.wire.RESIZE,
+                bc.wire.size_bytes(c.links.relays[k].size).view_of(),
+            )
+        }
+        c.links.relays[k].resized = false
+        return .None
+    }
+    let terminal = c.links.machines[m].names(one.there).terminal(there.terminal.clone())?
+    c.links.relays[k].terminal = terminal.address.clone()
+    .Some(
+        result_line(
+            one.request,
+            std.json.encode(
+                bc.api.Attached {
+                    channel: c.links.relays[k].pipe.channel,
+                    terminal,
+                    ..there,
+                },
+            ),
+        ),
+    )
+}
+
+/// The stream could not be opened, or not again.
+priv fn unrelayed(mut c: Core, one: Call, n: u64, why: bc.api.Refusal) {
+    let .Some(k) = relay_at(c, n) else { return }
+    if one.client == NOBODY {
+        c.links.relays[k].ending = .Some(
+            std.json.encode(bc.api.Ending { reason: "lost", message: .Some(why.message.clone()) }),
+        )
+    } else {
+        let _ = c.links.relays.try_remove(k)
+    }
+}
+
+priv fn tell_far(mut c: Core, m: u64, channel: u32, kind: u8, payload: [u8]) {
+    if seat(c, c.links.machines[m].line) is .Some(i) { c.clients[i].put(channel, kind, payload) }
+}
+
+/// A frame of a stream of machine `m` for a viewer here. `false` when it breaks the protocol.
+priv fn relay_frame(mut c: Core, m: u64, head: bc.frame.Head, payload: [u8]) -> bool {
+    let n = c.links.machines[m].n
+    for k in 0..c.links.relays.len() {
+        if c.links.relays[k].machine != n || c.links.relays[k].far != .Some(head.channel) {
+            continue
+        }
+        if head.kind == bc.wire.DATA {
+            if c.links.relays[k].pipe.left() + payload.len() > MAX_LAG { return false }
+            c.links.relays[k].pipe.add(payload)
+        }
+        if head.kind == bc.wire.RESIZE || head.kind == bc.wire.SIZE_CONTROL {
+            let flags: u64 = if head.kind == bc.wire.RESIZE { 0 } else { 1 }
+            if payload.len() != SIZE_LEN + flags { return false }
+            let .Some(size) = bc.wire.size_of(payload[0..SIZE_LEN]) else { return false }
+            if !good_size(size) || c.links.relays[k].pipe.marks.len() >= MAX_MARKS { return false }
+            let bytes = bc.wire.size_bytes(size)
+            if flags == 1 { bytes.push_byte(payload[SIZE_LEN] & 1) }
+            c.links.relays[k].pipe.mark(head.kind, bytes)
+            c.links.relays[k].grid_cols = .Some(size.cols)
+        }
+        if head.kind == bc.wire.CLOSE {
+            c.links.relays[k].far = .None
+            c.links.relays[k].ending = .Some(ending_of(payload))
+        }
+        return true
+    }
+    true
+}
+
+priv fn ending_of(payload: [u8]) -> str {
+    if payload.len() == 0 || payload.len() > MAX_ENDING { return "" }
+    let why = std.json.decode_bytes<bc.api.Ending>(payload) catch {
+        std.json.Bad { .. } => return "",
+    }
+    std.json.encode(
+        bc.api.Ending {
+            reason: if good_kind(why.reason) { why.reason.clone() } else { "" },
+            message: why.message.map { move x => bc.api.clean(x) },
+            ..why,
+        },
+    )
+}
+
+/// A frame from the viewer. `.None` when the channel is not one of a relay.
+priv fn relay_input(mut c: Core, i: u64, head: bc.frame.Head, payload: [u8]) -> Option<bool> {
+    let client = c.clients[i].id
+    for k in 0..c.links.relays.len() {
+        if c.links.relays[k].pipe.client != client || c.links.relays[k].pipe.channel != head.channel {
+            continue
+        }
+        let far = c.links.relays[k].far
+        let m = c.links.by_number(c.links.relays[k].machine)
+        if head.kind == bc.wire.CREDIT {
+            if payload.len() != 4 { return .Some(false) }
+            c.links.relays[k].pipe.credit += std.bytes.load_u32_le(payload, 0).to_u64()
+            return .Some(true)
+        }
+        if head.kind == bc.wire.RESIZE {
+            let .Some(size) = bc.wire.size_of(payload) else { return .Some(false) }
+            if too_big(size) { return .Some(false) }
+            if good_size(size) {
+                c.links.relays[k].size = size
+                if far is .None { c.links.relays[k].resized = true }
+            }
+        }
+        if head.kind == bc.wire.FACTS {
+            let .Some(facts) = bc.display.read(payload) else { return .Some(false) }
+            c.links.relays[k].display = facts.display.over(c.links.relays[k].display)
+            if facts.size is .Some(size) {
+                if too_big(size) { return .Some(false) }
+                if c.links.relays[k].told_control && good_size(size) {
+                    c.links.relays[k].size = size
+                }
+            }
+        }
+        let full = m is .Some(at) && line_full(c, at)
+        if head.kind == bc.wire.CLOSE || full {
+            close_channel(
+                mut c.clients[i],
+                head.channel,
+                if full { "{\"reason\":\"busy\"}" } else { "" },
+            )
+            end_relay(mut c, k)
+        } else if m is .Some(at) && far is .Some(channel) {
+            tell_far(mut c, at, channel, head.kind, payload)
+        }
+        return .Some(true)
+    }
+    .None
+}
+
+/// Takes relay `k` out; the other core stops its side.
+priv fn end_relay(mut c: Core, k: u64) {
+    let .Some(one) = c.links.relays.try_remove(k) else { return }
+    if one.far is .Some(channel) && c.links.by_number(one.machine) is .Some(m) {
+        tell_far(mut c, m, channel, bc.wire.CLOSE, [])
+    }
+}
+
+priv fn drop_relays(mut c: Core, client: u64) {
+    let k: u64 = 0
+    while k < c.links.relays.len() {
+        if c.links.relays[k].pipe.client == client { end_relay(mut c, k) } else { k += 1 }
+    }
+}
+
+/// Takes the place of the line with the cursor and never wraps, so a viewer has nothing more in its history when
+/// the screen comes back. CAN first: the stream may have stopped inside a sequence.
+priv fn lost_line(machine: str, cols: u64) -> str {
+    let text = "!"
+    for one in ["lost", "[line lost]", "[line to ${machine} lost; reconnecting...]"] {
+        if one.len() <= cols { text = one.clone() }
+    }
+    "\u{18}\r\u{1b}[0m\u{1b}[2K${text}"
+}
+
+/// The line is gone and its viewers see that. Each asks for its stream again, which goes out with the next line.
+priv fn suspend_relays(mut c: Core, m: u64) {
+    let n = c.links.machines[m].n
+    let name = c.links.machines[m].known.name.clone()
+    for k in 0..c.links.relays.len() {
+        if c.links.relays[k].machine != n || c.links.relays[k].far is .None { continue }
+        c.links.relays[k].far = .None
+        c.links.relays[k].owed = 0
+        let cols = c.links.relays[k].grid_cols ?? c.links.relays[k].size.cols
+        c.links.relays[k].pipe.add(std.bytes.of_str(lost_line(name, cols.to_u64())).view_of())
+        let parts = c.links.relays[k].parts.clone()
+        parts.push("\"resumed\":true")
+        parts.push("\"display\":${std.json.encode(c.links.relays[k].display)}")
+        c.links.calls.push(
+            Call {
+                machine: n,
+                method: "terminal.attach",
+                kind: .Attach(c.links.relays[k].n),
+                parts: sized(parts, c.links.relays[k].size),
+                again: true,
+            },
+        )
+    }
+}
+
+/// Machine `n` is forgotten, and its viewers with it.
+priv fn close_relays(mut c: Core, n: u64, why: str) {
+    for k in 0..c.links.relays.len() {
+        if c.links.relays[k].machine != n || c.links.relays[k].ending is .Some(_) { continue }
+        c.links.relays[k].far = .None
+        c.links.relays[k].ending = .Some(
+            std.json.encode(bc.api.Ending { reason: "lost", message: .Some(why.clone()) }),
+        )
+    }
+}
+
+/// Moves one piece of relay `k` to its viewer, who sits at `i`.
+priv fn serve_relay(mut c: Core, k: u64, i: u64) -> bool {
+    if c.links.relays[k].ended { return false }
+    let before = c.links.relays[k].pipe.left()
+    if c.links.relays[k].pipe.give(mut c.clients[i]) {
+        c.links.relays[k].owed += before - c.links.relays[k].pipe.left()
+        if c.links.relays[k].owed >= bc.wire.CREDIT_LUMP && c.links.relays[k].far is .Some(channel)
+            && c.links.by_number(c.links.relays[k].machine) is .Some(m) {
+            if seat(c, c.links.machines[m].line) is .Some(l) {
+                bc.wire.push_u32(
+                    mut c.clients[l].conn.tx,
+                    channel,
+                    bc.wire.CREDIT,
+                    c.links.relays[k].owed.to_u32(),
+                )
+            }
+            c.links.relays[k].owed = 0
+        }
+        return true
+    }
+    if c.links.relays[k].ending is .Some(why) && c.links.relays[k].pipe.idle()
+        && roomy(c.clients[i]) {
+        close_channel(mut c.clients[i], c.links.relays[k].pipe.channel, why)
+        c.links.relays[k].ended = true
+    }
+    false
+}

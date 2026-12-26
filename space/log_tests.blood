@@ -1,0 +1,515 @@
+namespace bc.space
+
+@derive(Show)
+struct Lost { at: str }
+
+/// A space with an admin for each seed, all known to each other.
+fn founded(admins: [bc.key.Seed]) -> Log needs { bc.native.Quic } fails { BadEntry } {
+    rescuable(admins, bc.key.Seed.new())?
+}
+
+fn rescuable(
+    admins: [bc.key.Seed],
+    recovery: bc.key.Seed,
+) -> Log needs { bc.native.Quic } fails { BadEntry } {
+    let log = Log.found(admins[0], recovery.key(), "home", "a0")?
+    for i in 1..admins.len() {
+        let _ = log.append(admins[0], add(admins[i], "a$i"))?
+        let _ = log.append(admins[0], .Admin { key: admins[i].key() })?
+    }
+    log
+}
+
+fn add(seed: bc.key.Seed, name: str) -> Act needs { bc.native.Quic } {
+    .Add { key: seed.key(), name: name.clone(), rights: FULL, until: NEVER }
+}
+
+fn link(space: [u8; 32], gets: Level) -> Act {
+    .Link { space, gets, mark: Mark { rank: UNBROKEN, heads: [] } }
+}
+
+fn seeds(n: u64) -> Vec<bc.key.Seed> needs { bc.native.Quic } {
+    let out: Vec<bc.key.Seed> = []
+    for _ in 0..n { out.push(bc.key.Seed.new()) }
+    out
+}
+
+/// Signatures are checked where an entry is read, and the tests that need many orders do not read them again.
+fn copy_of(log: Log) -> Log { log.clone() }
+
+fn Log.after(l: Log, heads: [[u8; 32]]) -> Vec<Entry> {
+    let out: Vec<Entry> = []
+    for i in l.missing(heads) { out.push(l.entries[i].clone()) }
+    out
+}
+
+/// Brings everything from one log to the other, as a sync does.
+fn pour(mut into: Log, from: Log) fails { BadEntry } {
+    for e in from.after(into.head_ids()) {
+        if !into.knows(e.id) {
+            let _ = into.join(e.clone())?
+        }
+    }
+}
+
+/// Takes the entries in a random order; what comes before its predecessors waits.
+fn shuffled(from: Log, mut rng: std.rand.Rng) -> Log fails { BadEntry } {
+    let waiting = from.after([])
+    let out = Log.begin(waiting[0].clone(), from.limits)?
+    while waiting.len() > 0 {
+        let i = rng.below(waiting.len())
+        let done = try {
+            if !out.knows(waiting[i].id) {
+                let _ = out.join(waiting[i].clone())?
+            }
+            true
+        } catch { BadEntry { why: .Gap } => false, _ => ? }
+        let id = waiting[i].id
+        if done || out.is_sealed() { waiting.retain(|e| e.id != id) }
+    }
+    out
+}
+
+fn has(log: Log, seed: bc.key.Seed) -> bool needs { bc.native.Quic } {
+    log.state().member(seed.key()) is .Some(_)
+}
+
+fn leads(log: Log, seed: bc.key.Seed) -> bool needs { bc.native.Quic } {
+    if log.state().member(seed.key()) is .Some(m) { m.admin } else { false }
+}
+
+fn refused(mut log: Log, raw: [u8]) -> Option<Fault> needs { bc.native.Quic } {
+    try {
+        let _ = log.take(raw)?
+        .None
+    } catch { BadEntry { why } => .Some(why) }
+}
+
+fn denied(mut log: Log, seed: bc.key.Seed, act: Act) -> str needs { bc.native.Quic } {
+    try {
+        log.write(seed, act)?
+        ""
+    } catch { Refusal { code, .. } => code }
+}
+
+test "a removed admin cannot add anyone with an entry that looks older" {
+    provide { std.sys.Host, bc.native.Quic } {
+        let k = seeds(6)
+        let base = founded(k[0..2])?
+        base.append(k[1], add(k[2], "early"))?
+        let stolen = copy_of(base)
+        base.append(k[0], .Revoke { key: k[1].key() })?
+        stolen.append(k[1], add(k[3], "x"))?
+        stolen.append(k[1], .Admin { key: k[3].key() })?
+        stolen.append(k[3], add(k[4], "y"))?
+        stolen.append(k[3], .Admin { key: k[4].key() })?
+        stolen.append(k[4], add(k[5], "z"))?
+        stolen.append(k[4], link([7u8; 32], .Full))?
+        stolen.append(k[4], .Relay { key: k[5].key(), at: "relay.example:7000" })?
+        assert has(stolen, k[5]) && leads(stolen, k[4])
+        pour(mut base, stolen)?
+        let state = base.state()
+        assert state.members.len() == 2 && has(base, k[0]) && has(base, k[2])
+        assert state.links.len() == 0 && state.relays.len() == 0
+        pour(mut stolen, base)?
+        assert stolen.state() == state
+        assert refused(
+            mut base,
+            sign(k[1], base.id, base.head_ids(), add(k[3], "x")).view_of(),
+        ) is .Some(.NotAdmin)
+        assert refused(
+            mut base,
+            sign(k[4], base.id, base.head_ids(), add(k[5], "z")).view_of(),
+        ) is .Some(.NotAdmin)
+        base.append(k[0], add(k[3], "x"))?
+        assert has(base, k[3]) && !leads(base, k[3])
+    }
+}
+
+test "admins who remove each other are both out" {
+    provide { std.sys.Host, bc.native.Quic } {
+        let k = seeds(3)
+        let left = founded(k)?
+        let right = copy_of(left)
+        left.append(k[0], .Revoke { key: k[1].key() })?
+        right.append(k[1], .Revoke { key: k[0].key() })?
+        pour(mut left, right)?
+        pour(mut right, left)?
+        assert left.state() == right.state()
+        assert !has(left, k[0]) && !has(left, k[1]) && leads(left, k[2])
+    }
+}
+
+test "a removal wins over everything beside it" {
+    provide { std.sys.Host, bc.native.Quic } {
+        let k = seeds(4)
+        let left = founded(k[0..3])?
+        left.append(k[0], link([1u8; 32], .See))?
+        left.append(k[0], .Relay { key: k[3].key(), at: "old:1" })?
+        let right = copy_of(left)
+        left.append(k[0], .Demote { key: k[2].key() })?
+        left.append(k[0], .Unlink { space: [1u8; 32] })?
+        left.append(k[0], .Unrelay { key: k[3].key() })?
+        right.append(k[1], .Admin { key: k[2].key() })?
+        right.append(k[1], link([1u8; 32], .Full))?
+        right.append(k[1], .Relay { key: k[3].key(), at: "new:1" })?
+        right.append(k[2], add(k[3], "late"))?
+        pour(mut left, right)?
+        let state = left.state()
+        assert has(left, k[2]) && !leads(left, k[2]) && !has(left, k[3])
+        assert state.links.len() == 0 && state.relays.len() == 0
+        left.append(k[1], .Admin { key: k[2].key() })?
+        left.append(k[2], link([1u8; 32], .Talk))?
+        assert leads(left, k[2]) && left.state().links[0].gets == .Talk
+    }
+}
+
+test "two admins who disagree about rights leave the lower ones" {
+    provide { std.sys.Host, bc.native.Quic } {
+        let k = seeds(2)
+        let left = founded(k)?
+        let right = copy_of(left)
+        let who = k[1].key()
+        left.append(k[0], .Rights { key: who, rights: Rights { gets: .See, gives: .Full } })?
+        right.append(k[1], .Rights { key: who, rights: Rights { gets: .Talk, gives: .Nothing } })?
+        left.append(k[0], .Expiry { key: who, until: 900 })?
+        right.append(k[1], .Expiry { key: who, until: 500 })?
+        pour(mut left, right)?
+        let .Some(m) = left.state().member(who) else { fail Lost { at: "member" } }
+        assert m.rights == (Rights { gets: .See, gives: .Nothing }) && m.until == 500
+        left.append(k[0], .Rights { key: who, rights: FULL })?
+        left.append(k[0], .Expiry { key: who, until: NEVER })?
+        let .Some(m) = left.state().member(who) else { fail Lost { at: "member" } }
+        assert m.rights == FULL && m.until == NEVER
+    }
+}
+
+test "a narrowing holds when its admin is removed beside it, until an admin sets it again" {
+    provide { std.sys.Host, bc.native.Quic } {
+        let k = seeds(4)
+        let left = founded(k[0..3])?
+        let who = k[2].key()
+        let far = [7u8; 32]
+        left.append(k[0], link(far, .Full))?
+        let right = copy_of(left)
+        right.append(k[1], .Rights { key: who, rights: Rights { gets: .See, gives: .Full } })?
+        right.append(k[1], .Expiry { key: who, until: 500 })?
+        right.append(k[1], link(far, .See))?
+        right.append(k[1], .Rename { key: who, name: "fooled" })?
+        right.append(k[1], add(k[3], "late"))?
+        left.append(k[0], .Rights { key: who, rights: Rights { gets: .Talk, gives: .Talk } })?
+        left.append(k[0], .Revoke { key: k[1].key() })?
+        pour(mut left, right)?
+        let .Some(m) = left.state().member(who) else { fail Lost { at: "member" } }
+        assert m.rights == (Rights { gets: .See, gives: .Talk }) && m.until == 500 && m.name == "a2"
+        assert left.state().links
+            == [Link { space: far, gets: .See, marks: [Mark { rank: UNBROKEN, heads: [] }] }]
+            && !has(left, k[3])
+        left.append(k[0], .Rights { key: who, rights: FULL })?
+        left.append(k[0], .Expiry { key: who, until: NEVER })?
+        left.append(k[0], link(far, .Full))?
+        let .Some(m) = left.state().member(who) else { fail Lost { at: "member" } }
+        assert m.rights == FULL && m.until == NEVER
+            && left.state().links
+                == [Link { space: far, gets: .Full, marks: [Mark { rank: UNBROKEN, heads: [] }] }]
+    }
+}
+
+test "a removal, wherever it is written, never gives anyone more"(seed: u64) {
+    provide { std.sys.Host, bc.native.Quic } {
+        let rng = std.rand.seeded(seed)
+        for _ in 0..12 {
+            let k = seeds(6)
+            let all = founded(k[0..3])?
+            let cores = [copy_of(all), copy_of(all), copy_of(all)]
+            for _ in 0..30 {
+                let c = rng.below(3)
+                let act = random_act(mut rng, k)
+                let _ = cores[c].append(k[rng.below(6)], act) catch { BadEntry { .. } => .Old }
+                if rng.below(5) == 0 {
+                    let from = copy_of(cores[rng.below(3)])
+                    pour(mut cores[c], from)?
+                }
+            }
+            for c in cores { pour(mut all, c)? }
+            for c in 0..3 {
+                let key = k[rng.below(6)].key()
+                let act = if rng.below(2) == 0 { Act.Revoke { key } } else { Act.Demote { key } }
+                let _ = cores[c].append(k[rng.below(3)], act) catch { BadEntry { .. } => .Old }
+                let before = all.state()
+                pour(mut all, cores[c])?
+                assert no_more(before, all.state())
+                assert shuffled(all, mut rng)?.state() == all.state()
+            }
+        }
+    }
+}
+
+fn no_more(before: State, after: State) -> bool {
+    for m in after.members {
+        let .Some(b) = before.member(m.key) else { return false }
+        if lower(m.rights.gets, b.rights.gets) != m.rights.gets
+            || lower(m.rights.gives, b.rights.gives) != m.rights.gives { return false }
+        if b.until != NEVER && (m.until == NEVER || m.until > b.until) || m.admin && !b.admin {
+            return false
+        }
+    }
+    after.links.all(|x| before.links.any(|b| b.space == x.space && lower(b.gets, x.gets) == x.gets))
+}
+
+test "random admins on four cores: every order of arrival gives one state"(seed: u64) {
+    provide { std.sys.Host, bc.native.Quic } {
+        let rng = std.rand.seeded(seed)
+        for _ in 0..12 {
+            let k = seeds(6)
+            let cores: Vec<Log> = []
+            let base = founded(k[0..3])?
+            for _ in 0..4 { cores.push(copy_of(base)) }
+            for _ in 0..40 {
+                let c = rng.below(4)
+                let who = rng.below(6)
+                let act = random_act(mut rng, k)
+                let _ = cores[c].append(k[who], act) catch {
+                    BadEntry { why } => {
+                        assert why == .NotAdmin
+                        .Old
+                    },
+                }
+                if rng.below(4) == 0 {
+                    let from = copy_of(cores[rng.below(4)])
+                    let before = cores[c].state()
+                    pour(mut cores[c], from)?
+                    let after = cores[c].state()
+                    for r in before.revoked {
+                        assert after.revoked.contains(r) && after.member(r) is .None
+                    }
+                }
+            }
+            let all = copy_of(cores[0])
+            for i in 1..4 { pour(mut all, cores[i])? }
+            let state = all.state()
+            for c in cores { assert nothing_revives(c, all) }
+            for _ in 0..4 {
+                let other = shuffled(all, mut rng)?
+                assert other.state() == state
+                assert other.head_ids() == all.head_ids()
+            }
+        }
+    }
+}
+
+/// An entry that is void for someone who knows less stays void for everyone who knows more.
+fn nothing_revives(less: Log, more: Log) -> bool {
+    let small = less.view(less.heads)
+    let big = more.view(more.heads)
+    for i in 0..less.len() {
+        let .Some(j) = more.find(less.entries[i].id) else { return false }
+        if big.counts(j) && !small.counts(i) { return false }
+    }
+    true
+}
+
+fn random_act(mut rng: std.rand.Rng, k: [bc.key.Seed]) -> Act needs { bc.native.Quic } {
+    let key = k[rng.below(6)].key()
+    let n = rng.below(4)
+    let level = level(n.to_u8())
+    match rng.below(17) {
+        0 => .Revoke { key },
+        1 => .Demote { key },
+        2 => .Demote { key },
+        3 => .Unrelay { key },
+        4 => .Unlink { space: [n.to_u8(); 32] },
+        5 => link([n.to_u8(); 32], level),
+        6 => .Relay { key, at: "r$n:1" },
+        7 => .Rights { key, rights: Rights { gets: level, gives: .Full } },
+        8 => .Expiry { key, until: n },
+        9 => .Admin { key },
+        10 => .Admin { key },
+        11 => .Admin { key },
+        12 => .Rename { key, name: "m$n" },
+        _ => .Add { key, name: "n$n", rights: FULL, until: NEVER },
+    }
+}
+
+test "a changed log is refused" {
+    provide { std.sys.Host, bc.native.Quic } {
+        let k = seeds(3)
+        let log = founded(k[0..2])?
+        log.append(k[0], .Revoke { key: k[1].key() })?
+        let packed = log.pack()
+        for e in log.entries {
+            for i in 0..e.raw.len() {
+                let bad = e.raw.clone()
+                bad.set(i, bad.byte(i) ^ 4)
+                assert read_entry(bad.view_of()) is .None
+            }
+        }
+        for cut in 0..packed.len() { assert !opens_part(packed, cut) }
+        let raw = log.after([])
+        let short = Log.start(raw[0].raw.view_of(), LIMITS)?
+        assert refused(mut short, raw[2].raw.view_of()) is .Some(.Gap)
+        let other = Log.found(k[0], bc.key.Seed.new().key(), "other", "a0")?
+        assert refused(mut other, raw[1].raw.view_of()) is .Some(.OtherSpace)
+        assert refused(
+            mut log,
+            sign(k[2], log.id, log.head_ids(), add(k[2], "me")).view_of(),
+        ) is .Some(.NotAdmin)
+        assert log.state().members.len() == 1
+    }
+}
+
+fn opens_part(packed: std.bytes.Bytes, len: u64) -> bool needs { bc.native.Quic } {
+    try {
+        let _ = unpack(packed.view_range(0, len), LIMITS)?
+        true
+    } catch { BadEntry { .. } => false }
+}
+
+test "a seal does not depend on who saw what first"(seed: u64) {
+    provide { std.sys.Host, bc.native.Quic } {
+        let rng = std.rand.seeded(seed)
+        let k = seeds(4)
+        let limits = Limits { ordinary: 12, removals: 4 }
+        let whole = founded(k[0..2])?
+        let left = unpack(whole.pack().view_of(), limits)?
+        let right = unpack(whole.pack().view_of(), limits)?
+        for i in 0..9 {
+            left.append(k[0], .Relay { key: k[2].key(), at: "l$i" })?
+            right.append(k[1], .Relay { key: k[2].key(), at: "r$i" })?
+        }
+        assert !left.is_sealed() && !right.is_sealed()
+        assert denied(mut left, k[0], add(k[3], "more")) == "space_full"
+        assert refused(
+            mut left,
+            sign(k[3], left.id, left.head_ids(), add(k[3], "me")).view_of(),
+        ) is .Some(.NotAdmin)
+        assert !left.is_sealed()
+        let before = copy_of(left)
+        before.write(k[0], .Revoke { key: k[1].key() })?
+        assert !before.is_sealed() && before.state().members.len() == 1
+        let a = copy_of(left)
+        let b = copy_of(right)
+        pour(mut a, right)?
+        pour(mut b, left)?
+        assert a.is_sealed() && b.is_sealed() && a.state() == b.state()
+            && a.state().members.len() == 0
+        assert denied(mut a, k[0], .Revoke { key: k[1].key() }) == "space_sealed"
+        pour(mut before, a)?
+        assert before.state() == a.state()
+        assert shuffled(a, mut rng)?.state() == b.state()
+        let again = unpack(a.pack().view_of(), limits)?
+        assert again.is_sealed()
+    }
+}
+
+test "what a newer version writes grants nothing and is passed on" {
+    provide { std.sys.Host, bc.native.Quic } {
+        let k = seeds(2)
+        let log = founded(k)?
+        let before = log.state()
+        log.append(k[0], .Unknown { kind: 90 })?
+        log.append(k[0], .Unknown { kind: 200 })?
+        assert log.state() == before && log.removals == 1
+        assert log.after([]).len() == log.len()
+        assert level(9) == .Nothing && level(4) == .Nothing
+    }
+}
+
+test "an admin with more heads than an entry can name still writes" {
+    provide { std.sys.Host, bc.native.Quic } {
+        let k = seeds(3)
+        let log = founded(k)?
+        let at = log.head_ids()
+        for i in 0..80 {
+            let _ = log.take(
+                sign(k[1], log.id, at, .Relay { key: k[2].key(), at: "h$i" }).view_of(),
+            )?
+        }
+        log.append(k[1], .Demote { key: k[2].key() })?
+        assert log.heads.len() == 80 - MAX_PARENTS + 1
+        log.write(k[0], .Revoke { key: k[1].key() })?
+        for _ in 0..3 { log.append(k[0], .Unknown { kind: 90 })? }
+        assert log.heads.len() == 1 && !has(log, k[1])
+    }
+}
+
+test "writing is refused with a reason" {
+    provide { std.sys.Host, bc.native.Quic } {
+        let k = seeds(4)
+        let log = Log.found(k[0], bc.key.Seed.new().key(), "home", "a0")?
+        let one = k[1].key()
+        assert denied(mut log, k[1], add(k[1], "me")) == "not_member"
+        assert denied(mut log, k[0], .Revoke { key: k[0].key() }) == "last_admin"
+        assert denied(mut log, k[0], .Demote { key: k[0].key() }) == "last_admin"
+        assert denied(mut log, k[0], add(k[1], "a0")) == "name_taken"
+        assert denied(mut log, k[0], add(k[1], "t3")) == "bad_value"
+        assert denied(mut log, k[0], .Rights { key: one, rights: FULL }) == "no_member"
+        assert denied(mut log, k[0], add(k[1], "b")) == ""
+        assert denied(mut log, k[0], add(k[1], "c")) == "member_exists"
+        assert denied(mut log, k[1], add(k[2], "c")) == "not_admin"
+        assert denied(mut log, k[0], .Expiry { key: one, until: bc.space.LAST_TIME + 1 })
+            == "bad_time"
+        assert denied(mut log, k[0], .Expiry { key: one, until: 5 }) == ""
+        assert denied(mut log, k[0], .Admin { key: one }) == "member_expires"
+        assert denied(mut log, k[0], .Expiry { key: k[0].key(), until: 5 }) == "member_is_admin"
+        assert denied(mut log, k[0], link(log.id, .See)) == "same_space"
+        assert denied(mut log, k[0], .Unlink { space: [1u8; 32] }) == "no_link"
+        assert denied(mut log, k[0], .Rename { key: one, name: "a0" }) == "name_taken"
+        assert denied(mut log, k[0], .Rename { key: one, name: "t3" }) == "bad_value"
+        assert denied(mut log, k[1], .Rename { key: one, name: "c" }) == "not_admin"
+        assert denied(mut log, k[0], .Rename { key: k[2].key(), name: "c" }) == "no_member"
+        assert denied(mut log, k[0], .Rename { key: one, name: "c" }) == ""
+        let names = log.state().members.map(|m| m.name.clone())
+        assert names.contains("c") && !names.contains("b")
+        assert denied(mut log, k[0], .Revoke { key: one }) == ""
+        assert denied(mut log, k[0], add(k[1], "b")) == "key_revoked"
+        assert log.len() == 5
+    }
+}
+
+test "names that could fool a person or a program are refused" {
+    for good in ["box", "tower", "t", "a1", "7", "web_2", "x-y"] { assert is_name(good) }
+    for bad in [
+        "",
+        "t3",
+        "t87",
+        "-rf",
+        "Box",
+        "a/b",
+        "a.b",
+        "a b",
+        "a\u{1b}[2J",
+        "b\u{f6}x",
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    ] { assert !is_name(bad) }
+}
+
+test "a log survives a restart, and a damaged file is not a shorter log" {
+    provide { std.sys.Host, bc.native.Quic } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let store = Store.at("${dir.path()}/s")?
+        let k = seeds(2)
+        let log = founded(k)?
+        store.keep_log("log", log, k[0])?
+        log.append(k[0], .Revoke { key: k[1].key() })?
+        store.keep_log("log", log, k[0])?
+        assert store.log("log", LIMITS, k[0].key())?.state() == log.state()
+        assert std.sys.Fs.lstat(store.path("log"))?.mode.to_u32() & 511 == bc.session.PRIVATE_FILE
+        let packed = std.sys.Fs.read_regular_bounded_nofollow(store.path("log"), MAX_FILE)?
+        let short = packed.clone()
+        short.truncate(packed.len() - 200)
+        let changed = packed.clone()
+        changed.set(packed.len() - 70, packed.byte(packed.len() - 70) ^ 4)
+        let unsigned = log.pack()
+        let foreign = unsigned.clone()
+        foreign.push_bytes(k[1].sign(checked(unsigned.view_of()).view_of()).raw)
+        for bad in [short, changed, unsigned, foreign] {
+            bc.session.replace_private(store.path("log"), bad.view_of(), .Some(.Stable))?
+            assert try {
+                let _ = store.log("log", LIMITS, k[0].key())?
+                false
+            } catch { BadLogFile { .. } => true, _ => ? }
+        }
+    }
+}

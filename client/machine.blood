@@ -1,0 +1,290 @@
+namespace bc.machine
+
+const MAX_ANSWER: u64 = 64
+const STDOUT: i32 = 1
+const NAME_WIDTH: u64 = 16
+
+@derive(std.Json)
+struct Listed { machines: Vec<bc.api.Machine> }
+
+/// `bc machine`: the core keeps the machines, and what needs a person or this program's own file happens here.
+pub fn run(
+    args: [str],
+    s: bc.session.Session,
+) -> u8 needs { std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.os.Libc, std.sys.Poll, bc.pidfd.Sys, std.sys.ProcSys, bc.child.Linux, std.sys.Random, bc.native.Quic } fails { std.sys.IoError, std.json.Bad, bc.api.Refusal, bc.args.Misuse } {
+    let ask = bc.args.parse(args, "machine")?
+    ask.only(["--install", "--temp", "--off"])?
+    let what = if ask.words.is_empty() { "ls" } else { ask.words[0].clone() }
+    if what != "add" && (ask.on("--install") || ask.on("--temp")) {
+        fail bc.args.misuse("--install and --temp belong to machine add")
+    }
+    if what != "block" && ask.on("--off") { fail bc.args.misuse("--off belongs to machine block") }
+    let words = ask.words.len()
+    let needs = match what {
+        "ls" => 1,
+        "add" => if ask.has("via") { 1 } else { 2 },
+        "connect" | "login" | "update" | "block" | "rm" => 2,
+        "rename" => 3,
+        _ => fail bc.args.misuse(
+            "machine has add, ls, connect, login, update, rename, block and rm",
+        ),
+    }
+    if std.num.max(words, 1) != needs { fail bc.args.misuse(usage(what)) }
+    let l = bc.link.Link.new(bc.server.open(s)?)
+    defer bc.link.Link.close(move l)
+    match what {
+        "add" => {
+            if words == 2 { ask.text("target", ask.words[1]) }
+            if ask.on("--temp") { ask.fields.push("\"temporary\":true") }
+            ask.fields.push("\"tentative\":true")
+            let before = all(mut l)?
+            let added = std.json.decode<bc.api.Machine>(l.call("machine.add", ask.params())?)?
+            let fresh = !before.any({ m => m.name == added.name })
+            let had_way = before.any({ m => m.name == added.name && m.target is .Some(_) })
+            let now = settle(mut l, added.name, false, ask.on("--install"), s) catch {
+                e => {
+                    if fresh {
+                        let _ = forget(mut l, added, s) ?? ""
+                    }
+                    fail e
+                },
+            }
+            if !had_way && now.state != "connected" {
+                if fresh {
+                    let _ = forget(mut l, now, s) ?? ""
+                }
+                fail not_added(now)
+            }
+            reached(now)?
+            bc.logout.warn(mut l, added.name)?
+        },
+        "connect" => reached(settle(mut l, ask.words[1], true, false, s)?)?,
+        "login" => {
+            login(find(mut l, ask.words[1])?, s)?
+            reached(settle(mut l, ask.words[1], true, false, s)?)?
+        },
+        "update" => {
+            bc.install.copy(route(find(mut l, ask.words[1])?)?, s.run)?
+            reached(
+                std.json.decode<bc.api.Machine>(
+                    l.call(
+                        "machine.connect",
+                        "{\"machine\":${std.json.encode(ask.words[1])},\"again\":true}",
+                    )?,
+                )?,
+            )?
+        },
+        "rename" => bc.cli.print_json(
+            l.call(
+                "machine.rename",
+                "{\"machine\":${std.json.encode(ask.words[1])},\"new_name\":${std.json.encode(ask.words[2])}}",
+            )?,
+        )?,
+        "block" => bc.cli.print_json(
+            l.call(
+                "machine.block",
+                "{\"machine\":${std.json.encode(ask.words[1])},\"off\":${ask.on("--off")}}",
+            )?,
+        )?,
+        "rm" => {
+            let gone = find(mut l, ask.words[1])?
+            bc.cli.print_json(forget(mut l, gone, s)?)?
+        },
+        _ => {
+            let list = l.ask(s, "machine.list", "{}")?
+            if ask.on("--json") || !std.sys.Stdio.is_tty(STDOUT) { bc.cli.print_json(list)? } else {
+                std.sys.Stdio.write_out(
+                    std.bytes.of_str(
+                        rows(std.json.decode<bc.api.Machines>(list)?.machines),
+                    ).view_of(),
+                )?
+            }
+        },
+    }
+    0
+}
+
+/// For a person: a line for each machine, and what to know before the last login there ends.
+priv fn rows(machines: [bc.api.Machine]) -> str {
+    let out = if machines.is_empty() { "no other machines\n" } else { "" }
+    for m in machines {
+        let ends = if m.keeps_running_after_logout == .Some(false) { "  ! stops at logout" } else {
+            ""
+        }
+        let way = if m.space is .Some(within) { "member of ${within}" } else {
+            m.target.clone() ?? "calls this machine"
+        }
+        let session = if m.session is .Some(name) { " (session ${name})" } else { "" }
+        let version = if m.version is .Some(v) { "  bc ${v}" } else { "" }
+        std.text.push_pad_end(mut out, m.name, NAME_WIDTH, std.text.Char(' '))
+        out = "${out}  ${m.state}${ends}  ${bc.api.clean(way)}${bc.api.clean(session)}${bc.api.clean(version)}\n"
+    }
+    out
+}
+
+priv fn usage(what: str) -> str {
+    match what {
+        "ls" => "machine ls takes no words",
+        "add" => "machine add needs one target, or --via and --name",
+        "rename" => "machine rename needs a machine and its new name",
+        _ => "machine $what needs one machine",
+    }
+}
+
+/// Waits for the line, and does the two things that can be missing for it: a login and a bc over there. Without `dial`
+/// the core has just dialed by itself, and a second call could ask for a password again.
+priv fn settle(
+    mut l: bc.link.Link,
+    name: str,
+    dial: bool,
+    install: bool,
+    s: bc.session.Session,
+) -> bc.api.Machine needs { std.sys.Net, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad, bc.api.Refusal } {
+    let ask = "{\"machine\":${std.json.encode(name)}}"
+    let now = std.json.decode<bc.api.Machine>(
+        l.call(
+            "machine.connect",
+            "{\"machine\":${std.json.encode(name)},\"dial\":${dial}}",
+        )?,
+    )?
+    if now.state == "needs_login" && bc.pick.can() {
+        login(now, s)?
+        now = std.json.decode<bc.api.Machine>(l.call("machine.connect", ask)?)?
+    }
+    if (now.state == "needs_update" || now.state == "bc_missing")
+        && (install || bc.pick.can() && agreed(now)?) {
+        bc.install.copy(route(now)?, s.run)?
+        now = std.json.decode<bc.api.Machine>(l.call("machine.connect", ask)?)?
+    }
+    now
+}
+
+/// The machine stays in the list when it is not there now, and the exit code says that it is not.
+priv fn reached(
+    now: bc.api.Machine,
+) needs { std.sys.Stdio } fails { std.sys.IoError, bc.api.Refusal } {
+    bc.cli.print_json(std.json.encode(now))?
+    if now.state != "connected" {
+        fail bc.api.Refusal {
+            kind: now.state.clone(),
+            message: now.why.clone() ?? "${now.name} is not connected",
+            hint: now.hint.clone(),
+        }
+    }
+}
+
+/// The next steps of a machine in the list name it, and this one is not there any more.
+priv fn not_added(now: bc.api.Machine) -> bc.api.Refusal {
+    let kind = now.kind ?? now.state
+    let next = match kind {
+        "needs_login" => "a person can log in: run the same command in a terminal",
+        "bc_missing"
+        | "needs_update" => "to copy this bc there, repeat it with --install or in a terminal",
+        _ => {
+            let told = now.hint.clone() ?? ""
+            if told == "" || told.contains("bc machine ") {
+                "correct the cause, then add it again"
+            } else { told }
+        },
+    }
+    bc.api.advise(kind, now.why ?? "${now.name} is not connected", next)
+}
+
+priv fn agreed(m: bc.api.Machine) -> bool needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(
+        std.bytes.of_str(
+            "${m.why ?? "bc is missing"}. Copy this bc to ~/${bc.reach.PLACE} there? [Y/n] ",
+        ).view_of(),
+    )?
+    let typed = std.bytes.Bytes.new()
+    let _ = std.sys.Stdio.read_in_max(mut typed, MAX_ANSWER)?
+    let line = typed.into_str_lossy()
+    let said = std.text.ascii_lower_str(std.text.trim(line))
+    said == "y" || said == "yes" || said == "" && line.ends_with("\n")
+}
+
+priv fn login(
+    m: bc.api.Machine,
+    s: bc.session.Session,
+) needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, bc.api.Refusal } {
+    if m.via {
+        fail bc.api.advise(
+            "invalid_params",
+            "${m.name} is reached with its own command",
+            "log in with the tool of that command, then: bc machine connect ${m.name}",
+        )
+    }
+    if !bc.pick.can() {
+        fail bc.api.advise(
+            "needs_login",
+            "a login needs a person at a terminal",
+            "run this in a terminal: bc machine login ${m.name}",
+        )
+    }
+    let argv: Vec<std.bytes.Bytes> = []
+    for a in route(m)?.login(s.run) { argv.push(std.bytes.Bytes.from_vec(std.bytes.of_str(a))) }
+    let _ = std.sys.run_raw_inherit(
+        std.sys.RawCommand { argv, cwd: "" },
+        std.sys.SpawnOptions {
+            stdin: .Inherit,
+            stdout: .Inherit,
+            stderr: .Inherit,
+            own_group: false,
+            reset_sigpipe: true,
+        },
+    )?
+}
+
+priv fn forget(
+    mut l: bc.link.Link,
+    gone: bc.api.Machine,
+    s: bc.session.Session,
+) -> str needs { std.sys.Net, std.sys.Process, std.sys.Env } fails { std.json.Bad, bc.api.Refusal } {
+    let said = l.call("machine.rm", "{\"machine\":${std.json.encode(gone.name)}}")?
+    forget_login(mut l, gone, s)?
+    said
+}
+
+/// A shared login ends with the last machine that used it.
+priv fn forget_login(
+    mut l: bc.link.Link,
+    gone: bc.api.Machine,
+    s: bc.session.Session,
+) needs { std.sys.Net, std.sys.Process, std.sys.Env } fails { std.json.Bad, bc.api.Refusal } {
+    if gone.target is .None || gone.via { return }
+    for m in all(mut l)? { if !m.via && m.target == gone.target { return } }
+    bc.install.quietly(route(gone)?.logout(s.run))
+}
+
+priv fn route(m: bc.api.Machine) -> bc.reach.Route fails { bc.api.Refusal } {
+    let .Some(target) = m.target else {
+        fail bc.api.advise(
+            "invalid_params",
+            if m.space is .Some(space) {
+                "${m.name} is a member of the space ${space}, and this needs ssh"
+            } else { "${m.name} calls this machine; there is no way back to it" },
+            "add one: bc machine add <target> --name ${m.name}",
+        )
+    }
+    bc.reach.Route {
+        target: if m.via { "" } else { target.clone() },
+        via: if m.via { target.clone() } else { "" },
+        session: (m.session ?? "").clone(),
+    }
+}
+
+priv fn all(mut l: bc.link.Link) -> Vec<
+    bc.api.Machine,
+> needs { std.sys.Net } fails { std.json.Bad, bc.api.Refusal } {
+    std.json.decode<Listed>(l.call("machine.list", "{}")?)?.machines
+}
+
+pub fn find(
+    mut l: bc.link.Link,
+    name: str,
+) -> bc.api.Machine needs { std.sys.Net } fails { std.json.Bad, bc.api.Refusal } {
+    for m in all(mut l)? {
+        if m.name == name { return m.clone() }
+    }
+    fail bc.api.advise("machine_unknown", "unknown machine ${name}", "names: bc machine ls")
+}

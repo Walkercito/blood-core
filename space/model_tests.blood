@@ -1,0 +1,323 @@
+namespace bc.space
+
+/// A second telling of the rules that shares no code with `Log`: all entries ever signed, in the order of signing (parents first), with their whole past.
+struct Model { es: Vec<Entry>, past: Vec<std.BitSet> }
+
+fn Model.put(mut m: Model, e: Entry) {
+    if m.es.any(|x| x.id == e.id) { return }
+    let p = std.BitSet.new()
+    for id in e.parents {
+        for i in 0..m.es.len() {
+            if m.es[i].id == id {
+                p.union_with(m.past[i])
+                p.set(i)
+            }
+        }
+    }
+    m.es.push(e.clone())
+    m.past.push(p)
+}
+
+fn ousts(a: Act, k: bc.key.Key) -> bool {
+    match a {
+        .Revoke { key } => key == k,
+        .Demote { key } => key == k,
+        .Recover { out, .. } => out.contains(k),
+        _ => false,
+    }
+}
+
+fn revokes_it(a: Act, k: bc.key.Key) -> bool {
+    match a { .Revoke { key } => key == k, .Recover { out, .. } => out.contains(k), _ => false }
+}
+
+/// The live entries: with the best Recover, its past and its future only.
+fn Model.live(m: Model) -> std.BitSet {
+    let best = UNBROKEN
+    let at: Option<u64> = .None
+    for i in 0..m.es.len() {
+        if m.es[i].rank() > best {
+            best = m.es[i].rank()
+            at = .Some(i)
+        }
+    }
+    let out = std.BitSet.new()
+    for i in 0..m.es.len() {
+        if at is .Some(f) {
+            if i == f || m.past[f].get(i) || m.past[i].get(f) { out.set(i) }
+        } else { out.set(i) }
+    }
+    out
+}
+
+fn Model.member(m: Model, k: bc.key.Key, seen: std.BitSet, void: std.BitSet) -> bool {
+    let added = false
+    for i in seen.to_vec() {
+        if revokes_it(m.es[i].act, k) { return false }
+        match m.es[i].act {
+            .Genesis { .. } => if m.es[i].author == k { added = true },
+            .Add { key, .. } => if key == k && !void.get(i) { added = true },
+            _ => {},
+        }
+    }
+    added
+}
+
+fn Model.admin(m: Model, k: bc.key.Key, seen: std.BitSet, void: std.BitSet) -> bool {
+    if !m.member(k, seen, void) { return false }
+    for i in seen.to_vec() {
+        let on = match m.es[i].act {
+            .Genesis { .. } => m.es[i].author == k,
+            .Admin { key } => key == k,
+            _ => false,
+        }
+        if !on || void.get(i) { continue }
+        let free = true
+        for d in seen.to_vec() {
+            if m.es[d].act is .Demote { key } { if key == k && !m.past[i].get(d) { free = false } }
+        }
+        if free { return true }
+    }
+    false
+}
+
+fn Model.void(m: Model, live: std.BitSet) -> std.BitSet {
+    let void = std.BitSet.new()
+    for i in live.to_vec() {
+        if m.es[i].act.is_removal() || m.es[i].act is .Genesis { .. }
+            || m.es[i].act is .Recover { .. } { continue }
+        for r in live.to_vec() {
+            if ousts(m.es[r].act, m.es[i].author) && !m.past[i].get(r) && !m.past[r].get(i) {
+                void.set(i)
+            }
+        }
+        if !m.admin(m.es[i].author, m.past[i], void) { void.set(i) }
+    }
+    void
+}
+
+/// Writes that no counting one replaces.
+fn Model.sides(m: Model, live: std.BitSet, void: std.BitSet, w: Vec<u64>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for a in w {
+        if live.get(a) && !w.any(|b| live.get(b) && !void.get(b) && m.past[b].get(a)) {
+            out.push(a)
+        }
+    }
+    out
+}
+
+fn Model.check(m: Model, s: State, keys: [bc.key.Seed]) -> str needs { bc.native.Quic } {
+    let live = m.live()
+    let void = m.void(live)
+    for seed in keys {
+        let k = seed.key()
+        let want = m.member(k, live, void)
+        let got = s.member(k)
+        if want != (got is .Some(_)) { return "member want $want" }
+        let .Some(g) = got else { continue }
+        if g.admin != m.admin(k, live, void) { return "admin got ${g.admin}" }
+        let rs: Vec<u64> = []
+        let us: Vec<u64> = []
+        for i in 0..m.es.len() {
+            match m.es[i].act {
+                .Genesis { .. } => if m.es[i].author == k {
+                    rs.push(i)
+                    us.push(i)
+                },
+                .Add { key, .. } => if key == k {
+                    rs.push(i)
+                    us.push(i)
+                },
+                .Rights { key, .. } => if key == k { rs.push(i) },
+                .Expiry { key, .. } => if key == k { us.push(i) },
+                _ => {},
+            }
+        }
+        let r = FULL
+        for i in m.sides(live, void, rs) {
+            let x = match m.es[i].act {
+                .Add { rights, .. } => rights,
+                .Rights { rights, .. } => rights,
+                _ => FULL,
+            }
+            r = Rights { gets: lower(r.gets, x.gets), gives: lower(r.gives, x.gives) }
+        }
+        if r != g.rights { return "rights" }
+        let u = NEVER
+        for i in m.sides(live, void, us) {
+            let x = match m.es[i].act {
+                .Add { until, .. } => until,
+                .Expiry { until, .. } => until,
+                _ => NEVER,
+            }
+            if x != NEVER && (u == NEVER || x < u) { u = x }
+        }
+        if u != g.until { return "until" }
+    }
+    for n in 0..4 {
+        let id = [n.to_u8(); 32]
+        let ls: Vec<u64> = []
+        for i in live.to_vec() {
+            if m.es[i].act is .Link { space, .. } {
+                if space == id {
+                    let free = true
+                    for d in live.to_vec() {
+                        if m.es[d].act is .Unlink { space: x } {
+                            if x == id && !m.past[i].get(d) { free = false }
+                        }
+                    }
+                    if free { ls.push(i) }
+                }
+            }
+        }
+        let want = ls.any(|i| !void.get(i))
+        let got = s.links.find(|x| x.space == id)
+        if want != (got is .Some(_)) { return "link want $want" }
+        let .Some(g) = got else { continue }
+        let gets: Level = .Full
+        for i in m.sides(live, void, ls) {
+            if m.es[i].act is .Link { gets: x, .. } { gets = lower(gets, x) }
+        }
+        if gets != g.gets { return "link gets" }
+    }
+    ""
+}
+
+/// Any level below or the same, nobody new: what a removal may do to a state.
+fn narrower(after: State, before: State) -> bool {
+    for m in after.members {
+        let .Some(b) = before.member(m.key) else { return false }
+        if m.admin && !b.admin || m.rights.gets > b.rights.gets || m.rights.gives > b.rights.gives {
+            return false
+        }
+        if b.until != NEVER && (m.until == NEVER || m.until > b.until) { return false }
+    }
+    for x in after.links {
+        let .Some(b) = before.links.find(|y| y.space == x.space) else { return false }
+        if x.gets > b.gets || x.marks.len() < b.marks.len() { return false }
+    }
+    true
+}
+
+/// A peer sends what the other lacks, in order, and the line can break anywhere. The copies stay for the next peer.
+fn sync_some(
+    mut into: Log,
+    mut copies: Vec<Waiting>,
+    from: Log,
+    stop: u64,
+    mut unbuilt: u64,
+) needs { bc.native.Quic } {
+    let sent = 0
+    for i in from.lacking(into.mark()) {
+        if sent == stop { return }
+        sent += 1
+        let id = from.entries[i].id
+        if into.knows(id) { continue }
+        let used = false
+        let done: Option<Log> = .None
+        for w in 0..copies.len() {
+            if copies[w].wants(id) {
+                used = true
+                let _ = copies[w].take(into, from.raw(i))
+                if copies[w].is_whole() && copies[w].rank > into.rank() {
+                    done = copies[w].build(into)
+                    if done is .None { unbuilt += 1 }
+                }
+            }
+        }
+        if done is .Some(l) {
+            into = l.clone()
+            copies.retain(|w| w.rank > l.rank())
+            continue
+        }
+        if used { continue }
+        let r = try {
+            let _ = into.take(from.raw(i))?
+            ""
+        } catch { BadEntry { why } => "$why" }
+        if r != "" {
+            if into.await_past(from.raw(i)) is .Some(w) {
+                if copies.any(|x| x.rank == w.rank) { continue }
+                if w.is_whole() { unbuilt += 1 } else { copies.push(w.clone()) }
+            }
+        }
+    }
+}
+
+/// Peers that break off, entries on old parents and recoveries that leave members out, in one mix.
+test "random recoveries on four cores give the state of the model"(seed: u64) {
+    provide { std.sys.Host, bc.native.Quic } {
+        let rng = std.rand.seeded(seed)
+        let k = seeds(6)
+        let key = bc.key.Seed.new()
+        let base = rescuable(k[0..3], key)?
+        let m = Model { es: [], past: [] }
+        for e in base.after([]) { m.put(e) }
+        let cores: Vec<Log> = []
+        let copies: Vec<Vec<Waiting>> = []
+        for _ in 0..4 {
+            cores.push(copy_of(base))
+            copies.push([])
+        }
+        let unbuilt = 0u64
+        for _ in 0..90 {
+            let c = rng.below(4)
+            match rng.below(12) {
+                0 => {
+                    let tips = [
+                        cores[c].entries[rng.below(cores[c].len())].id,
+                        cores[c].entries[rng.below(cores[c].len())].id,
+                    ]
+                    let out: Vec<bc.key.Key> = if rng.below(2) == 0 {
+                        [k[rng.below(6)].key()]
+                    } else { [] }
+                    let next = cores[c].rescued(key, tips, out) catch { Refusal { .. } => continue }
+                    m.put(next.entries[next.len() - 1])
+                    cores[c] = next.clone()
+                    let limit = next.rank()
+                    copies[c].retain(|w| w.rank > limit)
+                },
+                1 | 2 | 3 => {
+                    let from = copy_of(cores[rng.below(4)])
+                    let stop = rng.below(30)
+                    sync_some(mut cores[c], mut copies[c], from, stop, mut unbuilt)
+                },
+                4 | 5 => {
+                    let l = copy_of(cores[c])
+                    let tips = l.ids(l.parents_for(.None, [rng.below(l.len())]))
+                    let raw = sign(k[rng.below(6)], l.id, tips, random_act(mut rng, k))
+                    let before = l.state()
+                    let _ = cores[c].take(raw.view_of()) catch { BadEntry { .. } => continue }
+                    let e = read_entry(raw.view_of()) ?? continue
+                    if cores[c].knows(e.id) {
+                        m.put(e)
+                        if e.act.is_removal() { assert narrower(cores[c].state(), before) }
+                    }
+                },
+                _ => {
+                    let len = cores[c].len()
+                    let act = random_act(mut rng, k)
+                    let _ = cores[c].append(k[rng.below(6)], act) catch { BadEntry { .. } => .Old }
+                    if cores[c].len() > len { m.put(cores[c].entries[len]) }
+                },
+            }
+        }
+        for _ in 0..3 {
+            for i in 0..4 {
+                for j in 0..4 {
+                    let from = copy_of(cores[j])
+                    sync_some(mut cores[i], mut copies[i], from, 100000, mut unbuilt)
+                }
+            }
+        }
+        assert unbuilt == 0
+        for c in cores {
+            let why = m.check(c.state(), k)
+            assert why == ""
+            assert c.len() == m.live().count_ones()
+            assert c.state() == cores[0].state() && c.head_ids() == cores[0].head_ids()
+            assert unpack(c.pack().view_of(), LIMITS)?.state() == c.state()
+        }
+    }
+}

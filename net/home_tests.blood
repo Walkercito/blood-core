@@ -1,0 +1,173 @@
+/// What a core keeps on the disk, and who else may have been there.
+namespace bc.net
+
+priv fn set_mode(
+    path: str,
+    mode: str,
+) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let _ = std.sys.Process.run(
+        std.sys.Command {
+            program: "chmod",
+            args: [mode.clone(), path.clone()],
+            cwd: "/",
+            env: .None,
+            stdout: .Capture,
+            stderr: .Capture,
+            timeout_ns: 5 * SECOND,
+        },
+    )?
+}
+
+priv fn to(text: str) -> bc.native.Addr {
+    bc.quic.to_native(std.sys.SocketAddr.parse(text) ?? loopback())
+}
+
+/// Every running core has as many entries as the first.
+fn World.agrees(w: World) -> bool {
+    for c in w.cores {
+        if c.node.len() > 0
+            && c.node[0].logs[0].log[0].len() != w.cores[0].node[0].logs[0].log[0].len() {
+            return false
+        }
+    }
+    true
+}
+
+/// The code of the refusal, or "" when the core opens.
+fn World.fails_to_open(w: World, dir: str) -> str needs { std.sys.Host, bc.native.Quic } {
+    let n = Node.open(dir, loopback(), w.now, w.wall) catch { e => return e.code.clone() }
+    n.crash()
+    ""
+}
+
+test "one directory is of one core at a time" {
+    provide { std.sys.Host, bc.native.Quic } {
+        let w = World.new()?
+        defer w.close()
+        let a = w.found("work", "a")?
+        let dir = w.cores[a].dir.clone()
+        assert w.fails_to_open(dir) == "in_use"
+        assert (try {
+            let node = Node.found(
+                dir,
+                "other",
+                "a",
+                bc.key.Seed.new().key(),
+                loopback(),
+                w.now,
+                w.wall,
+            )?
+            node.crash()
+            ""
+        } catch { e => e.code.clone() })
+            == "in_use"
+        w.crash(a)?
+        assert w.fails_to_open(dir) == ""
+        assert w.fails_to_open(dir) == ""
+    }
+}
+
+test "a directory that others can change is refused" {
+    provide { std.sys.Host, bc.native.Quic } {
+        let w = World.new()?
+        defer w.close()
+        let a = w.found("work", "a")?
+        w.stop(a)?
+        let dir = w.cores[a].dir.clone()
+        let link = "${dir}-link"
+        std.sys.Fs.symlink(dir, link)?
+        assert w.fails_to_open(link) == "unsafe_dir"
+        assert w.fails_to_open("$link/") == "unsafe_dir"
+        set_mode(dir, "777")?
+        assert w.fails_to_open(dir) == "unsafe_dir"
+        set_mode(dir, "700")?
+        set_mode("$dir/log", "666")?
+        assert w.fails_to_open(dir) == "unsafe_dir"
+        set_mode("$dir/log", "600")?
+        std.sys.Fs.symlink("/dev/null", "$dir/places.new")?
+        assert w.fails_to_open(dir) == "unsafe_dir"
+        std.sys.Fs.remove("$dir/places.new")?
+        assert w.fails_to_open(dir) == ""
+    }
+}
+
+test "a removal from another core is on the disk at once" {
+    provide { std.sys.Host, bc.native.Quic } {
+        let w = World.new()?
+        defer w.close()
+        w.gather(["b", "c"])?
+        w.pass(3)
+        let _ = w.act(0, .Revoke { key: w.key(2) })?
+        assert w.until(5, |w| w.names(1) == "a b")
+        w.crash(1)?
+        w.start(1)?
+        assert w.names(1) == "a b"
+    }
+}
+
+test "a clock that was wrong once is told, and rights that ended stay ended" {
+    provide { std.sys.Host, bc.native.Quic } {
+        let w = World.new()?
+        defer w.close()
+        let a = w.found("work", "a")?
+        w.stop(a)?
+        let right = w.wall
+        w.wall += 400 * DAY
+        w.start(a)?
+        assert !w.cores[a].node[0].is_clock_behind(w.wall)
+        w.stop(a)?
+        w.wall = right
+        w.start(a)?
+        assert w.cores[a].node[0].is_clock_behind(w.wall)
+            && w.cores[a].node[0].clock() > right / SECOND + 399 * 86400
+        w.stop(a)?
+        std.sys.Fs.remove("${w.cores[a].dir}/seen")?
+        w.start(a)?
+        assert !w.cores[a].node[0].is_clock_behind(w.wall)
+    }
+}
+
+test "others cannot make a core send to a group, to nobody or to its own programs" {
+    provide { std.sys.Host, bc.native.Quic } {
+        for bad in [
+            "224.0.0.1:9",
+            "255.255.255.255:9",
+            "0.0.0.0:9",
+            "10.0.0.1:0",
+            "[ff02::1]:9",
+            "[::]:9",
+        ] { assert !bc.quic.is_place(to(bad)) }
+        for good in ["10.0.0.1:9", "223.1.1.1:9", "[fd00::1]:9", "[2001:db8::1]:9"] {
+            assert bc.quic.is_place(to(good)) && !bc.quic.is_loopback(to(good))
+        }
+        for own in ["127.0.0.1:9", "127.9.9.9:9", "[::1]:9"] { assert bc.quic.is_loopback(to(own)) }
+        let w = World.new()?
+        defer w.close()
+        let a = w.found("work", "a")?
+        let places: Vec<bc.native.Addr> = [to("127.0.0.1:9"), to("10.0.0.1:9"), to("224.0.0.1:9")]
+        assert w.cores[a].node[0].in_reach(places).len() == 2
+        w.cores[a].node[0].bound = std.sys.SocketAddr.unspecified(0)
+        assert w.cores[a].node[0].in_reach(places) == [to("10.0.0.1:9")]
+    }
+}
+
+test "the signatures of one step are bounded, and every peer has its turn" {
+    provide { std.sys.Host, bc.native.Quic } {
+        let w = World.new()?
+        defer w.close()
+        w.gather(["b", "c", "d", "e", "f", "g"])?
+        w.stop(6)?
+        for i in 0..150 {
+            let _ = w.act(0, .Rename { key: w.key(1), name: "b$i" })?
+        }
+        assert w.until(20, |w| w.agrees())
+        w.start(6)?
+        let most = 0u64
+        for _ in 0..4000 {
+            w.turn(MS)
+            most = std.num.max(most, w.cores[6].node[0].checks)
+        }
+        assert most > FRAMES_A_STEP && most < CHECKS_A_STEP + FRAMES_A_STEP
+        assert w.agrees()
+    }
+}

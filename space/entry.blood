@@ -1,0 +1,318 @@
+/// The signed history of one space, and what follows from it.
+namespace bc.space
+
+const CONTEXT: str = "bc space entry 1\0"
+const MAX_NAME: u64 = 32
+const MAX_HOST: u64 = 128
+const SIGNATURE: u64 = 64
+
+/// A set high bit marks a removal: it has its own room in the log and never becomes void.
+const REMOVAL: u8 = 128
+
+/// Entries that a new entry can name as its predecessors.
+pub const MAX_PARENTS: u64 = 32
+pub const MAX_ENTRY: u64 = 2048
+
+/// The kind of an entry is its first byte.
+const RECOVER: u8 = 9
+
+/// Members that one `Recover` can leave out. An admin removes the others afterwards.
+const MAX_OUT: u64 = 16
+
+/// What one side of a connection may do on the other one. The order counts: the lower one wins.
+@derive(Copy, Eq, Ord, Show)
+pub enum Level { Nothing, See, Talk, Full }
+
+/// `gets` is what this member may do on others, `gives` what others may do on it.
+@derive(Copy, Eq, Show)
+pub struct Rights { pub gets: Level, pub gives: Level }
+
+pub const FULL: Rights = Rights { gets: .Full, gives: .Full }
+
+/// An expiry that never comes.
+pub const NEVER: u64 = 0
+
+@derive(Eq)
+pub enum Act {
+    /// `recovery` is the public half of a key that is no member. It signs `Recover` and nothing else.
+    Genesis { space: str, name: str, recovery: bc.key.Key },
+    Add { key: bc.key.Key, name: str, rights: Rights, until: u64 },
+    Admin { key: bc.key.Key },
+    Rights { key: bc.key.Key, rights: Rights },
+    Expiry { key: bc.key.Key, until: u64 },
+    Relay { key: bc.key.Key, at: str },
+    /// `mark` is what a log of the other space must have at least.
+    Link { space: [u8; 32], gets: Level, mark: Mark },
+    Rename { key: bc.key.Key, name: str },
+    /// The space goes on from the parents of this entry, without the keys in `out`. What they do not lead to is gone.
+    Recover { round: u64, out: Vec<bc.key.Key> },
+    Revoke { key: bc.key.Key },
+    Demote { key: bc.key.Key },
+    Unrelay { key: bc.key.Key },
+    Unlink { space: [u8; 32] },
+    /// From a newer version: kept and passed on, but it grants nothing.
+    Unknown { kind: u8 },
+}
+
+pub struct Entry {
+    pub id: [u8; 32],
+    pub space: [u8; 32],
+    pub author: bc.key.Key,
+    pub parents: Vec<[u8; 32]>,
+    pub act: Act,
+    pub raw: std.bytes.Bytes,
+}
+
+/// Names travel to other cores, into addresses and onto screens. One that reads as a terminal, an option or an escape
+/// sequence is refused, and so are capitals, because Box could pass for box.
+pub fn is_name(name: str) -> bool {
+    if name.len() == 0 || name.len() > MAX_NAME || name.byte(0) == '-' { return false }
+    let digits = true
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        let digit = b >= '0' && b <= '9'
+        if !digit && !(b >= 'a' && b <= 'z') && b != '-' && b != '_' { return false }
+        if i > 0 && !digit { digits = false }
+    }
+    !(digits && name.len() > 1 && name.byte(0) == 't')
+}
+
+pub fn is_host(at: str) -> bool {
+    at.len() > 0 && at.len() <= MAX_HOST && at.byte(0) != '-' && is_visible(at)
+}
+
+/// No blanks, line ends or control characters, so it cannot become a second line or a second word.
+pub fn is_visible(text: str) -> bool {
+    for i in 0..text.len() { if text.byte(i) <= ' ' || text.byte(i) > '~' { return false } }
+    true
+}
+
+fn Act.is_removal(a: Act) -> bool { a.kind() & REMOVAL != 0 }
+
+priv fn Act.kind(a: Act) -> u8 {
+    match a {
+        .Genesis { .. } => 1,
+        .Add { .. } => 2,
+        .Admin { .. } => 3,
+        .Rights { .. } => 4,
+        .Expiry { .. } => 5,
+        .Relay { .. } => 6,
+        .Link { .. } => 7,
+        .Rename { .. } => 8,
+        .Recover { .. } => RECOVER,
+        .Revoke { .. } => 129,
+        .Demote { .. } => 130,
+        .Unrelay { .. } => 131,
+        .Unlink { .. } => 132,
+        .Unknown { kind } => kind,
+    }
+}
+
+fn sign(
+    seed: bc.key.Seed,
+    space: [u8; 32],
+    parents: [[u8; 32]],
+    act: Act,
+) -> std.bytes.Bytes needs { bc.native.Quic } {
+    let body = unsigned(seed.key(), space, parents, act)
+    signed(body, seed.sign(signed_part(body)))
+}
+
+fn signed(body: std.bytes.Bytes, signature: bc.key.Signature) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(body.len() + SIGNATURE)
+    out.push_bytes(body.view_of())
+    out.push_bytes(signature.raw)
+    out
+}
+
+fn unsigned(author: bc.key.Key, space: [u8; 32], parents: [[u8; 32]], act: Act) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(act.kind())
+    out.push_bytes(space)
+    out.push_bytes(author.raw)
+    out.push_byte(parents.len().to_u8())
+    for p in parents { out.push_bytes(p) }
+    match act {
+        .Genesis { space: name, name: machine, recovery } => {
+            push_text(mut out, name)
+            push_text(mut out, machine)
+            out.push_bytes(recovery.raw)
+        },
+        .Add { key, name, rights, until } => {
+            out.push_bytes(key.raw)
+            push_text(mut out, name)
+            push_rights(mut out, rights)
+            out.push_u64_be(until)
+        },
+        .Rights { key, rights } => {
+            out.push_bytes(key.raw)
+            push_rights(mut out, rights)
+        },
+        .Expiry { key, until } => {
+            out.push_bytes(key.raw)
+            out.push_u64_be(until)
+        },
+        .Relay { key, at } => {
+            out.push_bytes(key.raw)
+            push_text(mut out, at)
+        },
+        .Link { space: other, gets, mark } => {
+            out.push_bytes(other)
+            out.push_byte(level_byte(gets))
+            mark.push(mut out)
+        },
+        .Rename { key, name } => {
+            out.push_bytes(key.raw)
+            push_text(mut out, name)
+        },
+        .Recover { round, out: keys } => {
+            out.push_u64_be(round)
+            out.push_byte(keys.len().to_u8())
+            for k in keys { out.push_bytes(k.raw) }
+        },
+        .Admin { key } => out.push_bytes(key.raw),
+        .Revoke { key } => out.push_bytes(key.raw),
+        .Demote { key } => out.push_bytes(key.raw),
+        .Unrelay { key } => out.push_bytes(key.raw),
+        .Unlink { space: other } => out.push_bytes(other),
+        .Unknown { .. } => {},
+    }
+    out
+}
+
+/// The entry without a look at its place in a log. `None`: broken, not canonical or not signed by its author.
+pub fn read_entry(raw: [u8]) -> Option<Entry> needs { bc.native.Quic } {
+    let entry = parse_entry(raw)?
+    let split = raw.len() - SIGNATURE
+    let body = std.bytes.Bytes.with_capacity(split)
+    body.push_bytes(raw[0..split])
+    let signature = [0u8; 64]
+    for i in 0..SIGNATURE { signature[i] = raw[split + i] }
+    if entry.author.verify(signed_part(body), bc.key.Signature { raw: signature }) {
+        .Some(entry)
+    } else { .None }
+}
+
+/// Does not check the signature: only for bytes that this core checked before.
+fn parse_entry(raw: [u8]) -> Option<Entry> needs { bc.native.Quic } {
+    if raw.len() > MAX_ENTRY || raw.len() < SIGNATURE { return .None }
+    let split = raw.len() - SIGNATURE
+    let r = std.bytes.Reader.new(raw[0..split])
+    let kind = r.u8()?
+    let space = array(mut r)?
+    let author = bc.key.Key { raw: array(mut r)? }
+    let parents = read_sorted(mut r, MAX_PARENTS)?
+    if parents.is_empty() != (kind == 1) { return .None }
+    let act = read_act(kind, mut r)?
+    if !r.is_empty() && !(act is .Unknown { .. }) { return .None }
+    let own = std.bytes.Bytes.with_capacity(raw.len())
+    own.push_bytes(raw)
+    .Some(Entry { id: bc.key.hash(raw), space, author, parents, act, raw: own })
+}
+
+priv fn read_act(kind: u8, mut r: std.bytes.Reader) -> Option<Act> {
+    match kind {
+        1 => .Some(
+            .Genesis {
+                space: read_name(mut r)?,
+                name: read_name(mut r)?,
+                recovery: read_key(mut r)?,
+            },
+        ),
+        2 => .Some(
+            .Add {
+                key: read_key(mut r)?,
+                name: read_name(mut r)?,
+                rights: read_rights(mut r)?,
+                until: r.u64_be()?,
+            },
+        ),
+        3 => .Some(.Admin { key: read_key(mut r)? }),
+        4 => .Some(.Rights { key: read_key(mut r)?, rights: read_rights(mut r)? }),
+        5 => .Some(.Expiry { key: read_key(mut r)?, until: r.u64_be()? }),
+        6 => {
+            let key = read_key(mut r)?
+            let at = read_text(mut r)?
+            if is_host(at) { .Some(.Relay { key, at }) } else { .None }
+        },
+        7 => .Some(.Link { space: array(mut r)?, gets: level(r.u8()?), mark: read_mark(mut r)? }),
+        8 => .Some(.Rename { key: read_key(mut r)?, name: read_name(mut r)? }),
+        RECOVER => {
+            let round = r.u64_be()?
+            let out = read_sorted(mut r, MAX_OUT)?
+            let keys: Vec<bc.key.Key> = []
+            for raw in out { keys.push(bc.key.Key { raw }) }
+            if round == 0 { .None } else { .Some(.Recover { round, out: keys }) }
+        },
+        129 => .Some(.Revoke { key: read_key(mut r)? }),
+        130 => .Some(.Demote { key: read_key(mut r)? }),
+        131 => .Some(.Unrelay { key: read_key(mut r)? }),
+        132 => .Some(.Unlink { space: array(mut r)? }),
+        _ => .Some(.Unknown { kind }),
+    }
+}
+
+fn signed_part(body: std.bytes.Bytes) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(CONTEXT.len() + body.len())
+    out.push_str(CONTEXT)
+    out.push_bytes(body.view_of())
+    out
+}
+
+/// A right that this version does not know is no right.
+fn level(b: u8) -> Level { match b { 1 => .See, 2 => .Talk, 3 => .Full, _ => .Nothing } }
+
+fn level_byte(l: Level) -> u8 { match l { .Nothing => 0, .See => 1, .Talk => 2, .Full => 3 } }
+
+fn push_rights(mut out: std.bytes.Bytes, r: Rights) {
+    out.push_byte(level_byte(r.gets))
+    out.push_byte(level_byte(r.gives))
+}
+
+fn read_rights(mut r: std.bytes.Reader) -> Option<Rights> {
+    .Some(Rights { gets: level(r.u8()?), gives: level(r.u8()?) })
+}
+
+pub fn push_text(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte(s.len().to_u8())
+    out.push_str(s)
+}
+
+pub fn read_text(mut r: std.bytes.Reader) -> Option<str> {
+    let len = r.u8()?.to_u64()
+    let bytes = r.take(len)?
+    let own = std.bytes.Bytes.with_capacity(len)
+    own.push_bytes(bytes)
+    let text = own.into_str() catch { std.Malformed { .. } => return .None }
+    .Some(text)
+}
+
+fn read_name(mut r: std.bytes.Reader) -> Option<str> {
+    let name = read_text(mut r)?
+    if is_name(name) { .Some(name) } else { .None }
+}
+
+pub fn read_key(mut r: std.bytes.Reader) -> Option<bc.key.Key> {
+    .Some(bc.key.Key { raw: array(mut r)? })
+}
+
+/// The next 32 bytes: a key or a hash.
+pub fn array(mut r: std.bytes.Reader) -> Option<[u8; 32]> {
+    let bytes = r.take(32)?
+    let out = [0u8; 32]
+    for i in 0..32 { out[i] = bytes[i] }
+    .Some(out)
+}
+
+/// Sorted and each one once, so that one set has only one form.
+fn read_sorted(mut r: std.bytes.Reader, max: u64) -> Option<Vec<[u8; 32]>> {
+    let count = r.u8()?.to_u64()
+    if count > max { return .None }
+    let out: Vec<[u8; 32]> = []
+    for i in 0..count {
+        let next = array(mut r)?
+        if i > 0 && next.cmp(out[i - 1]) != .Greater { return .None }
+        out.push(next)
+    }
+    .Some(out)
+}

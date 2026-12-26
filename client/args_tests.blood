@@ -1,0 +1,80 @@
+namespace bc.args
+
+priv fn why(args: [str]) -> str {
+    try {
+        let _ = parse(args, "ls")?
+        ""
+    } catch { m => m.why }
+}
+
+test "what follows the program belongs to the program" {
+    let ask = parse(["--name", "a\"b", "--lines", "5", "vim", "--all", "--"], "run")?
+    assert ask.words == ["vim", "--all", "--"]
+    assert ask.params() == "{\"name\":\"a\\\"b\",\"lines\":5}"
+    assert parse(["x", "--all", "--", "--name"], "ls")?.words == ["x", "--name"]
+}
+
+test "a wrong option is refused and not ignored" {
+    assert why(["--nmae"]) == "no option --nmae"
+    assert why(["--name"]) == "--name needs a value"
+    assert why(["--lines", "-1"]) == "--lines needs a whole number"
+    let ask = parse(["--env", "A=1=2", "--env", "=x"], "exec")?
+    let here = try {
+        ask.only(["--label"])?
+        ""
+    } catch { m => m.why }
+    assert here == "no option --env here"
+    let pairs = try {
+        ask.pairs("env", ask.list("--env"))?
+        ""
+    } catch { m => m.why }
+    assert pairs == "=x is not k=v"
+}
+
+test "only an option of bc itself asks for JSON errors" {
+    assert wants_json(["get", "t1", "--json"]) && wants_json(["run", "--json", "ls"])
+        && wants_json(["ls", "--what", "--json"])
+    assert !wants_json(["run", "ls", "--json"]) && !wants_json(["get", "t1"]) && !wants_json([])
+}
+
+test "printed JSON says the same and steers nothing" {
+    let hostile = "\"a\u{9b}31m\u{202e}\u{e9}\""
+    let safe = bc.api.inert(hostile)
+    assert safe == "\"a\\u009b31m\\u202e\u{e9}\""
+    assert std.json.decode<str>(safe)? == std.json.decode<str>(hostile)?
+}
+
+test "short options are options only where they cannot be text" {
+    assert parse(["-i", "cat"], "exec")?.on("--stdin")
+        && parse(["t1", "-i"], "send")?.words == ["t1", "-i"]
+    assert parse(["-h"], "send")?.on("--help") && parse(["t1", "-h"], "send")?.words == ["t1", "-h"]
+}
+
+test "every command explains itself, and a program keeps its own help" {
+    for cmd in [
+        "run",
+        "exec",
+        "stream",
+        "forward",
+        "ls",
+        "machine",
+        "file",
+        "update",
+        "help",
+        "keep",
+    ] {
+        assert bc.help.of(cmd) is .Some(_)
+    }
+    assert bc.help.of("shell") is .None && bc.help.of("t7") is .None && bc.help.of("") is .None
+    assert bc.help.asked(["ls", "--help"]) == .Some("ls")
+        && bc.help.asked(["help", "ls"]) == .Some("ls")
+    assert bc.help.asked(["run", "ls", "--help"]) is .None
+        && bc.help.asked(["send", "t1", "--", "--help"]) is .None
+}
+
+test "a value may stand behind an equals sign" {
+    assert parse(["--name=a=b", "--lines=3"], "ls")?.params() == "{\"name\":\"a=b\",\"lines\":3}"
+    assert why(["--all=yes"]) == "--all takes no value"
+    assert why(["--nmae=x"]) == "no option --nmae"
+    assert parse(["--name", "a", "--name", "b"], "ls")?.params() == "{\"name\":\"b\"}"
+}

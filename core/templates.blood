@@ -1,0 +1,104 @@
+namespace bc.core
+
+const MAX_TEMPLATE: u64 = 1048576
+const MAX_GAP_MS: u64 = 60000
+const SUFFIX: str = ".md"
+const FENCE: str = "---"
+
+/// A command and a role, saved once by the user.
+struct Template {
+    command: str = "",
+    description: str = "",
+    body: str = "",
+    /// Ready when its output settles, not when it reports.
+    quiet: bool = false,
+    submit: Option<str> = .None,
+    stop: Option<str> = .None,
+    paste_gap_ms: Option<u64> = .None,
+}
+
+/// Lines between two fences, each a name and literal text after the first colon, and then the role.
+priv fn template_of(text: str) -> Template fails { bc.api.Refusal } {
+    let t = Template {}
+    let lines = std.text.split(text, "\n")
+    if std.text.trim_end(lines[0]) != FENCE { fail unusable("it must start with a line ---") }
+    let at: u64 = 1
+    loop {
+        if at >= lines.len() { fail unusable("its header has no end; close it with a line ---") }
+        let line = lines[at].clone()
+        at += 1
+        if std.text.trim_end(line) == FENCE { break }
+        if std.text.trim(line).is_empty() { continue }
+        let pair = std.text.split_once(line, ":") catch {
+            std.NotFound { .. } => fail unusable("line $at is not like command: pi"),
+        }
+        let value = std.text.trim(pair.after)
+        match std.text.trim(pair.before) {
+            "command" => t.command = value,
+            "description" => t.description = value,
+            "ready" => {
+                if value != "quiet" { fail unusable("ready can only be quiet") }
+                t.quiet = true
+            },
+            "submit" => t.submit = .Some(sequence("submit", value)?),
+            "stop" => t.stop = .Some(sequence("stop", value)?),
+            "paste_gap_ms" => {
+                let ms = std.text.parse_u64(value) catch {
+                    _ => fail unusable("paste_gap_ms is a number of milliseconds"),
+                }
+                if ms > MAX_GAP_MS { fail unusable("paste_gap_ms is at most ${MAX_GAP_MS}") }
+                t.paste_gap_ms = .Some(ms)
+            },
+            _ => {},
+        }
+    }
+    if t.command.is_empty() { fail unusable("it has no command") }
+    t.body = std.text.trim(std.text.join(lines[at..lines.len()].to_vec(), "\n"))
+    t
+}
+
+priv fn unusable(why: str) -> bc.api.Refusal { bc.api.refuse("invalid_template", why) }
+
+/// The names of the keys to press, one after the other.
+priv fn sequence(field: str, keys: str) -> str fails { bc.api.Refusal } {
+    let names = std.text.split_whitespace(keys)
+    if names.is_empty() || names.len() > MAX_KEYS { fail unusable("$field needs keys, like enter") }
+    let _ = presses(names) catch { why => fail unusable("$field: ${why.message}") }
+    keys.clone()
+}
+
+/// The template that a command names, or `.None` when it is a program.
+priv fn template_named(dir: str, name: str) -> Option<
+    Template,
+> needs { std.sys.Fs } fails { bc.api.Refusal } {
+    let .Some(path) = bc.session.template(dir, name) else { return .None }
+    if !(std.sys.Fs.exists(path) ?? false) { return .None }
+    .Some(template_at(path)?)
+}
+
+priv fn template_at(path: str) -> Template needs { std.sys.Fs } fails { bc.api.Refusal } {
+    let text = text_of(path, MAX_TEMPLATE) catch { why => fail unusable(why.message) }
+    template_of(text) catch { why => fail unusable("${path}: ${why.message}") }
+}
+
+priv fn templates(dir: str) -> bc.api.Templates needs { std.sys.Fs } {
+    let out: Vec<bc.api.TemplateInfo> = []
+    for entry in std.sys.Fs.list("${dir}/templates") ?? [] {
+        if !entry.name.ends_with(SUFFIX) || entry.name.len() == SUFFIX.len() { continue }
+        let name = entry.name[0..entry.name.len() - SUFFIX.len()].clone()
+        let info = bc.api.TemplateInfo {
+            name: bc.api.clean(name),
+            description: "",
+            command: "",
+            error: .None,
+        }
+        try {
+            let t = template_at("${dir}/templates/${entry.name}")?
+            info.description = bc.api.clean(t.description)
+            info.command = bc.api.clean(t.command)
+        } catch { why => info.error = .Some(bc.api.clean(why.message)) }
+        out.push(info)
+    }
+    out.sort_by_key { t => t.name.clone() }
+    bc.api.Templates { templates: out }
+}

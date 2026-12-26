@@ -1,0 +1,176 @@
+namespace bc.core
+
+priv fn invite_create(
+    mut c: Core,
+    a: bc.ask.InviteCreate,
+) -> str needs { std.sys.Fs, bc.native.Quic } fails { bc.api.Refusal } {
+    let r = room_for(c, a.space)?
+    if a.admin {
+        fail bc.api.advise(
+            "invalid_params",
+            "an invite makes no admin, because whoever finds it could take the space",
+            "after the join: bc space rights NAME --admin on",
+        )
+    }
+    let home = home_of(c, r)?
+    let rights = bc.space.Rights {
+        gets: level(a.outbound ?? "see")?,
+        gives: level(a.inbound ?? "see")?,
+    }
+    some_use(rights)?
+    let until = if a.ttl is .Some(text) { c.rooms[r].node.clock() + seconds(text)? } else {
+        bc.space.NEVER
+    }
+    let token = c.rooms[r].node.invite(rights, until) catch {
+        why => fail in_words(why.code, why.message),
+    }
+    let all = c.rooms[r].node.invites()
+    let one = all[all.len() - 1]
+    std.json.encode(
+        bc.api.Invite {
+            id: one.id(),
+            token,
+            admin: false,
+            inbound: rights.gives.word(),
+            outbound: rights.gets.word(),
+            expires_at: one.ends,
+            expires_at_policy: end_of(until),
+            note: "on the others the new member may: ${right_in_words(rights.gets)}; on it the others may: ${right_in_words(rights.gives)}; space ${home.name}",
+        },
+    )
+}
+
+priv fn right_in_words(l: bc.space.Level) -> str {
+    match l {
+        .Nothing => "do nothing",
+        .See => "look at terminals (see)",
+        .Talk => "look, and write to agents (talk)",
+        .Full => "do everything, as with a shell of that user (full)",
+    }
+}
+
+priv fn invite_list(
+    c: Core,
+    a: bc.ask.NetworkOf,
+) -> str needs { bc.native.Quic } fails { bc.api.Refusal } {
+    let r = room_for(c, a.space)?
+    let out: Vec<bc.api.InviteRow> = []
+    for one in c.rooms[r].node.invites() {
+        out.push(
+            bc.api.InviteRow {
+                id: one.id(),
+                admin: false,
+                inbound: one.rights.gives.word(),
+                outbound: one.rights.gets.word(),
+                invite_expires_at: one.ends,
+                expires_at_policy: end_of(one.until),
+                joined: one.by.map({ move k => std.enc.hex_str(k.raw) }),
+            },
+        )
+    }
+    std.json.encode(bc.api.Invites { invites: out })
+}
+
+/// Without an id it cancels every invite that nobody used.
+priv fn invite_cancel(
+    mut c: Core,
+    a: bc.ask.InviteCancel,
+) -> str needs { std.sys.Fs, bc.native.Quic } fails { bc.api.Refusal } {
+    let r = room_for(c, a.space)?
+    let ids: Vec<str> = []
+    for one in c.rooms[r].node.invites() {
+        let id = one.id()
+        if a.id is .Some(asked) { if asked.is_empty() || !id.starts_with(asked) { continue } }
+        if a.id is .None && one.by is .Some(_) { continue }
+        ids.push(id)
+    }
+    if a.id is .Some(asked) {
+        let shown = bc.api.clip(bc.api.clean(asked), MAX_NAME)
+        if ids.is_empty() {
+            fail bc.api.advise("not_found", "there is no invite $shown", "bc space invite --list")
+        }
+        if ids.len() > 1 {
+            fail bc.api.advise(
+                "invalid_params",
+                "$shown means more than one invite",
+                "bc space invite --list",
+            )
+        }
+    }
+    for id in ids {
+        c.rooms[r].node.cancel(id) catch { why => fail in_words(why.code, why.message) }
+    }
+    std.json.encode(bc.api.Cancelled { cancelled: ids.len() })
+}
+
+priv fn relay_url(one: bc.space.Relay) -> str { "${std.enc.hex_str(one.key.raw)}@${one.at}" }
+
+pub fn key_of(text: str) -> bc.key.Key fails { bc.api.Refusal } {
+    let raw: [u8; 32] = [0; 32]
+    let n = if text.len() == 64 { std.enc.hex_decode(text, mut raw) ?? 0 } else { 0 }
+    if n != 32 { fail bc.api.refuse("invalid_params", "a key is 64 hexadecimal digits") }
+    bc.key.Key { raw }
+}
+
+/// `KEY@HOST:PORT`, as `bc relay` prints it.
+priv fn read_relay(url: str) -> bc.space.Relay fails { bc.api.Refusal } {
+    let wrong = bc.api.advise(
+        "invalid_params",
+        "${bc.api.clip(bc.api.clean(url), MAX_NAME)} is no address of a relay",
+        "KEY@HOST:PORT, as bc relay prints it when it starts",
+    )
+    let .Some(split) = std.bytes.rfind_byte(std.bytes.of_str(url), '@') else { fail wrong }
+    let key = key_of(url[0..split]) catch { bc.api.Refusal { .. } => fail wrong }
+    let at = url[split + 1..url.len()].clone()
+    let .Some(colon) = std.bytes.rfind_byte(std.bytes.of_str(at), ':') else { fail wrong }
+    let port = std.num.parse_u64(at[colon + 1..at.len()]) ?? 0
+    if colon == 0 || port == 0 || port > 65535 || !bc.space.is_host(at) { fail wrong }
+    bc.space.Relay { key, at }
+}
+
+/// Without a list it tells the relays; with one it makes the space have exactly these.
+priv fn network_relays(
+    mut c: Core,
+    a: bc.ask.NetworkRelays,
+) -> str needs { std.sys.Fs, std.sys.Clock, bc.native.Quic } fails { bc.api.Refusal } {
+    let r = room_for(c, a.space)?
+    let home = home_of(c, r)?
+    if a.relays is .Some(asked) {
+        if a.rev is .Some(rev) {
+            if rev != c.rooms[r].node.rev() {
+                fail bc.api.advise(
+                    "conflict",
+                    "the space changed since the list was read",
+                    "read it again: bc space relay ls",
+                )
+            }
+        }
+        let want: Vec<bc.space.Relay> = []
+        for one in asked {
+            let relay = read_relay(one.url)?
+            if want.any(|w| w.key == relay.key) {
+                fail bc.api.refuse("invalid_params", "one relay is there twice")
+            }
+            want.push(relay)
+        }
+        let acts: Vec<bc.space.Act> = []
+        for old in home.relays {
+            if !want.any(|w| w.key == old.key) { acts.push(.Unrelay { key: old.key }) }
+        }
+        for new in want {
+            if home.relays.contains(new) { continue }
+            if c.rooms[r].node.shuns(new.at) {
+                fail bc.api.advise(
+                    "invalid_params",
+                    "no member would use the relay ${new.at}: ${ONLY_HERE}",
+                    "give bc relay --at an address that all members can reach",
+                )
+            }
+            acts.push(.Relay { key: new.key, at: new.at.clone() })
+        }
+        change_all(mut c, r, acts)?
+    }
+    let out = bc.api.NetworkRelays { relays: [], rev: c.rooms[r].node.rev() }
+    for one in home_of(c, r)?.relays { out.relays.push(bc.api.RelayUrl { url: relay_url(one) }) }
+    std.json.encode(out)
+}

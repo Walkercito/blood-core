@@ -1,0 +1,97 @@
+/// Where the members are. Each core signs its own addresses, so nobody can send the others to a wrong place for it.
+/// An address is only a hint: what counts is the key that answers there.
+namespace bc.net
+
+const CONTEXT: str = "bc place 1\0"
+const MAX_PLACE: u64 = 256
+const MAX_CONTACTS: u64 = 1024
+
+struct Contact {
+    key: bc.key.Key,
+    /// When its owner signed it, on the clock of the owner. 0: not signed, it came with an invite or a card.
+    time: u64,
+    places: Vec<bc.native.Addr>,
+    raw: std.bytes.Bytes,
+}
+
+struct Book { all: Vec<Contact> }
+
+fn sign_place(
+    seed: bc.key.Seed,
+    time: u64,
+    places: Vec<bc.native.Addr>,
+) -> Contact needs { bc.native.Quic } {
+    let raw = std.bytes.Bytes.new()
+    raw.push_bytes(seed.key().raw)
+    raw.push_u64_be(time)
+    bc.space.push_places(mut raw, places)
+    let signature = seed.sign(signed_part(raw.view_of()))
+    raw.push_bytes(signature.raw)
+    Contact { key: seed.key(), time, places: places.clone(), raw }
+}
+
+fn read_place(raw: [u8]) -> Option<Contact> needs { bc.native.Quic } {
+    if raw.len() < 64 || raw.len() > MAX_PLACE { return .None }
+    let split = raw.len() - 64
+    let r = std.bytes.Reader.new(raw[0..split])
+    let key = bc.space.read_key(mut r)?
+    let time = r.u64_be()?
+    let places = bc.space.read_places(mut r)?
+    let signature = [0u8; 64]
+    for i in 0..64 { signature[i] = raw[split + i] }
+    if !r.is_empty() || time == 0
+        || !key.verify(signed_part(raw[0..split]), bc.key.Signature { raw: signature }) {
+        return .None
+    }
+    let own = std.bytes.Bytes.new()
+    own.push_bytes(raw)
+    .Some(Contact { key, time, places, raw: own })
+}
+
+priv fn signed_part(body: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str(CONTEXT)
+    out.push_bytes(body)
+    out
+}
+
+fn Book.find(b: Book, key: bc.key.Key) -> Option<Contact> { b.all.find(|c| c.key == key) }
+
+fn Book.is_full_for(b: Book, key: bc.key.Key) -> bool {
+    b.all.len() >= MAX_CONTACTS && b.find(key) is .None
+}
+
+/// True when it is newer than what was here.
+fn Book.put(mut b: Book, move c: Contact) -> bool {
+    if b.all.find_index(|o| o.key == c.key) is .Some(i) {
+        if c.time <= b.all[i].time && !(c.time == 0 && b.all[i].time == 0) { return false }
+        b.all[i] = c
+        return true
+    }
+    if b.all.len() >= MAX_CONTACTS { return false }
+    b.all.push(move c)
+    true
+}
+
+fn Book.pack(b: Book) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    for c in b.all {
+        if c.time == 0 { continue }
+        out.push_u16_be(c.raw.len().to_u16())
+        out.push_bytes(c.raw.view_of())
+    }
+    out
+}
+
+/// What is damaged is left out: the next connection brings it again.
+fn unpack_book(bytes: [u8]) -> Book needs { bc.native.Quic } {
+    let b = Book { all: [] }
+    let r = std.bytes.Reader.new(bytes)
+    while r.u16_be() is .Some(len) {
+        let .Some(raw) = r.take(len.to_u64()) else { break }
+        if read_place(raw) is .Some(c) {
+            let _ = b.put(c)
+        }
+    }
+    b
+}

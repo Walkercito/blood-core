@@ -1,0 +1,343 @@
+namespace bc.core
+
+priv fn find(c: Core, id: u32) -> Option<u64> {
+    for i in 0..c.terms.len() { if c.terms[i].id == id { return .Some(i) } }
+    .None
+}
+
+priv fn tell<T: std.Json>(mut c: Core, id: u32, kind: u8, what: T) {
+    send_holder(mut c, id, kind, std.bytes.of_str(std.json.encode(what)).view_of())
+}
+
+/// Holders of an older bc wait for the first: what both have belongs to that one.
+priv fn hear(
+    mut c: Core,
+    h: u64,
+) needs { std.sys.Clock, std.sys.Fs, std.os.Libc, std.sys.Process } fails { BadHolder } {
+    if h > 0 && !c.holders[0].met { return }
+    let rx = std.bytes.Bytes.new()
+    std.mem.swap(mut rx, mut c.holders[h].conn.rx)
+    let at: u64 = 0
+    try {
+        while bc.frame.next(rx, at)? is .Some(head) {
+            learn(mut c, h, head.channel, head.kind, rx.view_range(head.from, head.to))?
+            at = head.to
+        }
+    } catch {
+        std.json.Bad { .. } => fail BadHolder {},
+        bc.frame.TooLong { .. } => fail BadHolder {},
+        BadHolder {} => fail BadHolder {},
+    }
+    rx.consume(at)
+    std.mem.swap(mut rx, mut c.holders[h].conn.rx)
+}
+
+/// Whether all of the first word of a holder has arrived. It fails when that is of a holder that this core cannot use.
+pub fn has_greeted(rx: std.bytes.Bytes) -> bool fails { BadHolder } {
+    try {
+        let .Some(head) = bc.frame.next(rx, 0)? else { return false }
+        if head.kind != bc.holder.WELCOME { fail BadHolder {} }
+        let _ = welcome(rx.view_range(head.from, head.to))?
+        true
+    } catch {
+        std.json.Bad { .. } => fail BadHolder {},
+        bc.frame.TooLong { .. } => fail BadHolder {},
+        BadHolder {} => fail BadHolder {},
+    }
+}
+
+priv fn welcome(payload: [u8]) -> bc.holder.Welcome fails { std.json.Bad, BadHolder } {
+    let w = std.json.decode_bytes<bc.holder.Welcome>(payload)?
+    if w.version != bc.holder.VERSION { fail BadHolder {} }
+    w
+}
+
+priv fn learn(
+    mut c: Core,
+    h: u64,
+    id: u32,
+    kind: u8,
+    payload: [u8],
+) needs { std.sys.Clock, std.sys.Fs, std.os.Libc, std.sys.Process } fails { std.json.Bad, BadHolder } {
+    if kind == bc.holder.WELCOME {
+        let w = welcome(payload)?
+        for held in w.terminals {
+            if held.id == 0 || held.id > MAX_ID || held.unread > MAX_PRINTED
+                || !good_size(bc.holder.Size { rows: held.rows, cols: held.cols }) {
+                fail BadHolder {}
+            }
+        }
+        if c.holders[h].who == .Some(UNNAMED) && w.pid is .Some(pid) {
+            c.holders[h].who = .Some(who_is(pid))
+        }
+        if h == 0 && c.keeper.fresh {
+            c.keeper.fresh = false
+            c.keeper.tries = 0
+            c.keeper.again_at = 0
+            return
+        }
+        for held in w.terminals {
+            if holder_of(c, held.id) is .Some(_) { release(mut c.holders[h], held.id) } else {
+                c.holders[h].ids.push(held.id)
+            }
+        }
+        c.holders[h].expected = w.terminals.clone()
+        c.holders[h].met = true
+        all_met(mut c)
+        if h == 0 { for n in 1..c.holders.len() { hear(mut c, n)? } }
+        return
+    }
+    if kind == bc.holder.TAIL {
+        meet(mut c, h, id, payload)?
+        return all_met(mut c)
+    }
+    if !c.holders[h].ids.contains(id) { return }
+    let .Some(i) = find(c, id) else {
+        if kind == bc.holder.SPAWNED {
+            tell(mut c, id, bc.holder.SIGNAL, bc.holder.SignalTo { signal: .Kill })
+            tell(mut c, id, bc.holder.RELEASE, bc.api.Done { ok: true })
+        }
+        return
+    }
+    if kind == bc.holder.OUTPUT {
+        printed(mut c, i, payload)
+    } else if kind == bc.holder.TAKEN {
+        if payload.len() != 4 { fail BadHolder {} }
+        let taken = std.bytes.load_u32_le(payload, 0).to_u64()
+        c.terms[i].unread -= std.num.min(taken, c.terms[i].unread)
+    } else if kind == bc.holder.SPAWNED {
+        started(mut c, i, std.json.decode_bytes<bc.holder.Spawned>(payload)?.pid)
+    } else if kind == bc.holder.SPAWN_FAILED {
+        let why = std.json.decode_bytes<bc.holder.SpawnFailed>(payload)?.reason
+        if c.terms[i].info.reason is .Some(reason) {
+            let was = reason.clone()
+            c.terms[i].scope = .None
+            if c.terms[i].killed { was = "killed" } else if was == PENDING { was = "holder_lost" }
+            return failed_again(mut c, i, was)
+        }
+        let info = c.terms[i].info.clone()
+        let refusal = if no_way_in(info.cwd) is .Some(kind) {
+            bad_start(
+                if info.argv.is_empty() { "the program" } else { info.argv[0] },
+                info.cwd,
+                kind,
+            )
+        } else { bc.api.refuse("spawn_failed", why) }
+        never_started(mut c, i, refusal)
+    } else if kind == bc.holder.EXITED {
+        exited(mut c, i, std.json.decode_bytes<bc.holder.Exited>(payload)?)
+    }
+}
+
+/// A run whose program does not exist leaves no record, only a refusal.
+priv fn never_started(
+    mut c: Core,
+    i: u64,
+    why: bc.api.Refusal,
+) needs { std.sys.Clock, std.sys.Fs } {
+    refuse_waits(mut c, c.terms[i].id, 0, why)
+    emit(mut c, i, "removed", "{}")
+    let_go(mut c, i, "spawn_failed")
+    c.terms.try_remove(i)
+    c.shelf.dirty = true
+}
+
+priv fn finish(
+    mut c: Core,
+    i: u64,
+    how: bc.holder.Exited,
+) needs { std.sys.Clock, std.os.Libc, std.sys.Fs } {
+    c.terms[i].scope = .None
+    if !c.terms[i].live() { return }
+    if c.stop_by is .Some(_) { return stopped(mut c, i, how.code, how.signal) }
+    if how.code is .None && c.terms[i].info.keep && lose(mut c, i, "signaled", how.signal) {
+        return
+    }
+    end(mut c, i, if c.terms[i].killed { "killed" } else { "exited" }, how.code, how.signal)
+}
+
+priv fn end(
+    mut c: Core,
+    i: u64,
+    reason: str,
+    code: Option<u32>,
+    signal: Option<u32>,
+) needs { std.sys.Clock, std.sys.Fs } {
+    forget_resume(mut c, i)
+    let news = c.terms[i].end(reason, code, signal, wall_ms())
+    emit_news(mut c, i, news)
+    tell_parent(mut c, i)
+    c.bereaved = true
+    emit(
+        mut c,
+        i,
+        "finished",
+        std.json.encode(
+            bc.api.Outcome {
+                reason: reason.clone(),
+                exit_code: code,
+                signal,
+                finished_ms: c.terms[i].info.finished_ms,
+            },
+        ),
+    )
+    let_go(mut c, i, reason)
+    c.terms[i].last = .Some(kept_text(mut c.terms[i]))
+    c.terms[i].screen = .None
+    trim_soon(mut c)
+    c.shelf.dirty = true
+    c.terms[i].recorded = needed(c)
+}
+
+/// Drops all that was on its way to or from a program that is gone.
+priv fn let_go(mut c: Core, i: u64, reason: str) needs { std.sys.Clock, std.sys.Fs } {
+    let id = c.terms[i].id
+    stop_reading(mut c, i)
+    end_streams(mut c, i, reason)
+    c.kills.retain { k => k.term != id }
+    if c.terms[i].first is .Some(_) {
+        unsent(mut c, i, "${bc.term.address(id)} exited before it was ready")
+    } else if c.terms[i].info.task == .Some(bc.term.TASK_TYPING) { task_is(mut c, i, UNKNOWN_TASK) }
+    for one in std.mem.replace(mut c.terms[i].queue, []) {
+        if one.ticket != 0 {
+            refuse_waits(
+                mut c,
+                id,
+                one.ticket,
+                bc.api.refuse("finished", "${bc.term.address(id)} ended before all was typed"),
+            )
+        }
+    }
+}
+
+/// The holder forgets a program that another one has now.
+priv fn release(mut l: Link, id: u32) {
+    let json = std.bytes.of_str(std.json.encode(bc.api.Done { ok: true }))
+    bc.frame.push(mut l.conn.tx, id, bc.holder.RELEASE, json.view_of())
+}
+
+/// A program that should run but that no holder has is lost. One that waits for its save was not even
+/// sent, and one whose start nobody confirmed leaves no record.
+priv fn lose_others(
+    mut c: Core,
+    reason: str,
+) needs { std.sys.Clock, std.os.Libc, std.sys.Fs, std.sys.Process } {
+    draw_due(mut c)
+    shed(mut c)
+    let i: u64 = 0
+    while i < c.terms.len() {
+        let id = c.terms[i].id
+        i += 1
+        if !c.terms[i - 1].live() || c.terms[i - 1].revive_at is .Some(_)
+            || holder_of(c, id) is .Some(_)
+            || (c.owed.any { o => o.term == id && o.then is .Start(_) }) { continue }
+        if c.stop_by is .Some(_) {
+            stopped(mut c, i - 1, .None, .None)
+            continue
+        }
+        let info = c.terms[i - 1].info.clone()
+        let why = if c.terms[i - 1].killed { "killed" } else { reason }
+        if info.keep && (pause_again(mut c, i - 1) || lose(mut c, i - 1, why, .None)) {
+            continue
+        }
+        if reason == "holder_lost" && info.pid is .None && info.reason is .None {
+            i -= 1
+            let why = "the holder was lost before the program started"
+            never_started(mut c, i, bc.api.advise("spawn_failed", why, "repeat it"))
+            continue
+        }
+        end(mut c, i - 1, why, .None, .None)
+    }
+}
+
+/// Takes over one terminal of the holder, whose `TAIL` is `payload`. The holder's size is the one the program
+/// has, so its output is replayed on that.
+priv fn meet(
+    mut c: Core,
+    h: u64,
+    id: u32,
+    payload: [u8],
+) needs { std.sys.Clock, std.sys.Fs, std.os.Libc, std.sys.Process } fails { BadHolder } {
+    if payload.len() < 8 { fail BadHolder {} }
+    let printed = std.bytes.load_u64_le(payload, 0)
+    if printed > MAX_PRINTED { fail BadHolder {} }
+    let next: Option<u64> = .None
+    for n in 0..c.holders[h].expected.len() {
+        if c.holders[h].expected[n].id == id { next = .Some(n) }
+    }
+    let .Some(n) = next else { fail BadHolder {} }
+    let .Some(held) = c.holders[h].expected.try_remove(n) else { fail BadHolder {} }
+    if !c.holders[h].ids.contains(id) { return }
+    if forgotten(c, held) {
+        tell(mut c, id, bc.holder.RELEASE, bc.api.Done { ok: true })
+        return
+    }
+    if find(c, id) is .None { adopt(mut c, held) }
+    if held.ended is .None { c.shelf.unused.push(text_name(id)) }
+    let .Some(i) = find(c, id) else { return }
+    c.config.refresh()
+    c.terms[i].blank(c.config.last.history, c.terms[i].display.clone())
+    started(mut c, i, held.pid)
+    c.terms[i].unread = held.unread
+    let shot = shot_of(c.shelf.dir, c.terms[i])
+    if shot is .Some(_) { c.shelf.unused.push(shot_name(id)) }
+    if c.terms[i].info.rows != held.rows || c.terms[i].info.cols != held.cols {
+        let _ = c.terms[i].fit(held.rows, held.cols, c.terms[i].display.clone(), false)
+        c.shelf.dirty = true
+    }
+    let now = std.sys.Clock.now()
+    let age = wall_ms().saturating_sub(c.terms[i].started_ms)
+    c.terms[i].born_at = now.saturating_sub(std.num.min(age, now / MS) * MS)
+    let tail = payload[8..payload.len()]
+    let news: Vec<bc.term.News> = []
+    let skipped = c.terms[i].begin(shot, tail.len(), printed, mut news)
+    drop_deaf(mut c, c.terms[i])
+    if !news.is_empty() { c.shelf.dirty = true }
+    emit_news(mut c, i, news)
+    c.terms[i].coming.push_bytes(tail[skipped..tail.len()])
+    c.behind = true
+    if held.ended is .Some(how) {
+        c.terms[i].asked = printed
+        exited(mut c, i, how)
+    } else if c.terms[i].killed { kill(mut c, i) }
+}
+
+/// A core died after it finished or removed this terminal and before the holder heard of it. A program that
+/// still runs without any record is not forgotten: losing the state file must never end a program.
+priv fn forgotten(c: Core, held: bc.holder.Held) -> bool {
+    if find(c, held.id) is .Some(i) { return !c.terms[i].live() }
+    held.ended is .Some(_) && held.id < c.next
+}
+
+priv fn adopt(mut c: Core, held: bc.holder.Held) needs { std.sys.Clock } {
+    c.terms.push(
+        bc.term.Term.new(
+            held.id,
+            bc.api.Terminal {
+                address: bc.term.address(held.id),
+                name: .None,
+                argv: [],
+                cwd: "",
+                labels: std.Map<str, str>.new(),
+                parent: .None,
+                state: "live",
+                reason: .None,
+                pid: .Some(held.pid),
+                exit_code: .None,
+                signal: .None,
+                rows: held.rows,
+                cols: held.cols,
+                title: "",
+                status: .None,
+                reported: false,
+                turn: 0,
+                screen: "inexact",
+                created_ms: wall_ms(),
+                finished_ms: .None,
+            },
+            0,
+        ),
+    )
+    c.next = std.num.max(c.next, held.id + 1)
+    c.shelf.dirty = true
+}

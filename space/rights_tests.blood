@@ -1,0 +1,86 @@
+namespace bc.space
+
+const LEVELS: Vec<Level> = [.Nothing, .See, .Talk, .Full]
+
+fn verdict(needed: Option<Level>, level: Level, until: u64) -> str {
+    let who = Caller {
+        key: bc.key.Key { raw: [1u8; 32] },
+        name: "b",
+        space: [2u8; 32],
+        level,
+        until,
+    }
+    why(needed, .Some(who))
+}
+
+/// At the second 100.
+fn why(needed: Option<Level>, who: Option<Caller>) -> str {
+    may(needed, who, 100) catch { Refusal { code, .. } => return code }
+    ""
+}
+
+test "a call needs its right or a higher one" {
+    for has in 0..LEVELS.len() {
+        for needs in 1..LEVELS.len() {
+            assert verdict(.Some(LEVELS[needs]), LEVELS[has], NEVER)
+                == (if has >= needs { "" } else { "not_allowed" })
+        }
+    }
+}
+
+test "a call that is not offered, or whose right nobody named, is refused even with full rights" {
+    assert verdict(.None, .Full, NEVER) == "not_offered"
+    assert verdict(.Some(.Nothing), .Full, NEVER) == "not_allowed"
+}
+
+test "a stranger and an expired member may do nothing" {
+    for needed in LEVELS {
+        assert why(.Some(needed), .None) == "not_member"
+        assert verdict(.Some(needed), .Full, 100) == "expired"
+    }
+    assert verdict(.Some(.Full), .Full, 101) == ""
+}
+
+fn person(n: u8, name: str, gets: Level, gives: Level) -> Member {
+    Member {
+        key: bc.key.Key { raw: [n; 32] },
+        name: name.clone(),
+        admin: false,
+        rights: Rights { gets, gives },
+        until: NEVER,
+    }
+}
+
+fn state(n: u8, move members: Vec<Member>, move links: Vec<Link>) -> State {
+    State { id: [n; 32], name: "s${n}", sealed: false, members, relays: [], links, revoked: [] }
+}
+
+test "the remedy names each level that is too low, and only those" {
+    let (a, b) = (bc.key.Key { raw: [1u8; 32] }, bc.key.Key { raw: [2u8; 32] })
+    let home = state(5, [person(1, "a", .Full, .See), person(2, "b", .Talk, .Full)], [])
+    assert home.remedy(a, b, home, .Talk)
+        == "an admin can change it: bc space rights a --gives talk"
+    assert home.remedy(a, b, home, .Full)
+        == "an admin can change it: bc space rights b --gets full; bc space rights a --gives full"
+    assert home.remedy(b, a, home, .Full).ends_with(": ")
+    let far = state(6, [person(2, "b", .Full, .Full)], [])
+    let near = state(
+        5,
+        [person(1, "a", .Full, .Full)],
+        [Link { space: far.id, gets: .See, marks: [] }],
+    )
+    assert near.remedy(a, b, far, .Talk)
+        == "an admin can change it: bc space link <card of s6> --gets talk"
+}
+
+test "a link lowers what its members may do, and a link of one side alone gives nothing" {
+    let home = state(5, [], [Link { space: [6u8; 32], gets: .See, marks: [] }])
+    let far = state(6, [], [Link { space: [5u8; 32], gets: .Talk, marks: [] }])
+    assert home.across(home, FULL) == FULL
+    assert home.across(far, FULL) == Rights { gets: .See, gives: .Talk }
+    assert far.across(home, FULL) == Rights { gets: .Talk, gives: .See }
+    let low = Rights { gets: .Nothing, gives: .See }
+    assert home.across(far, low) == low
+    let none = Rights { gets: .Nothing, gives: .Nothing }
+    assert home.across(state(6, [], []), FULL) == none && state(5, [], []).across(far, FULL) == none
+}

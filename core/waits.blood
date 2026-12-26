@@ -1,0 +1,629 @@
+namespace bc.core
+
+const MAX_TIMEOUT_S: f64 = 1000000000.0
+const MS: u64 = 1000000
+
+/// Requests one client may leave open.
+const MAX_WAITS: u64 = 1024
+
+/// More history than a terminal keeps.
+const ALL_LINES: u64 = 100000
+
+/// How long a program gets to obey each step of a kill.
+const KILL_STEP_NS: u64 = 500 * MS
+const KILLED_NS: u64 = 2000 * MS
+
+/// When whoever asked for a kill hears that it has not happened yet. The kill goes on.
+const KILL_ANSWER_NS: u64 = 5000 * MS
+
+/// How long a wait without a deadline is for a turn that may never start.
+const OWED_NS: u64 = 180000 * MS
+
+/// Senders without a turn yet that a terminal knows; past it the oldest goes.
+const MAX_OWED: u64 = 64
+
+/// Longer than any address and any name of a script.
+const MAX_CALLER: u64 = 128
+
+@derive(Copy)
+enum Goal {
+    Started,
+    /// Answers with the output.
+    Finished,
+    /// Answers with the record.
+    Killed,
+    Idle,
+    /// The first message of a template, for which the program is not ready.
+    Opening,
+    /// That message will not come.
+    Unsent,
+    /// A message with this ticket, which is still to be typed.
+    Typed(u64),
+    /// What came of it: the turn it was typed in, and until when the program has to start.
+    Sent(u64, u64),
+    /// Keys with this ticket, which are still to be pressed.
+    Keyed(u64),
+    Pressed,
+    /// The terminal's children: all of them, or the next that has news.
+    Children(bool),
+    /// Work that a pressed key should stop: whether the program reports what it does, and if not, whether it is a
+    /// shell with a job in front of it.
+    Stopped(bool, bool),
+    /// The text of `search` in the output, or the end of the work in any way but success.
+    Output,
+    /// This many lines above a full-screen program, for which it is scrolled.
+    Read(u64),
+    /// `Machine.n` is connected, or it is known why not.
+    Reached(u64),
+}
+
+struct Wait {
+    client: u64,
+    request: str,
+    term: u32,
+    goal: Goal,
+    deadline: Option<u64>,
+    search: Option<Search>,
+    found: bool,
+    /// The terminal that asked, or empty.
+    caller: str,
+    /// Whether a sender waits for the end of the work too.
+    stay: bool,
+    /// Whether the answer to a finished turn has the record and the output too, as that of a run.
+    whole: bool,
+    /// Whether it asked for a template, whose first message this is about, and why that was not sent.
+    opens: bool,
+    unsent: Option<str>,
+    /// The status when the message was typed.
+    said: Option<str>,
+    /// Who sent the caller a message meanwhile, or empty.
+    mail: Option<str>,
+    /// Its name for the core that asked, by which it is found again. Empty: it ends with its line.
+    mark: str,
+    /// The place in the output from which it hears, when an earlier core heard what is before it.
+    from: u64,
+    /// The member that asked.
+    owner: Option<bc.key.Key>,
+    /// How its end was, when the program came to rest and has gone on since.
+    rested: Option<bc.api.WaitResult> = .None,
+}
+
+fn Wait.new(client: u64, request: str, term: u32, goal: Goal, deadline: Option<u64>) -> Wait {
+    Wait {
+        client,
+        request: request.clone(),
+        term,
+        goal,
+        deadline,
+        search: .None,
+        found: false,
+        caller: "",
+        stay: false,
+        whole: false,
+        opens: false,
+        unsent: .None,
+        said: .None,
+        mail: .None,
+        mark: "",
+        from: 0,
+        owner: .None,
+    }
+}
+
+/// The delivery it waits for, or 0.
+fn Wait.ticket(w: Wait) -> u64 { match w.goal { .Typed(n) => n, .Keyed(n) => n, _ => 0 } }
+
+/// Whether a message to its caller ends it. A plain run goes on: its caller wants the output and the exit code.
+fn Wait.listens(w: Wait) -> bool {
+    match w.goal {
+        .Idle => true,
+        .Output => true,
+        .Children(_) => true,
+        .Opening => w.stay,
+        .Typed(_) => w.stay,
+        .Sent(_, _) => w.stay,
+        _ => false,
+    }
+}
+
+/// Gives each message to one wait of the agent that got it.
+priv fn hand_out(mut c: Core) {
+    for i in 0..c.terms.len() {
+        let .Some((turn, from)) = c.terms[i].mail.clone() else { continue }
+        if turn != c.terms[i].info.turn || c.terms[i].info.word() != .Some("working") {
+            c.terms[i].mail = .None
+            continue
+        }
+        let me = c.terms[i].info.address.clone()
+        if waits_for_mail(mut c, me, from) || calls_for_mail(mut c, me, from) {
+            c.terms[i].mail = .None
+        }
+    }
+}
+
+priv fn waits_for_mail(mut c: Core, caller: str, from: str) -> bool {
+    for n in 0..c.waits.len() {
+        if c.waits[n].caller == caller && c.waits[n].mail is .None && c.waits[n].listens() {
+            c.waits[n].mail = .Some(from.clone())
+            return true
+        }
+    }
+    false
+}
+
+/// Looks for what waits want to read in the new output of terminal `t`.
+priv fn listen(mut c: Core, t: u64, shown: [u8]) {
+    if c.terms[t].reader is .Some(_) { return }
+    let id = c.terms[t].id
+    let text: Option<std.bytes.Bytes> = .None
+    for i in 0..c.waits.len() {
+        if c.waits[i].term != id || !(c.waits[i].goal is .Output) || c.waits[i].found { continue }
+        if c.waits[i].from >= c.terms[t].seen { continue }
+        if text is .None { text = .Some(bc.scan.text_of(shown)) }
+        let .Some(s) = c.waits[i].search.take() else { continue }
+        if text is .Some(new) { c.waits[i].found = s.hear(new.view_of()) }
+        c.waits[i].search = .Some(s)
+    }
+}
+
+@derive(Copy)
+struct Kill { term: u32, next: bc.holder.Signal, at: u64 }
+
+priv fn waiting(c: Core, client: u64) -> u64 {
+    let open: u64 = 0
+    for w in c.waits { if w.client == client { open += 1 } }
+    for one in c.links.calls { if one.client == client { open += 1 } }
+    for one in c.owed { if one.client == client { open += 1 } }
+    for one in c.clerks { if one.client == client { open += 1 } }
+    for one in c.desktop.held { if one.client == client { open += 1 } }
+    open
+}
+
+/// How long the loop may sleep.
+priv fn nearest(c: Core, timeout_ns: Option<u64>, now: u64) -> Option<u64> {
+    for i in 0..c.clients.len() {
+        if can_go_on(c, i) || c.clients[i].listens() { return .Some(0) }
+    }
+    if streams_ready(c) || flows_ready(c) || tunnels_ready(c) { return .Some(0) }
+    if c.behind { return .Some(std.num.max(c.draws_from, now) - now) }
+    let at: Option<u64> = if timeout_ns is .Some(t) { .Some(now + t) } else { .None }
+    for w in c.waits {
+        if w.deadline is .Some(d) && (d > now || w.ticket() == 0) { at = bc.conn.sooner(at, d) }
+        if w.goal is .Sent(_, by) && by > now { at = bc.conn.sooner(at, by) }
+        if w.goal is .Stopped(_, true) { at = bc.conn.sooner(at, now + JOB_NS) }
+    }
+    for i in 0..c.terms.len() {
+        if types_at(c, i) is .Some(t) {
+            at = bc.conn.sooner(at, t)
+        }
+        if c.terms[i].reader is .Some(r) {
+            at = bc.conn.sooner(at, r.due(c.terms[i].drawing()))
+        }
+        if opens_at(c.terms[i]) is .Some(o) { at = bc.conn.sooner(at, o) }
+        if c.terms[i].start_by is .Some(s) { at = bc.conn.sooner(at, s) }
+        if c.terms[i].rm_at is .Some(r) { at = bc.conn.sooner(at, r) }
+        if c.terms[i].look_at is .Some(l) { at = bc.conn.sooner(at, l) }
+        if c.terms[i].rest_at is .Some(r) {
+            at = bc.conn.sooner(at, std.num.max(r, c.shelf.rest_from))
+        } else if tires(c, i) {
+            at = bc.conn.sooner(at, now + REST_NS)
+        }
+        if !c.stopping && !c.desktop.asking && c.terms[i].revive_at is .Some(r) && r != AFTER_SAVE {
+            at = bc.conn.sooner(at, r)
+        }
+    }
+    for i in 0..c.terms.len() {
+        if images_at(c, i) is .Some(due) { at = bc.conn.sooner(at, due) }
+    }
+    if follows_at(c) is .Some(f) { at = bc.conn.sooner(at, f) }
+    for note in notes(c) { at = bc.conn.sooner(at, note.at) }
+    at = lines_next(c, at)
+    if c.stop_by is .Some(s) { at = bc.conn.sooner(at, s) }
+    if c.leave_by is .Some(l) { at = bc.conn.sooner(at, if l > now { l } else { l + TYPING_NS }) }
+    for t in c.transfers { at = bc.conn.sooner(at, t.until) }
+    for s in c.subs { at = bc.conn.sooner(at, s.beat_at) }
+    for j in c.jobs { if !j.timed_out { at = bc.conn.sooner(at, j.deadline) } }
+    for one in c.clerks { if !one.idle && !one.timed_out { at = bc.conn.sooner(at, one.deadline) } }
+    for k in c.kills { at = bc.conn.sooner(at, k.at) }
+    for one in c.owed { at = bc.conn.sooner(at, one.by) }
+    if c.shelf.batch is .Some(b) {
+        if b.at + ANSWER_NS > now { at = bc.conn.sooner(at, b.at + ANSWER_NS) }
+    } else if c.shelf.retry_at is .Some(r) {
+        at = bc.conn.sooner(at, r)
+    } else if c.shelf.save_at is .Some(
+        s,
+    ) { at = bc.conn.sooner(at, s) }
+    at = rooms_next(c, at, now)
+    if c.shelf.trim_at is .Some(t) { at = bc.conn.sooner(at, t) }
+    if c.forget_at is .Some(f) { at = bc.conn.sooner(at, f) }
+    if c.keeper.sweeper.is_empty() {
+        if !c.keeper.leftovers.is_empty() { at = bc.conn.sooner(at, c.keeper.sweep_at) }
+    } else if c.keeper.sweeper[0].deadline is .Some(d) { at = bc.conn.sooner(at, d) }
+    if lacks_holder(c) { at = bc.conn.sooner(at, c.keeper.again_at) }
+    if silent_at(c) is .Some(s) && s > now { at = bc.conn.sooner(at, s) }
+    if c.door.wakes() is .Some(d) { at = bc.conn.sooner(at, d) }
+    bc.conn.left(at, now)
+}
+
+priv fn timeout(seconds: Option<f64>) -> Option<
+    u64,
+> needs { std.sys.Clock } fails { bc.api.Refusal } {
+    let .Some(s) = seconds else { return .None }
+    if !std.f64.is_finite(s) || s < 0.0 {
+        fail bc.api.refuse("invalid_params", "a timeout is a number of seconds, 0 or more")
+    }
+    .Some(std.sys.Clock.now() + (std.f64.min(s, MAX_TIMEOUT_S) * 1000.0).to_u64() * MS)
+}
+
+/// The deadline of a wait, which the settings have when the request names none.
+priv fn patience(mut c: Core, seconds: Option<f64>) -> Option<
+    u64,
+> needs { std.sys.Clock, std.os.Libc, std.sys.Fs } fails { bc.api.Refusal } {
+    if seconds is .Some(_) { return timeout(seconds)? }
+    c.config.refresh()
+    timeout(.Some(c.config.last.wait_s))?
+}
+
+priv fn due(
+    mut c: Core,
+) needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.os.Libc, std.sys.Net, std.sys.Unix, std.sys.ProcSys, std.sys.Process, std.sys.Random, bc.native.Quic } {
+    let now = std.sys.Clock.now()
+    lines_due(mut c, now)
+    transfers_due(mut c, now)
+    if c.bereaved && c.welcomed && !c.stopping {
+        c.bereaved = false
+        end_orphans(mut c)
+        end_far_orphans(mut c)
+    }
+    look_due(mut c, now)
+    images_due(mut c, now)
+    rest_due(mut c, now)
+    if delivers(c, now) { c.config.refresh() }
+    if c.welcomed {
+        revive_due(mut c, now)
+        notes_due(mut c, now)
+    }
+    starts_due(mut c, now)
+    open_due(mut c, now)
+    type_due(mut c, now)
+    reads_due(mut c, now)
+    beat_due(mut c, now)
+    if c.shelf.trim_at is .Some(at) && at <= now {
+        c.shelf.trim_at = .None
+        let _ = std.mem.trim_heap()
+    }
+    for i in 0..c.kills.len() {
+        let k = c.kills[i]
+        if k.at > now { continue }
+        tell(mut c, k.term, bc.holder.SIGNAL, bc.holder.SignalTo { signal: k.next })
+        c.kills[i].next = if k.next is .Hangup { .Terminate } else { .Kill }
+        c.kills[i].at = now + if k.next is .Kill { KILLED_NS } else { KILL_STEP_NS }
+    }
+}
+
+/// Whether something waits to be typed that the settings have a say in.
+priv fn delivers(c: Core, now: u64) -> bool {
+    for m in 0..c.links.machines.len() {
+        for k in 0..c.links.machines[m].terms.len() { if has_news(c, m, k) { return true } }
+    }
+    for t in c.terms {
+        if t.unheard && t.info.notify || !t.queue.is_empty() && t.queue[0].hold is .Some(_) {
+            return true
+        }
+        if opens_at(t) is .Some(at) && at <= now { return true }
+    }
+    false
+}
+
+priv fn answer(mut c: Core) needs { std.sys.Clock, std.sys.Fs, std.os.Libc } {
+    let now = std.sys.Clock.now()
+    hand_out(mut c)
+    let i: u64 = 0
+    while i < c.waits.len() {
+        if c.waits[i].is_parked() {
+            if c.waits[i].deadline is .Some(d) && d <= now {
+                let _ = c.waits.try_remove(i)
+            } else { i += 1 }
+            continue
+        }
+        if not_ended(c, c.waits[i], now) is .Some(why) {
+            let .Some(w) = c.waits.try_remove(i) else { return }
+            reply_to(mut c, w.client, w.request, refusal_line(w.request, why))
+            continue
+        }
+        if verdict(mut c, c.waits[i], now) is .Some(result) {
+            let .Some(w) = c.waits.try_remove(i) else { return }
+            reply_to(mut c, w.client, w.request, result_line(w.request, result))
+            if w.goal is .Finished || w.whole { fetched(mut c, w.term) }
+            settle_debt(mut c, w)
+            seen_in(mut c, w)
+            keep_answered(mut c, move w, now)
+        } else { i += 1 }
+    }
+}
+
+/// Notes in which turn a message was typed, and forgets it once its sender knows how that turn ended.
+priv fn settle_debt(mut c: Core, w: Wait) {
+    let .Some(i) = find(c, w.term) else { return }
+    if w.caller.is_empty() || w.caller.len() > MAX_CALLER { return }
+    match w.goal {
+        .Sent(before, _) => {
+            c.terms[i].owed.retain { one => one.0 != w.caller }
+            if c.terms[i].owed.len() >= MAX_OWED {
+                let _ = c.terms[i].owed.try_remove(0)
+            }
+            c.terms[i].owed.push((w.caller.clone(), before))
+            let rested = c.terms[i].rests() && c.terms[i].info.word() != w.said
+            if rested && c.terms[i].info.turn == before || w.stay && !c.terms[i].owes(w.caller) {
+                c.terms[i].owed.retain { one => one.0 != w.caller }
+            }
+        },
+        .Idle | .Finished => {
+            if c.terms[i].debt(w.caller) is .None || c.terms[i].owes(w.caller) { return }
+            c.terms[i].owed.retain { one => one.0 != w.caller }
+        },
+        _ => return,
+    }
+    keep_soon(mut c)
+}
+
+/// Whether the disk did not take save `n`; `.None` while that is not known.
+priv fn unsaved(c: Core, n: u64, now: u64) -> Option<bool> {
+    if c.shelf.written >= n { return .Some(false) }
+    if c.shelf.batch is .Some(b) { return if b.at + ANSWER_NS > now { .None } else { .Some(true) } }
+    if c.shelf.retry_at is .Some(_) { .Some(true) } else { .None }
+}
+
+priv fn verdict(mut c: Core, w: Wait, now: u64) -> Option<str> needs { std.sys.Fs } {
+    if w.goal is .Reached(n) {
+        let .Some(m) = c.links.by_number(n) else { return .None }
+        return if c.links.machines[m].state == "connecting" { .None } else {
+            .Some(std.json.encode(c.links.machines[m].view(seats(c))))
+        }
+    }
+    let .Some(i) = find(c, w.term) else { return .Some(std.json.encode(bc.api.Done { ok: false })) }
+    let late = if w.deadline is .Some(d) { now >= d } else { false }
+    let up = c.terms[i].up()
+    match w.goal {
+        .Started => if c.terms[i].info.pid is .Some(_) || !up || late {
+            .Some(std.json.encode(c.terms[i].info))
+        } else { .None },
+        .Killed => {
+            if c.terms[i].live() { return .None }
+            let .Some(unsaved) = unsaved(c, c.terms[i].recorded, now) else { return .None }
+            .Some(std.json.encode(bc.api.Terminal { unsaved, ..c.terms[i].info.clone() }))
+        },
+        .Finished => {
+            let result = outcome(c.terms[i], w, c.terms[i].rests(), late)
+            if result is .None { return .None }
+            .Some(whole_answer(mut c, i, result))
+        },
+        .Idle => {
+            let result = outcome(c.terms[i], w, c.terms[i].settled(w.caller), late)
+            if !w.whole || result is .None { return said(result) }
+            .Some(whole_answer(mut c, i, result))
+        },
+        .Opening => .None,
+        .Unsent => .Some(opened(mut c, i, w, .None)),
+        .Typed(_) => .None,
+        .Keyed(_) => .None,
+        .Pressed => .Some(
+            std.json.encode(
+                bc.api.Pressed { status: c.terms[i].info.word(), turn: c.terms[i].info.turn },
+            ),
+        ),
+        .Sent(before, by) => {
+            let .Some(result) = sent(c.terms[i], w, before, by, now) else { return .None }
+            if w.opens { return .Some(opened(mut c, i, w, .Some(result))) }
+            .Some(
+                if result.started is .None && !w.stay {
+                    std.json.encode(bc.api.Done { ok: true })
+                } else { std.json.encode(result) },
+            )
+        },
+        .Reached(_) => .None,
+        .Read(_) => .None,
+        .Children(all) => children_verdict(c, w, all, late),
+        .Stopped(reports, job) => {
+            let end = if !up { "exited" } else if !c.terms[i].working()
+                || job && !has_job(c.terms[i]) {
+                "stopped"
+            } else if !late { return .None } else if reports { "still_working" } else { "unknown" }
+            .Some(
+                std.json.encode(
+                    bc.api.Interrupted { key: stop_keys(c.terms[i].info, reports), outcome: end },
+                ),
+            )
+        },
+        .Output => {
+            if w.found {
+                .Some(
+                    std.json.encode(
+                        bc.api.WaitResult {
+                            from: w.from(),
+                            ..result_of(c.terms[i].info, true, "output"),
+                        },
+                    ),
+                )
+            } else { said(outcome(c.terms[i], w, c.terms[i].stuck(), late)) }
+        },
+    }
+}
+
+/// Why a kill has no end in time. A holder that hangs looks the same as a program that the system cannot end, so it
+/// claims neither.
+priv fn not_ended(c: Core, w: Wait, now: u64) -> Option<bc.api.Refusal> {
+    if !(w.goal is .Killed && w.deadline is .Some(by) && by <= now) { return .None }
+    let .Some(i) = find(c, w.term) else { return .None }
+    if !c.terms[i].live() { return .None }
+    let wish = if unsaved(c, c.terms[i].recorded, now) == .Some(false) {
+        "the kill is saved and happens when it does"
+    } else { "the disk has not taken the kill yet, so only this core goes on with it" }
+    .Some(
+        bc.api.advise(
+            "unavailable",
+            "the holder does not answer that ${c.terms[i].info.address} has ended; ${wish}",
+            "bc server status names the holder: kill -CONT <pid> wakes one that is stopped, bc server stop ends one that hangs, with its programs",
+        ),
+    )
+}
+
+priv fn whole_answer(
+    mut c: Core,
+    i: u64,
+    wait: Option<bc.api.WaitResult>,
+) -> str needs { std.sys.Fs } {
+    std.json.encode(
+        bc.api.Finished {
+            terminal: c.terms[i].info.clone(),
+            output: ending(c.shelf.dir, mut c.terms[i]),
+            wait: wait.clone(),
+        },
+    )
+}
+
+priv fn said(result: Option<bc.api.WaitResult>) -> Option<str> {
+    if result is .Some(r) { .Some(std.json.encode(r)) } else { .None }
+}
+
+fn Wait.from(w: Wait) -> Option<str> {
+    if w.mail is .Some(from) && !from.is_empty() { .Some(from.clone()) } else { .None }
+}
+
+/// The status of terminal `i` became `word`, perhaps only for a moment: whoever waits for that has seen it. A program
+/// that ended has lost its status too, but that is an exit.
+priv fn note_rest(mut c: Core, i: u64, word: Option<str>) {
+    if !c.terms[i].up() || word == .Some("working") || word == .Some(bc.term.UNKNOWN) { return }
+    let stuck = word == .Some("blocked") || word == .Some("error")
+    let rest = bc.api.WaitResult {
+        status: word.clone(),
+        ..result_of(c.terms[i].info, true, "status"),
+    }
+    for n in 0..c.waits.len() {
+        let w = c.waits[n].clone()
+        if w.term != c.terms[i].id || w.rested is .Some(_) { continue }
+        let ends = match w.goal {
+            .Idle => c.terms[i].debt(w.caller) is .None,
+            .Finished => true,
+            .Sent(_, _) => w.stay,
+            .Output => stuck,
+            _ => false,
+        }
+        if ends { c.waits[n].rested = .Some(rest.clone()) }
+    }
+}
+
+priv fn outcome(t: bc.term.Term, w: Wait, done: bool, late: bool) -> Option<bc.api.WaitResult> {
+    if w.rested is .Some(rest) { return .Some(rest.clone()) }
+    let ended = !t.up()
+    if !ended && !done && !late && w.mail is .None { return .None }
+    let reason = if ended { "exit" } else if done { "status" } else if w.mail is .Some(_) {
+        "message"
+    } else { "timeout" }
+    .Some(bc.api.WaitResult { from: w.from(), ..result_of(t.info, ended || done, reason) })
+}
+
+priv fn result_of(t: bc.api.Terminal, ended: bool, reason: str) -> bc.api.WaitResult {
+    bc.api.WaitResult {
+        terminal: t.address.clone(),
+        ended,
+        reason: reason.clone(),
+        turn: t.turn,
+        status: t.word(),
+        exit_code: t.exit_code,
+        signal: t.signal,
+        children: [],
+    }
+}
+
+/// The caller of `request`, an agent of the core behind `client`, has got a message from `from`.
+priv fn interrupted(mut c: Core, client: u64, request: str, from: str) {
+    for n in 0..c.waits.len() {
+        if c.waits[n].client == client && c.waits[n].request == request && c.waits[n].listens() {
+            c.waits[n].mail = .Some(from.clone())
+        }
+    }
+    for k in 0..c.links.calls.len() {
+        if c.links.calls[k].client == client && c.links.calls[k].request == request
+            && c.links.calls[k].listens { call_mail(mut c, k, from) }
+    }
+}
+
+/// `client` does not want the answer to `request` any more. What was not typed yet stays untyped. With `keep` a wait for
+/// output goes on for whoever comes back for it.
+priv fn cancel(
+    mut c: Core,
+    client: u64,
+    request: str,
+    keep: bool,
+) needs { std.sys.ProcSys, std.sys.Net, std.sys.Clock } {
+    take_back(mut c, client, .Some(request.clone()))
+    if keep { park_waits(mut c, client, .Some(request.clone())) }
+    c.waits.retain { w => w.client != client || w.request != request }
+    c.desktop.held.retain { one => one.client != client || one.request != request }
+    drop_jobs(mut c, client, .Some(request.clone()))
+    drop_flows(mut c, client, .Some(request.clone()))
+    drop_clerks(mut c, client, .Some(request.clone()))
+    drop_calls(mut c, client, .Some(request.clone()), keep)
+}
+
+/// Refuses the requests that wait for the delivery `ticket`, or with 0 all that wait for the terminal.
+priv fn refuse_waits(mut c: Core, term: u32, ticket: u64, why: bc.api.Refusal) {
+    for i in 0..c.waits.len() {
+        if c.waits[i].term != term || ticket != 0 && c.waits[i].ticket() != ticket { continue }
+        let (client, request) = (c.waits[i].client, c.waits[i].request.clone())
+        reply_to(mut c, client, request, refusal_line(request, why))
+    }
+    c.waits.retain { w => w.term != term || ticket != 0 && w.ticket() != ticket }
+}
+
+priv fn wait_for(
+    mut c: Core,
+    client: u64,
+    id: str,
+    a: bc.ask.Wait,
+) needs { std.sys.Clock, std.os.Libc, std.sys.Fs } fails { bc.api.Refusal } {
+    if a.children is .Some(which) { return wait_children(mut c, client, id, a, which)? }
+    let i = target(c, a.terminal ?? "")?
+    let deadline = patience(mut c, a.timeout)?
+    let whole = a.whole ?? ""
+    if !(whole == "" || a.output is .None && (whole == "exit" || whole == "turn")) {
+        fail bc.api.refuse("invalid_params", "whole is exit or turn, and not together with output")
+    }
+    let mark = mark_of(a.mark ?? "")?
+    if (a.again || !mark.is_empty()) && a.output is .None {
+        fail bc.api.refuse("invalid_params", "mark goes only with output")
+    }
+    if a.again { return take_up(mut c, client, id, c.terms[i].id, mark, deadline)? }
+    let wait = Wait.new(
+        client,
+        id,
+        c.terms[i].id,
+        if a.output is .Some(_) { .Output } else if whole == "exit" { .Finished } else { .Idle },
+        deadline,
+    )
+    wait.whole = whole == "turn"
+    if a.output is .Some(text) { wait.search = .Some(search_for(mut c, client, text)?) }
+    wait.mark = mark.clone()
+    if seat(c, client) is .Some(n) { wait.owner = key_behind(c, n) }
+    wait.caller = a.caller.clone() ?? ""
+    if deadline is .None && wait.goal is .Idle && c.terms[i].owes(wait.caller) && c.terms[i].rests() {
+        wait.deadline = .Some(std.sys.Clock.now() + OWED_NS)
+    }
+    c.waits.push(wait)
+}
+
+/// Ends the program of a terminal. The answer comes when it is gone, or when that takes too long.
+priv fn end_and_wait(
+    mut c: Core,
+    client: u64,
+    id: str,
+    a: bc.ask.Kill,
+) needs { std.sys.Clock, std.sys.Fs } fails { bc.api.Refusal } {
+    let i = named(c, a.terminal)?
+    let by = std.sys.Clock.now() + KILL_ANSWER_NS
+    let wait = Wait.new(client, id, c.terms[i].id, .Killed, .Some(by))
+    wait.caller = a.caller.clone() ?? ""
+    kill(mut c, i)
+    c.waits.push(wait)
+}

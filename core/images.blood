@@ -1,0 +1,270 @@
+namespace bc.images
+
+/// Questions remembered for each terminal. Viewers that show no images never answer, so the older half goes then.
+const MAX_QUESTIONS: u64 = 1024
+
+/// Anything longer is no answer about an image.
+const MAX_ANSWER: u64 = 512
+const START: [u8] = b"\x1b_G"
+const ESC: u8 = 27
+
+/// The stream of one viewer.
+@derive(Copy, Eq, Show)
+pub struct Who { client: u64, channel: u32 }
+
+/// What an answer is about: an image by its id or its number, and one placement of it.
+@derive(Copy, Eq, Show)
+pub struct Key { id: Option<u32>, number: Option<u32>, placement: Option<u32> }
+
+@derive(Copy, Eq, Show)
+enum Stage {
+    Open,
+    /// Nothing waits for it any more, but an answer is still welcome.
+    Late,
+    Answered,
+}
+
+struct Question { turn: u64, key: Key, owing: Vec<Who>, stage: Stage }
+
+/// An answer of the emulator that has to come after those to all questions up to `after`.
+struct Behind { bytes: std.bytes.Bytes, after: u64, until: u64 }
+
+/// Programs ask whether images work with a question about an image and one that every terminal answers. Only the
+/// terminals of the viewers know about images, so the core's own answer to the second question waits for theirs.
+pub struct Images { priv questions: Vec<Question>, priv behind: Vec<Behind>, priv turn: u64 }
+
+pub fn Images.new() -> Images { Images { questions: [], behind: [], turn: 0 } }
+
+/// The program asked about an image, and `there` are the viewers that get to see it.
+pub fn Images.ask(mut m: Images, key: Key, there: [Who]) {
+    if there.is_empty() { return }
+    if m.questions.len() >= MAX_QUESTIONS {
+        let turn = m.turn - MAX_QUESTIONS / 2
+        m.questions.retain { q => q.turn > turn }
+    }
+    m.turn += 1
+    m.questions.push(Question { turn: m.turn, key, owing: there.to_vec(), stage: .Open })
+}
+
+pub fn Images.owes(m: Images, who: Who) -> bool { m.questions.any({ q => q.owing.contains(who) }) }
+
+/// Whether an answer of `who` is for the program: the first one to each question is.
+pub fn Images.answer(mut m: Images, who: Who, key: Key) -> bool {
+    for i in 0..m.questions.len() {
+        if !m.questions[i].owing.contains(who) || !m.questions[i].key.fits(key) { continue }
+        let first = m.questions[i].stage != .Answered
+        m.questions[i].stage = .Answered
+        m.questions[i].owing.retain { one => one != who }
+        if m.questions[i].owing.is_empty() { m.questions.try_remove(i) }
+        return first
+    }
+    true
+}
+
+/// Takes answers of the emulator and gives back those that need not wait.
+pub fn Images.pass(
+    mut m: Images,
+    replies: [u8],
+    there: [Who],
+    until: u64,
+) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let waits = !m.behind.is_empty() || m.open(m.turn, there)
+    let at: u64 = 0
+    while at < replies.len() {
+        let size = if waits { mark(replies[at..replies.len()]) } else { 0 }
+        if size == 0 {
+            out.push_byte(replies[at])
+            at += 1
+            continue
+        }
+        let bytes = std.bytes.Bytes.new()
+        bytes.push_bytes(replies[at..at + size])
+        m.behind.push(Behind { bytes, after: m.turn, until })
+        at += size
+    }
+    out
+}
+
+/// What need not wait any longer.
+pub fn Images.free(mut m: Images, there: [Who], now: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    while m.next(there) is .Some(at) && at <= now {
+        let Some(one) = m.behind.try_remove(0) else { break }
+        for i in 0..m.questions.len() {
+            if m.questions[i].turn <= one.after && m.questions[i].stage == .Open {
+                m.questions[i].stage = .Late
+            }
+        }
+        out.push_bytes(one.bytes.view_of())
+    }
+    out
+}
+
+/// When `free` has something to give: 0 is now.
+pub fn Images.next(m: Images, there: [Who]) -> Option<u64> {
+    if m.behind.is_empty() { return .None }
+    .Some(if m.open(m.behind[0].after, there) { m.behind[0].until } else { 0 })
+}
+
+priv fn Images.open(m: Images, turn: u64, there: [Who]) -> bool {
+    m.questions.any(
+        { q =>
+            q.turn <= turn && q.stage == .Open && q.owing.any({ one => is_among(one, there) })
+        },
+    )
+}
+
+priv fn is_among(who: Who, there: [Who]) -> bool {
+    for one in there { if one == who { return true } }
+    false
+}
+
+/// The length of the answer at the start of `b` if a program may use it to see that no other will come: the kind of
+/// terminal, or its health.
+priv fn mark(b: [u8]) -> u64 {
+    if b.starts_with(b"\x1b[0n") { return 4 }
+    if !b.starts_with(b"\x1b[?") { return 0 }
+    for i in 3..b.len() {
+        if b[i] == 'c' { return i + 1 }
+        if b[i] != ';' && (b[i] < '0' || b[i] > '9') { return 0 }
+    }
+    0
+}
+
+/// Whether `answer` is about the image that was asked for. A terminal adds the id that it gave to a number.
+fn Key.fits(asked: Key, answer: Key) -> bool {
+    (asked.id is .None || asked.id == answer.id)
+        && (asked.number is .None || asked.number == answer.number)
+        && (asked.placement is .None || asked.placement == answer.placement)
+}
+
+/// The question behind `reply`, the emulator's own answer, or `.None` if that is about something else.
+pub fn question(reply: [u8]) -> Option<Key> {
+    let .Whole(_, key) = look(reply) else { return .None }
+    .Some(if key.number is .Some(_) { Key { id: .None, ..key } } else { key })
+}
+
+enum Seen {
+    Other,
+    /// It ends too early to tell.
+    Part,
+    Whole(u64, Key),
+}
+
+/// What starts at the first byte of `b`.
+priv fn look(b: [u8]) -> Seen {
+    for i in 0..START.len() {
+        if i == b.len() { return .Part }
+        if b[i] != START[i] { return .Other }
+    }
+    let body: u64 = 0
+    for i in START.len()..std.num.min(b.len(), MAX_ANSWER) {
+        if body == 0 {
+            if b[i] == ';' { body = i + 1 } else if !std.text.contains(
+                "iIpr=,0123456789",
+                letter(b[i]),
+            ) {
+                return .Other
+            }
+        } else if b[i] == ESC {
+            if i + 1 == b.len() { return .Part }
+            if b[i + 1] != '\\' || !is_verdict(b[body..i]) { return .Other }
+            let .Some(key) = key_of(b[START.len()..body - 1]) else { return .Other }
+            return .Whole(i + 2, key)
+        } else if b[i] < 0x20 { return .Other }
+    }
+    if b.len() < MAX_ANSWER { .Part } else { .Other }
+}
+
+priv fn letter(b: u8) -> str {
+    let one = std.bytes.Bytes.new()
+    one.push_byte(b)
+    one.into_str_lossy()
+}
+
+/// `OK`, or the name of an error, a colon and its text.
+priv fn is_verdict(body: [u8]) -> bool {
+    if body == b"OK" { return true }
+    for i in 0..body.len() {
+        if body[i] == ':' { return i > 1 && body[0] == 'E' }
+        if body[i] < 'A' || body[i] > 'Z' { return false }
+    }
+    false
+}
+
+priv fn key_of(header: [u8]) -> Option<Key> {
+    let key = Key { id: .None, number: .None, placement: .None }
+    for field in std.text.split(std.text.from_utf8_lossy(header), ",") {
+        if field.len() < 3 || field.byte(1) != '=' { return .None }
+        let .Some(n) = number(field[2..field.len()]) else { return .None }
+        match field.byte(0) {
+            'i' => { key.id = .Some(n) },
+            'I' => { key.number = .Some(n) },
+            'p' => { key.placement = .Some(n) },
+            'r' => {},
+            _ => { return .None },
+        }
+    }
+    if key.id is .None && key.number is .None { .None } else { .Some(key) }
+}
+
+priv fn number(text: str) -> Option<u32> {
+    let n = std.text.parse_u64(text) ?? std.u64.MAX
+    if n > std.u32.MAX.to_u64() { .None } else { .Some(n.to_u32()) }
+}
+
+/// A part of what a viewer sent.
+pub enum Piece { Other(std.bytes.Bytes), Answer(std.bytes.Bytes, Key) }
+
+/// Finds answers about images in what a viewer sends, however it is cut. Nothing of an answer may reach the program
+/// before the end is there, since another viewer may be first.
+pub struct Reader {
+    priv cut: Vec<u8>,
+    /// Bytes at the start of `cut` that the program has: the Escape key looks like the start of an answer.
+    priv given: u64,
+}
+
+pub fn Reader.new() -> Reader { Reader { cut: [], given: 0 } }
+
+pub fn Reader.is_idle(r: Reader) -> bool { r.cut.is_empty() }
+
+/// `by_hand` is for bytes that may be keys, `owes` for a viewer that has something to answer.
+pub fn Reader.read(mut r: Reader, bytes: [u8], by_hand: bool, owes: bool) -> Vec<Piece> {
+    let all = std.mem.replace(mut r.cut, [])
+    for b in bytes { all.push(b) }
+    let given = std.mem.replace(mut r.given, 0)
+    let pieces: Vec<Piece> = []
+    let from = given
+    let at: u64 = 0
+    while at < all.len() {
+        at = std.bytes.find_byte(all, at, all.len(), ESC)
+        match look(all[at..all.len()]) {
+            .Other => { at += 1 },
+            .Part => {
+                if !owes || at == all.len() { break }
+                let left = all.len() - at
+                let short = by_hand && left < START.len()
+                let to = if short { all.len() } else { at }
+                if to > from { pieces.push(.Other(bytes_of(all[from..to]))) }
+                r.cut = all[at..all.len()].to_vec()
+                r.given = if short { left } else { given.saturating_sub(at) }
+                return pieces
+            },
+            .Whole(size, key) => {
+                if at > from { pieces.push(.Other(bytes_of(all[from..at]))) }
+                pieces.push(.Answer(bytes_of(all[std.num.max(at, given)..at + size]), key))
+                at += size
+                from = at
+            },
+        }
+    }
+    if all.len() > from { pieces.push(.Other(bytes_of(all[from..all.len()]))) }
+    pieces
+}
+
+priv fn bytes_of(part: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(part)
+    out
+}

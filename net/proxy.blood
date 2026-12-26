@@ -1,0 +1,157 @@
+/// The HTTP proxy of a network that lets nothing else out. It sees a sealed connection to a relay and nothing more.
+namespace bc.net
+
+const PROXY_VARS: [str; 4] = ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"]
+const HTTP_PORT: u16 = 80
+
+/// No `Show`, and no error here repeats the setting: it can hold a password.
+pub struct Proxy {
+    /// Host and port, as in the entry of a relay.
+    at: str,
+    login: Option<str>,
+    /// Hosts to reach without it.
+    except: Vec<Exception>,
+}
+
+/// No port: all of them.
+priv struct Exception { host: str, port: Option<u16> }
+
+/// `None`: the environment names no proxy.
+pub fn Proxy.read(env: std.sys.EnvMap) -> Option<Proxy> fails { bc.space.Refusal } {
+    for name in PROXY_VARS {
+        let text = std.text.trim(env.get(name) ?? "")
+        if text == "" { continue }
+        let p = parse_proxy(text) ?? {
+            fail bc.space.refuse(
+                "bad_proxy",
+                "$name is not a proxy that bc can use; write http://host:port or http://user:password@host:port",
+            )
+        }
+        p.except = exceptions(env.get("NO_PROXY") ?? env.get("no_proxy") ?? "")
+        return .Some(p)
+    }
+    .None
+}
+
+/// A proxy that wants TLS itself is refused: there is no list of authorities here to check it with, and a password must
+/// not go to a proxy that nobody checked.
+priv fn parse_proxy(text: str) -> Option<Proxy> {
+    if !bc.space.is_visible(text) { return .None }
+    let rest = text.clone()
+    if cut(text, "://") is .Some(s) {
+        if std.text.ascii_lower_str(s.before) != "http" { return .None }
+        rest = s.after
+    }
+    for end in ["/", "?", "#"] { rest = std.text.splitn(rest, end, 2)[0].clone() }
+    let login: Option<str> = .None
+    if cut_last(rest, "@") is .Some(s) {
+        let (user, password) = if cut(s.before, ":") is .Some(l) { (l.before, l.after) } else {
+            (s.before, "")
+        }
+        let raw = std.bytes.Bytes.new()
+        raw.push_bytes(unescape(user).view_of())
+        raw.push_byte(58)
+        raw.push_bytes(unescape(password).view_of())
+        login = .Some(std.enc.base64_str(raw.view_of(), .Standard))
+        rest = s.after
+    }
+    let (host, port) = split_host(rest)?
+    .Some(Proxy { at: join_host(host, port ?? HTTP_PORT), login, except: [] })
+}
+
+priv fn unescape(text: str) -> Vec<u8> {
+    let raw = std.bytes.of_str(text)
+    std.enc.percent_decode_bytes(raw.view_of()) catch {
+        std.Malformed { .. } => std.bytes.of_str(text),
+    }
+}
+
+priv fn cut(text: str, at: str) -> Option<std.text.Pair> {
+    .Some(std.text.split_once(text, at) catch { std.NotFound { .. } => return .None })
+}
+
+priv fn cut_last(text: str, at: str) -> Option<std.text.Pair> {
+    .Some(std.text.rsplit_once(text, at) catch { std.NotFound { .. } => return .None })
+}
+
+/// The host without the brackets of IPv6.
+priv fn split_host(text: str) -> Option<(str, Option<u16>)> {
+    let (host, port) = (text.clone(), "")
+    if std.text.starts_with(text, "[") {
+        let s = cut(text, "]")?
+        host = std.text.replace(s.before, "[", "")
+        port = s.after
+        if port != "" && !std.text.starts_with(port, ":") { return .None }
+        port = std.text.replace(port, ":", "")
+    } else if cut(text, ":") is .Some(s) {
+        host = s.before
+        port = s.after
+    }
+    if host == "" { return .None }
+    if port == "" { return .Some((host, .None)) }
+    let n = std.num.parse_u16(port) ?? 0
+    if n == 0 { .None } else { .Some((host, .Some(n))) }
+}
+
+priv fn join_host(host: str, port: u16) -> str {
+    if std.text.contains(host, ":") { "[${host}]:$port" } else { "${host}:$port" }
+}
+
+priv fn exceptions(text: str) -> Vec<Exception> {
+    let out: Vec<Exception> = []
+    for word in std.text.split(text, ",") {
+        let entry = std.text.trim(word)
+        let _ = std.sys.IpAddr.parse(entry) catch {
+            std.Malformed { .. } => {
+                if split_host(entry) is .Some((host, port)) {
+                    out.push(Exception { host: plain(host), port })
+                }
+                continue
+            },
+        }
+        out.push(Exception { host: plain(entry), port: .None })
+    }
+    out
+}
+
+priv fn plain(host: str) -> str { std.text.ascii_lower_str(std.text.trim_matches(host, ".")) }
+
+fn Proxy.serves(p: Proxy, at: str) -> bool {
+    let Some((host, port)) = split_host(at) else { return false }
+    let name = plain(host)
+    if !is_outside(at, name) { return false }
+    !p.except.any(
+        |e| (e.host == "*" || e.host == name || std.text.ends_with(name, ".${e.host}"))
+            && (e.port is .None || e.port == port),
+    )
+}
+
+/// An admin of a linked space chooses the name, and the proxy may not let through what its own computer serves only to
+/// itself. A name that ends in a number is refused, because many programs read 127.1, 0x7f.1 and 2130706433 as addresses.
+/// So is one with other characters than letters, digits, - . and _, because a program can turn those into the plain ones.
+priv fn is_outside(at: str, name: str) -> bool {
+    if literal(at) is .Some(a) {
+        return bc.quic.is_place(a) && !bc.quic.is_loopback(a) && a.ip[0..12] != [0u8; 12]
+    }
+    let labels = std.text.split(name, ".")
+    let last = labels[labels.len() - 1]
+    if last == "localhost" || last == "" || std.text.starts_with(last, "0x") { return false }
+    for c in std.bytes.of_str(name).view_of() {
+        if !std.text.is_ascii_alnum(c) && c != 45 && c != 46 && c != 95 { return false }
+    }
+    for c in std.bytes.of_str(last).view_of() { if !std.text.is_ascii_digit(c) { return true } }
+    false
+}
+
+/// `at` holds no blanks and no line ends, or it would not be in an entry or a card.
+fn Proxy.request(p: Proxy, at: str) -> str {
+    let login = if p.login is .Some(l) { "Proxy-Authorization: Basic ${l}\r\n" } else { "" }
+    "CONNECT ${at} HTTP/1.1\r\nHost: ${at}\r\n${login}\r\n"
+}
+
+/// The name of a relay for the TLS around a carrier. An address has none.
+fn relay_host(at: str) -> str {
+    if literal(at) is .Some(_) { "" } else if split_host(at) is .Some((host, _)) { host } else {
+        ""
+    }
+}

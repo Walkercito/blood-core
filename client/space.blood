@@ -1,0 +1,453 @@
+namespace bc.spaces
+
+/// Reading a key file stops here; the real text is far shorter.
+const MAX_KEY_FILE: u64 = 256
+const MAX_INVITE: u64 = 8192
+const OTHER_NAME: str = "join again with another name: bc space join --as <name>"
+
+/// More time for the old key helps nobody, because a join that failed forgets its key.
+const NEW_INVITE: str = "ask an admin for a new invite: bc space invite"
+const LOOK_AGAIN_MS: i64 = 200
+
+/// Joining goes through the network, and a leave needs an admin that answers.
+const JOIN_NS: u64 = 30000000000
+
+const LEAVE_NS: u64 = 10000000000
+
+const ALL: str = "space has new, ls, invite, join, rights, revoke, leave, link, unlink, relay, log and recover"
+
+/// `bc space`: the core has the spaces; the recovery key exists only here and with the person.
+pub fn run(
+    args: [str],
+    s: bc.session.Session,
+) -> u8 needs { std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.os.Libc, bc.pidfd.Sys, std.sys.ProcSys, bc.child.Linux, bc.native.Quic, std.sys.Poll, std.sys.Random } fails { std.sys.IoError, std.json.Bad, bc.api.Refusal, bc.args.Misuse } {
+    let ask = bc.args.parse(args, "space")?
+    let what = if ask.words.is_empty() { "ls" } else { ask.words[0].clone() }
+    ask.only(options(what)?)?
+    let (least, most) = words(what)
+    let given: u64 = std.num.max(ask.words.len(), 1) - 1
+    if given < least || given > most { fail bc.args.misuse(usage(what)) }
+    let first = if given > 0 { ask.words[1].clone() } else { "" }
+    rename(mut ask, "--as", "own_name")?
+    if what != "link" {
+        rename(mut ask, "--gets", "outbound")?
+        rename(mut ask, "--gives", "inbound")?
+    }
+    if one(ask, "--admin")? is .Some(word) {
+        if word != "on" && word != "off" { fail bc.args.misuse("--admin is on or off") }
+        ask.fields.push("\"admin\":${word == "on"}")
+    }
+    let l = bc.link.Link.new(bc.server.open(s)?)
+    defer bc.link.Link.close(move l)
+    let method = match what {
+        "new" => {
+            found(mut l, mut ask, first)?
+            return 0
+        },
+        "join" => {
+            join(mut l, mut ask, first)?
+            return 0
+        },
+        "leave" => {
+            if given > 0 { ask.text("space", first) }
+            leave(mut l, mut ask)?
+            return 0
+        },
+        "relay" => {
+            relay(mut l, mut ask)?
+            return 0
+        },
+        "recover" => {
+            recover(mut l, mut ask)?
+            return 0
+        },
+        "invite" => {
+            if given > 0 && !ask.on("--cancel") { fail bc.args.misuse(usage(what)) }
+            if ask.on("--cancel") && ask.on("--list") {
+                fail bc.args.misuse("use --list or --cancel")
+            }
+            if given > 0 { ask.text("id", first) }
+            if ask.on("--list") { "network.invite.list" } else if ask.on("--cancel") {
+                "network.invite.cancel"
+            } else { "network.invite.create" }
+        },
+        "rights" => {
+            ask.text("machine", first)
+            "machine.access"
+        },
+        "revoke" => {
+            ask.text("machine", first)
+            "network.revoke"
+        },
+        "link" => {
+            if given > 0 {
+                let .Some(gets) = one(ask, "--gets")? else {
+                    fail bc.args.misuse("say what their members may do here: --gets see|talk|full")
+                }
+                ask.text("card", bare(first, "card"))
+                ask.text("gets", gets)
+                "network.link"
+            } else { "network.card" }
+        },
+        "unlink" => {
+            ask.text("link", first)
+            "network.unlink"
+        },
+        "log" => {
+            if given > 0 { ask.text("space", first) }
+            "network.history"
+        },
+        _ => {
+            if given > 0 { ask.text("space", first) }
+            "network.status"
+        },
+    }
+    bc.cli.print_json(l.ask(s, method, ask.params())?)?
+    0
+}
+
+priv fn options(what: str) -> Vec<str> fails { bc.args.Misuse } {
+    match what {
+        "new" => ["--as", "--recovery-out"],
+        "join" => ["--as"],
+        "invite" => ["--admin", "--gets", "--gives", "--list", "--cancel"],
+        "rights" => ["--admin", "--gets", "--gives"],
+        "link" => ["--gets"],
+        "recover" => ["--key-file", "--undo", "--out", "--yes"],
+        "ls" | "revoke" | "leave" | "unlink" | "relay" | "log" => [],
+        _ => fail bc.args.misuse(ALL),
+    }
+}
+
+/// How many words may follow.
+priv fn words(what: str) -> (u64, u64) {
+    match what {
+        "new" | "rights" | "revoke" | "unlink" => (1, 1),
+        "relay" => (0, 2),
+        "recover" => (0, 0),
+        _ => (0, 1),
+    }
+}
+
+priv fn usage(what: str) -> str {
+    match what {
+        "new" => "space new needs a name",
+        "rights" | "revoke" => "space $what needs one member",
+        "unlink" => "space unlink needs one space",
+        "relay" => "space relay takes ls, add URL or rm URL",
+        "recover" => "space recover takes only options",
+        "invite" => "space invite takes only options; an id goes with --cancel",
+        _ => "space $what takes at most one word",
+    }
+}
+
+priv fn one(ask: bc.args.Ask, option: str) -> Option<str> fails { bc.args.Misuse } {
+    let all = ask.list(option)
+    if all.len() > 1 { fail bc.args.misuse("$option goes only once") }
+    if all.is_empty() { .None } else { .Some(all[0].clone()) }
+}
+
+priv fn rename(mut ask: bc.args.Ask, option: str, field: str) fails { bc.args.Misuse } {
+    if one(ask, option)? is .Some(value) { ask.text(field, value) }
+}
+
+@derive(std.Json)
+struct Made { id: str, name: str, own_key: str, recovery_out: Option<str> }
+
+/// The person has the recovery key before the space exists. The other way round, a crash between the two would leave a
+/// space that nobody can recover.
+priv fn found(
+    mut l: bc.link.Link,
+    mut ask: bc.args.Ask,
+    name: str,
+) needs { std.sys.Net, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.os.Libc, bc.native.Quic } fails { std.sys.IoError, std.json.Bad, bc.api.Refusal, bc.args.Misuse } {
+    let file = one(ask, "--recovery-out")?
+    let secret = bc.key.Seed.new()
+    if file is .Some(path) { keep(path, secret)? } else {
+        if !bc.pick.can() || ask.on("--json")
+            || std.sys.Env.var_non_empty("BC_TERMINAL_ID") is .Some(_) {
+            fail bc.api.advise(
+                "usage",
+                "the recovery key is shown only to a person, and not in a terminal of bc, which keeps its screen",
+                "bc space new $name --recovery-out FILE",
+            )
+        }
+        std.sys.Stdio.write_out(
+            std.bytes.of_str(
+                "Recovery key of $name. It is shown only now. Keep it off this computer; with it anyone can take the space over:\n\n${secret.text()}\n\n",
+            ).view_of(),
+        )?
+    }
+    ask.text("name", name)
+    ask.text("recovery", std.enc.hex_str(secret.key().raw))
+    let said = l.call("network.new", ask.params()) catch {
+        bc.api.Refusal { kind, message, hint } => {
+            if file is .Some(path) {
+                if kind == "lost" || kind == "unavailable" {
+                    std.os.eprint(
+                        "bc: $path stays, because the space may exist: bc space ls\n",
+                    ) ?? ()
+                } else { std.sys.Fs.remove(path)? }
+            }
+            fail bc.api.Refusal { kind, message, hint }
+        },
+        e => fail e,
+    }
+    let made = std.json.decode<Made>(said)?
+    if file is .Some(path) { made.recovery_out = .Some(std.sys.Fs.resolve(path)?) }
+    bc.cli.print_json(std.json.encode(made))?
+}
+
+/// Only a new file: an old one can be the only key of another space.
+priv fn keep(
+    path: str,
+    secret: bc.key.Seed,
+) needs { std.sys.Fs, bc.native.Quic } fails { std.sys.IoError, bc.api.Refusal } {
+    let fd = std.sys.Fs.open_mode_os(
+        std.path.OsPath.from_str(path),
+        .CreateNew,
+        bc.session.PRIVATE_FILE,
+    ) catch {
+        e => {
+            if e.kind != .Exists { fail e }
+            fail bc.api.advise(
+                "conflict",
+                "$path exists already",
+                "give the name of a new file: --recovery-out FILE",
+            )
+        },
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let text = "${secret.text()}\n"
+    try {
+        std.sys.Fs.write_all(fd, std.bytes.of_str(text).view_of())?
+        std.sys.Fs.sync(fd, .Stable)?
+    } catch {
+        e => {
+            std.sys.Fs.remove(path)?
+            fail e
+        },
+    }
+}
+
+priv fn state(
+    mut l: bc.link.Link,
+    id: str,
+) -> bc.api.NetworkStatus needs { std.sys.Net } fails { std.json.Bad, bc.api.Refusal } {
+    std.json.decode<bc.api.NetworkStatus>(
+        l.call("network.status", "{\"space\":${std.json.encode(id)}}")?,
+    )?
+}
+
+priv fn is_answer(text: str) -> bool { std.text.trim(text).starts_with("{") }
+
+/// The string itself, also when it comes with the whole answer of `bc space invite` or `bc space link`, which is what
+/// a pipe gets.
+fn bare(given: str, field: str) -> str {
+    if !is_answer(given) { return given.clone() }
+    std.json.Cursor.new(std.bytes.of_str(given).view_of()).str_or(field, given) ?? given
+}
+
+/// Asks until the core has joined. What a person pastes goes through the input, because others can see arguments.
+priv fn join(
+    mut l: bc.link.Link,
+    mut ask: bc.args.Ask,
+    given: str,
+) needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, std.os.Libc } fails { std.sys.IoError, std.json.Bad, bc.api.Refusal } {
+    let invite = bare(given, "token")
+    if given == "" || given == "-" {
+        if bc.pick.can() { std.os.eprint("invite: ") ?? () }
+        let typed = std.bytes.Bytes.new()
+        loop {
+            let n = std.sys.Stdio.read_in_max(mut typed, MAX_INVITE)?
+            if n == 0 || typed.len() >= MAX_INVITE { break }
+            let text = std.text.from_utf8_lossy(typed.view_of())
+            if text.contains("\n") && (!is_answer(text) || bare(text, "token") != text) { break }
+        }
+        invite = bare(std.text.trim(typed.into_str_lossy()), "token")
+        if invite == "" { fail bc.api.refuse("usage", "no invite was given") }
+    }
+    ask.text("invite", invite)
+    let said = l.call("network.join", ask.params())?
+    let asked = std.json.decode<bc.api.NetworkJoin>(said)?
+    let end = std.sys.Clock.now() + JOIN_NS
+    loop {
+        let now = state(mut l, asked.id)?
+        let code = now.sync_error ?? "no_reason_given"
+        if now.sync_state == .Some("refused") || now.sync_state == .Some("removed") {
+            let _ = l.call("network.leave", "{\"space\":${std.json.encode(asked.id)}}")?
+            let step = bc.net.step_after(code) ?? bc.net.Step {
+                code: "",
+                kind: "denied",
+                next: NEW_INVITE,
+            }
+            fail bc.api.advise(
+                step.kind,
+                "this core was not let in: ${std.text.replace(bc.api.clean(code), "_", " ")}",
+                if code == "name_taken" { OTHER_NAME } else if code == "expired" {
+                    NEW_INVITE
+                } else {
+                    step.next
+                },
+            )
+        }
+        if now.sync_state != .Some("joining") {
+            bc.cli.print_json(
+                std.json.encode(
+                    Joined {
+                        id: asked.id.clone(),
+                        name: now.name ?? asked.id,
+                        own_name: now.own_name ?? asked.own_name,
+                        own_key: asked.own_key.clone(),
+                        state: "joined",
+                    },
+                ),
+            )?
+            return
+        }
+        if std.sys.Clock.now() >= end {
+            fail bc.api.advise(
+                "unreachable",
+                "no member that made the invite answered yet: ${now.sync_error ?? "still trying"}",
+                "the core goes on trying while the invite is good: bc space ls; to stop: bc space leave ${asked.id[0..16]}",
+            )
+        }
+        std.sys.Clock.sleep(std.time.millis(LOOK_AGAIN_MS))
+    }
+}
+
+@derive(std.Json)
+struct Joined { id: str, name: str, own_name: str, own_key: str, state: str }
+
+priv fn leave(
+    mut l: bc.link.Link,
+    mut ask: bc.args.Ask,
+) needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, std.os.Libc } fails { std.sys.IoError, std.json.Bad, bc.api.Refusal } {
+    let out = std.json.decode<bc.api.NetworkLeave>(l.call("network.leave", ask.params())?)?
+    let end = std.sys.Clock.now() + LEAVE_NS
+    if out.network_id is .Some(id) {
+        while !out.left && std.sys.Clock.now() < end {
+            std.sys.Clock.sleep(std.time.millis(LOOK_AGAIN_MS))
+            let now = std.json.decode<bc.api.NetworkStatus>(l.call("network.status", "{}")?)?
+            let there = now.spaces.find(|one| one.id == id)
+            out.left = if there is .Some(one) { one.state == "removed" } else { true }
+        }
+    }
+    if out.left { out.note = .None }
+    bc.cli.print_json(std.json.encode(out))?
+}
+
+/// The core knows only whole lists. `rev` makes sure that no change of somebody else is lost between the two calls.
+priv fn relay(
+    mut l: bc.link.Link,
+    mut ask: bc.args.Ask,
+) needs { std.sys.Net, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad, bc.api.Refusal, bc.args.Misuse } {
+    let what = if ask.words.len() > 1 { ask.words[1].clone() } else { "ls" }
+    let needs: u64 = match what {
+        "ls" => 2,
+        "add" | "rm" => 3,
+        _ => fail bc.args.misuse(usage("relay")),
+    }
+    if std.num.max(ask.words.len(), 2) != needs { fail bc.args.misuse(usage("relay")) }
+    let said = l.call("network.relays", ask.params())?
+    if what != "ls" {
+        let now = std.json.decode<bc.api.NetworkRelays>(said)?
+        let url = ask.words[2]
+        let kept: Vec<bc.api.RelayUrl> = []
+        for r in now.relays { if !same_relay(r.url, url) { kept.push(r.clone()) } }
+        if what == "rm" && kept.len() == now.relays.len() {
+            fail bc.api.advise("not_found", "the space has no such relay", "bc space relay ls")
+        }
+        if what == "add" { kept.push(bc.api.RelayUrl { url: url.clone() }) }
+        ask.fields.push("\"relays\":${std.json.encode(kept)}")
+        ask.fields.push("\"rev\":${now.rev}")
+        said = l.call("network.relays", ask.params())?
+    }
+    bc.cli.print_json(said)?
+}
+
+/// One relay has one key, whatever its address is now.
+priv fn same_relay(a: str, b: str) -> bool {
+    let first = std.text.split_once(a, "@") catch { std.NotFound { .. } => return a == b }
+    let other = std.text.split_once(b, "@") catch {
+        std.NotFound { .. } => return first.before == b,
+    }
+    first.before == other.before
+}
+
+@derive(std.Json)
+struct Shown { plan: str, preview: bc.api.NetworkPlan }
+
+/// Without `--yes` it only shows what would change. With it, the plan must still be the one that was shown.
+priv fn recover(
+    mut l: bc.link.Link,
+    mut ask: bc.args.Ask,
+) needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, bc.native.Quic } fails { std.sys.IoError, std.json.Bad, bc.api.Refusal, bc.args.Misuse } {
+    let .Some(path) = one(ask, "--key-file")? else {
+        fail bc.args.misuse("space recover needs --key-file FILE")
+    }
+    let yes = one(ask, "--yes")?
+    let secret = recovery_key(path)?
+    ask.fields.push("\"undo\":${std.json.encode(ask.list("--undo"))}")
+    ask.fields.push("\"out\":${std.json.encode(ask.list("--out"))}")
+    let said = l.call("network.recover.plan", ask.params())?
+    let plan = std.json.decode<bc.api.NetworkPlan>(said)?
+    let id = std.enc.hex_str(bc.key.hash(std.bytes.of_str(std.json.encode(plan))))[0..16].clone()
+    if yes is .Some(agreed) {
+        if agreed != id {
+            fail bc.api.advise(
+                "conflict",
+                "the space changed since that preview",
+                "look at the new one: the same command without --yes",
+            )
+        }
+        let to_sign = plan_of(plan)?
+        let signature = to_sign.sign(secret) catch {
+            why => fail bc.api.refuse("invalid_params", why.message),
+        }
+        bc.cli.print_json(
+            l.call(
+                "network.recover",
+                "{\"space\":${std.json.encode(plan.space)},\"round\":${plan.round},\"base\":${std.json.encode(plan.base)},\"out\":${std.json.encode(plan.out)},\"signature\":\"${std.enc.hex_str(signature.raw)}\"}",
+            )?,
+        )?
+        return
+    }
+    bc.cli.print_json(std.json.encode(Shown { plan: id.clone(), preview: plan }))?
+    fail bc.api.advise(
+        "blocked",
+        "nothing was changed; this is what would change",
+        "the same command with --yes $id",
+    )
+}
+
+priv fn recovery_key(
+    path: str,
+) -> bc.key.Seed needs { std.sys.Fs, bc.native.Quic } fails { std.sys.IoError, bc.api.Refusal } {
+    let raw = std.sys.Fs.read_regular_bounded_nofollow(path, MAX_KEY_FILE)?
+    bc.space.read_recovery(std.text.trim(raw.into_str_lossy())) catch {
+        why => fail bc.api.refuse("invalid_params", why.message),
+    }
+}
+
+/// What the person saw is what is signed; the core sends no bytes to sign.
+priv fn plan_of(plan: bc.api.NetworkPlan) -> bc.space.Plan fails { bc.api.Refusal } {
+    let out = bc.space.Plan {
+        space: raw(plan.space)?,
+        round: plan.round,
+        base: [],
+        out: [],
+        change: bc.space.Change { back: [], gone: [], changed: [], links: [], relays: [] },
+        too_long: plan.too_long,
+    }
+    for id in plan.base { out.base.push(raw(id)?) }
+    for key in plan.out { out.out.push(bc.key.Key { raw: raw(key)? }) }
+    out
+}
+
+priv fn raw(text: str) -> [u8; 32] fails { bc.api.Refusal } {
+    let out: [u8; 32] = [0; 32]
+    let n = if text.len() == 64 { std.enc.hex_decode(text, mut out) ?? 0 } else { 0 }
+    if n != 32 { fail bc.api.refuse("internal", "the core sent an id that is none") }
+    out
+}

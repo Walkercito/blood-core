@@ -1,0 +1,153 @@
+namespace bc.core
+
+/// Lines of history kept for a finished terminal, and the most its text may take.
+const TEXT_LINES: u64 = 10000
+const MAX_FINISHED_TEXT: u64 = 1048576
+
+/// JSON may write a byte as `\u001b`.
+const MAX_TEXT_FILE: u64 = 7 * MAX_FINISHED_TEXT
+
+priv fn texts(dir: str) -> str { "${dir}/finished" }
+
+priv fn text_name(id: u32) -> str { "finished/${bc.term.address(id)}" }
+
+priv fn text_path(dir: str, id: u32) -> str { "${dir}/${text_name(id)}" }
+
+/// The most that the last screen of a live terminal may take on disk.
+const MAX_SHOT: u64 = 67108864
+
+priv fn shots(dir: str) -> str { "${dir}/screens" }
+
+priv fn shot_name(id: u32) -> str { "screens/${bc.term.address(id)}" }
+
+/// The screen that a core left when it ended in order.
+priv fn shot_of(dir: str, t: bc.term.Term) -> Option<bc.term.Shot> needs { std.sys.Fs } {
+    let path = "${dir}/${shot_name(t.id)}"
+    try {
+        .Some(
+            std.json.decode_bytes<bc.term.Shot>(
+                std.sys.Fs.read_regular_bounded(path, MAX_SHOT)?.view_of(),
+            )?,
+        )
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.json.Bad { .. } => .None,
+    }
+}
+
+/// Leaves the live screens for the next core, because the holder has only the end of the output. The terminals of
+/// this core have none after it.
+priv fn leave_shots(mut c: Core) {
+    let dir = c.shelf.dir.clone()
+    for i in 0..c.terms.len() {
+        if !c.terms[i].live() { continue }
+        let .Some(shot) = c.terms[i].last_shot() else { continue }
+        let text = std.json.encode(shot)
+        if text.len() > MAX_SHOT { continue }
+        ask_disk(mut c.disk[0].conn.tx, FOLDER, shots(dir))
+        put_text(mut c.disk[0].conn.tx, "${dir}/${shot_name(c.terms[i].id)}", text)
+    }
+    ask_disk(mut c.disk[0].conn.tx, SAVE, "")
+}
+
+/// What a terminal shows, as far as it is kept once its program is gone.
+priv fn kept_text(mut t: bc.term.Term) -> bc.term.Text {
+    let kept = t.text(TEXT_LINES)
+    kept.lost = t.lost(TEXT_LINES)
+    if kept.text.len() > MAX_FINISHED_TEXT {
+        let from = std.text.floor_char_boundary(kept.text, kept.text.len() - MAX_FINISHED_TEXT)
+        kept.text = kept.text[from..kept.text.len()].clone()
+        kept.lost = true
+        kept.partial = kept.partial || from > kept.screen_at
+        kept.screen_at -= std.num.min(kept.screen_at, from)
+    }
+    kept
+}
+
+priv fn read(dir: str, mut t: bc.term.Term, lines: u64) -> bc.api.ReadResult needs { std.sys.Fs } {
+    if t.live() || t.last is .Some(_) { t.read(lines) } else { shelved(dir, t, lines) }
+}
+
+/// How much of its output the answer to a run has.
+const ENDING_LINES: u64 = 1000
+const ENDING_BYTES: u64 = 50000
+
+/// How an answer begins that has less than the whole output.
+const CUT: str = "[bc] earlier output cut: bc read "
+
+/// The end of the output, for the answer to a run: the screen of a full-screen program, else the last lines.
+priv fn ending(dir: str, mut t: bc.term.Term) -> str needs { std.sys.Fs } {
+    let text = read(dir, mut t, ENDING_LINES).text
+    let last = clipped_end(text, ENDING_LINES, ENDING_BYTES)
+    if last.len() == text.len() { return last }
+    "${CUT}${t.info.address} --lines ${ENDING_LINES}\n${last}"
+}
+
+/// Whole lines from the end, and a part of a line only if that is all there is room for.
+priv fn clipped_end(text: str, lines: u64, bytes: u64) -> str {
+    let least = if text.len() > bytes { text.len() - bytes } else { 0 }
+    let from = text.len()
+    let left = lines
+    for at in 0..text.len() - least {
+        let i = text.len() - 1 - at
+        if i + 1 < text.len() && text.byte(i) == '\n' {
+            from = i + 1
+            left -= 1
+            if left == 0 { break }
+        }
+        if i == 0 { from = 0 }
+    }
+    if from == text.len() && least > 0 { from = std.text.floor_char_boundary(text, least) }
+    text[from..text.len()].clone()
+}
+
+/// What the last program left: the emulator is empty in a core that came after it.
+priv fn left(dir: str, mut t: bc.term.Term) -> str needs { std.sys.Fs } {
+    let here = std.text.trim_end(t.read(TEXT_LINES).text)
+    if here.is_empty() { std.text.trim_end(shelved(dir, t, TEXT_LINES).text).clone() } else {
+        here.clone()
+    }
+}
+
+/// A text that somebody removed or damaged reads as empty and not complete.
+priv fn shelved(dir: str, t: bc.term.Term, lines: u64) -> bc.api.ReadResult needs { std.sys.Fs } {
+    let kept = try {
+        std.json.decode_bytes<bc.term.Text>(
+            std.sys.Fs.read_regular_bounded(text_path(dir, t.id), MAX_TEXT_FILE)?.view_of(),
+        )?
+    } catch {
+        std.sys.IoError { .. } => {
+            return bc.api.ReadResult { text: "", how: "screen", complete: false, why: .None }
+        },
+        std.json.Bad { .. } => {
+            return bc.api.ReadResult { text: "", how: "screen", complete: false, why: .None }
+        },
+    }
+    kept.read(lines)
+}
+
+/// Removes texts and files without a record, which a core leaves when it dies between the two writes. What is behind a
+/// link is not ours.
+priv fn sweep(dir: str, terms: [bc.term.Term]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for folder in [texts(dir), shots(dir), puts(dir)] {
+        if is_link(folder) || !std.sys.Fs.exists(folder)? { continue }
+        for entry in std.sys.Fs.list(folder)? {
+            let known = false
+            for t in terms { if t.info.address == entry.name { known = true } }
+            if !known {
+                std.sys.Fs.remove_tree("${folder}/${entry.name}")?
+            } else if entry.kind == .Dir { sweep_parts("${folder}/${entry.name}")? }
+        }
+    }
+}
+
+priv fn sweep_launches(
+    dir: str,
+    terms: [bc.term.Term],
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let known: Vec<str> = []
+    for t in terms {
+        if t.resume is .Some(r) && r.launch is .Some(file) { known.push(file.clone()) }
+    }
+    bc.launch.sweep(dir, known)?
+}

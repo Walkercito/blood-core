@@ -1,0 +1,315 @@
+namespace bc.scan
+
+/// A sequence longer than this is kept from viewers: a repaint in its middle would need all of it again.
+const MAX_HELD: u64 = 4194304
+
+/// The mode that asks for a report of the size now and at each change.
+const IN_BAND_SIZE: str = "2048"
+
+/// The most that a number in a control sequence can be.
+const MAX_REPEAT: u64 = 65535
+const BEL: u8 = 7
+const CAN: u8 = 24
+const SUB: u8 = 26
+const ESC: u8 = 27
+
+@derive(Copy, Eq, Show)
+enum State {
+    Text,
+    /// Inside a UTF-8 character, with this many bytes to come.
+    Char(u64),
+    Escape,
+    /// After an intermediate byte of an escape sequence.
+    Middle,
+    Csi,
+    /// A string such as OSC or DCS; `true` when BEL ends it too.
+    Str(bool),
+    StrEscape(bool),
+}
+
+/// Splits output so that a question to the terminal stands alone: the emulator answers it, and a viewer's
+/// terminal that saw it would answer it again. Viewers get a sequence only once it is whole.
+pub struct Scanner {
+    priv state: State,
+    priv held: std.bytes.Bytes,
+    priv answered: bool,
+    priv lost: bool,
+}
+
+/// Up to `plain` the bytes ask nothing. From there to `to` is one sequence, or its start if not `whole`.
+@derive(Copy, Eq, Show)
+pub struct Cut { plain: u64, to: u64, whole: bool }
+
+@derive(Copy)
+struct Step { state: State, used: bool, asks: bool }
+
+pub fn Scanner.new() -> Scanner {
+    Scanner { state: .Text, held: std.bytes.Bytes.new(), answered: false, lost: false }
+}
+
+pub fn Scanner.next(mut s: Scanner, bytes: [u8], from: u64) -> Cut {
+    let carried = s.state != .Text
+    let plain = from
+    let at = from
+    while at < bytes.len() {
+        if s.state == .Text {
+            plain = std.bytes.find_byte(bytes, at, bytes.len(), ESC)
+            if plain == bytes.len() { break }
+            s.state = .Escape
+            at = plain + 1
+            continue
+        }
+        let step = after(s.state, bytes[at])
+        s.state = step.state
+        if step.used { at += 1 }
+        if s.state == .Text && (carried || step.asks) { return Cut { plain, to: at, whole: true } }
+    }
+    if s.state != .Text { return Cut { plain, to: bytes.len(), whole: false } }
+    let (start, left) = unfinished(bytes, at)
+    if left > 0 { s.state = .Char(left) }
+    Cut { plain: start, to: bytes.len(), whole: left == 0 }
+}
+
+/// Bytes at the end that are the start of a sequence or a character. `None` if there were too many to hold.
+pub fn Scanner.pending(s: Scanner) -> Option<u64> {
+    if s.lost { .None } else { .Some(s.held.len()) }
+}
+
+/// Whether `part` ends the sequence that asks for the size.
+pub fn Scanner.wants_size(s: Scanner, part: [u8]) -> bool {
+    if s.lost || part.len() == 0 || part[part.len() - 1] != 'h' { return false }
+    let all = s.held.clone()
+    all.push_bytes(part)
+    without_size(all.view_of()) is .Some(_)
+}
+
+/// Whether `part` ends the question for the pixels of a character, which the emulator leaves open.
+pub fn Scanner.wants_cell(s: Scanner, part: [u8]) -> bool {
+    if s.lost || part.len() == 0 || part[part.len() - 1] != 't' { return false }
+    let all = s.held.clone()
+    all.push_bytes(part)
+    all.view_of() == b"\x1b[16t"
+}
+
+/// What is left of a sequence that sets modes when it no longer asks for the size: the other modes, or
+/// nothing. `.None` when it did not ask.
+priv fn without_size(sequence: [u8]) -> Option<std.bytes.Bytes> {
+    let start = sequence.len()
+    for at in 0..sequence.len() { if sequence[at] == ESC { start = at } }
+    if sequence.len() - start < 4 || sequence[start + 1] != '[' || sequence[start + 2] != '?'
+        || sequence[sequence.len() - 1] != 'h' { return .None }
+    let asked = false
+    let rest: Vec<str> = []
+    for mode in std.text.split(
+        std.text.from_utf8_lossy(sequence[start + 3..sequence.len() - 1]),
+        ";",
+    ) {
+        if mode == IN_BAND_SIZE { asked = true } else { rest.push(mode.clone()) }
+    }
+    if !asked { return .None }
+    let out = std.bytes.Bytes.new()
+    if !rest.is_empty() { out.push_str("\x1b[?${std.text.join(rest, ";")}h") }
+    .Some(out)
+}
+
+/// Up to where `output` only writes, colors and moves: no mode changes, the history does not go, nobody is asked, and no
+/// sequence is cut off.
+pub fn Scanner.drawn(s: Scanner, output: [u8]) -> u64 {
+    if s.state != .Text && !(s.state is .Char(_)) { return 0 }
+    let from = std.bytes.find_byte(output, 0, output.len(), ESC)
+    while from < output.len() {
+        let at = from + 1
+        if at == output.len() || output[at] != '[' { return from }
+        at += 1
+        while at < output.len() && output[at] >= '0' && output[at] <= ';' { at += 1 }
+        if at == output.len() { return from }
+        let last = output[at]
+        if last != 'm' && last != 'K' && (last < 'A' || last > 'H') { return from }
+        from = std.bytes.find_byte(output, at, output.len(), ESC)
+    }
+    from
+}
+
+/// How many times the sequence that ends with `part` repeats the last character, 0 when it is not well formed.
+/// `.None` when it repeats nothing.
+pub fn Scanner.repeats(s: Scanner, part: [u8]) -> Option<u64> {
+    if s.lost || part.is_empty() || part[part.len() - 1] != 'b' { return .None }
+    let whole = s.held.clone()
+    whole.push_bytes(part)
+    let all = whole.view_of()
+    let start = all.len() - 1
+    while start > 0 && all[start] != ESC { start -= 1 }
+    if start + 2 >= all.len() || all[start + 1] != '[' { return .None }
+    let (count, closed): (u64, bool) = (0, false)
+    for at in start + 2..all.len() - 1 {
+        let byte = all[at]
+        if closed && byte >= '0' && byte <= ';' { return .Some(0) }
+        if byte == ';' { closed = true } else if byte >= '0' && byte <= '9' {
+            count = std.num.min(count * 10 + (byte - '0').to_u64(), MAX_REPEAT)
+        } else if byte >= 0x20 && byte != 0x7f { return .Some(0) }
+    }
+    .Some(std.num.max(count, 1))
+}
+
+/// What a terminal says by itself, without what it says about its size.
+pub fn without_reports(bytes: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at < bytes.len() {
+        let end = at
+        if bytes[at..bytes.len()].starts_with(b"\x1b[48;") {
+            end += 5
+            while end < bytes.len() && (bytes[end] == ';' || bytes[end] >= '0' && bytes[end] <= '9') {
+                end += 1
+            }
+        }
+        if end > at && end < bytes.len() && bytes[end] == 't' {
+            at = end + 1
+            continue
+        }
+        out.push_byte(bytes[at])
+        at += 1
+    }
+    out
+}
+
+/// The body of the report on how to start a program again that ends with `part`. One that is too long has an empty
+/// body, which proves nothing.
+pub fn Scanner.report(s: Scanner, part: [u8]) -> Option<std.bytes.Bytes> {
+    if s.lost || part.is_empty() || part[part.len() - 1] != BEL && part[part.len() - 1] != '\\' {
+        return .None
+    }
+    let all = s.held.clone()
+    all.push_bytes(part)
+    report_in(all.view_of())
+}
+
+/// A sequence that another one interrupted is still in front of it, so the last ESC counts.
+priv fn report_in(bytes: [u8]) -> Option<std.bytes.Bytes> {
+    let end = bytes.len() - 1
+    if bytes[end] != BEL {
+        if end == 0 || bytes[end - 1] != ESC { return .None }
+        end -= 1
+    }
+    let start = end
+    while start > 0 && bytes[start] != ESC || start == end && start > 0 { start -= 1 }
+    let open = std.bytes.of_str(bc.report.OPEN)
+    if end < start + open.len() || bytes[start..start + open.len()] != open.view_of() {
+        return .None
+    }
+    let body = std.bytes.Bytes.new()
+    if bytes.len() - start <= bc.report.MAX_REPORT {
+        body.push_bytes(bytes[start + open.len()..end])
+    }
+    .Some(body)
+}
+
+/// Takes the sequence that `cut` found in `bytes`, and gives it to `out` once it is whole and nobody answered it.
+pub fn Scanner.pass(
+    mut s: Scanner,
+    bytes: [u8],
+    cut: Cut,
+    answered: bool,
+    mut out: std.bytes.Bytes,
+) {
+    let part = bytes[cut.plain..cut.to]
+    if answered { s.answered = true }
+    if s.held.len() + part.len() > MAX_HELD {
+        s.lost = true
+        s.held.clear()
+    }
+    if !s.lost { s.held.push_bytes(part) }
+    if !cut.whole { return }
+    if !s.lost {
+        if without_size(s.held.view_of()) is .Some(rest) {
+            out.push_bytes(rest.view_of())
+        } else if !s.answered { out.push_bytes(s.held.view_of()) }
+    }
+    s.held.clear()
+    s.answered = false
+    s.lost = false
+}
+
+priv fn after(state: State, byte: u8) -> Step {
+    if state is .Char(left) {
+        if byte & 0xc0 != 0x80 { return Step { state: .Text, used: false, asks: false } }
+        return go(if left == 1 { .Text } else { .Char(left - 1) })
+    }
+    if state is .StrEscape(_) {
+        if byte == '\\' { return Step { state: .Text, used: true, asks: true } }
+        return after(.Escape, byte)
+    }
+    if byte == ESC { return go(if state is .Str(bell) { .StrEscape(bell) } else { .Escape }) }
+    if byte == CAN || byte == SUB { return go(.Text) }
+    if state is .Str(bell) {
+        return if bell && byte == BEL { Step { state: .Text, used: true, asks: true } } else {
+            go(state)
+        }
+    }
+    if byte < 0x20 || byte == 0x7f { return go(state) }
+    if state == .Csi {
+        if byte < 0x40 || byte > 0x7f { return go(state) }
+        return Step { state: .Text, used: true, asks: asks(byte) }
+    }
+    if byte > 0x7f { return go(.Text) }
+    if byte < 0x30 { return go(.Middle) }
+    if state == .Middle { return go(.Text) }
+    if byte == '[' { return go(.Csi) }
+    if byte == ']' { return go(.Str(true)) }
+    if byte == 'P' || byte == 'X' || byte == '^' || byte == '_' { return go(.Str(false)) }
+    go(.Text)
+}
+
+priv fn go(state: State) -> Step { Step { state, used: true, asks: false } }
+
+/// The finals of the control sequences that an emulator may answer; `h` is there for in-band size reports, `J`
+/// because it can empty the history, which has to be seen before more output fills it again, and `b` because it can
+/// write much.
+priv fn asks(last: u8) -> bool {
+    last == 'c' || last == 'n' || last == 'p' || last == 'q' || last == 't' || last == 'u'
+        || last == 'x' || last == 'h' || last == 'S' || last == 'J' || last == 'b'
+}
+
+/// Where the character starts that `bytes` ends inside of, and how many bytes it misses. The emulator shows bytes that
+/// no character begins with at once, so they are not the start of one.
+priv fn unfinished(bytes: [u8], from: u64) -> (u64, u64) {
+    for back in 1..=std.num.min(3, bytes.len() - from) {
+        let start = bytes.len() - back
+        let lead = bytes[start]
+        if lead & 0xc0 == 0x80 { continue }
+        let size: u64 = if lead < 0xc2 || lead > 0xf4 { 1 } else if lead >= 0xf0 { 4 } else if lead
+            >= 0xe0 {
+            3
+        } else { 2 }
+        if size > back && (back == 1 || goes_on(lead, bytes[start + 1])) {
+            return (start, size - back)
+        }
+        break
+    }
+    (bytes.len(), 0)
+}
+
+/// Whether `second` can come after `lead`, the first byte of a character of three or four.
+priv fn goes_on(lead: u8, second: u8) -> bool {
+    match lead {
+        0xe0 => second >= 0xa0,
+        0xed => second < 0xa0,
+        0xf0 => second >= 0x90,
+        0xf4 => second < 0x90,
+        _ => true,
+    }
+}
+
+/// The text in `shown`, which holds only whole sequences: no escapes, and no controls but newline and tab.
+pub fn text_of(shown: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let state: State = .Text
+    for byte in shown {
+        if state != .Text { state = after(state, byte).state } else if byte == ESC {
+            state = .Escape
+        } else if byte >= 0x20 && byte != 0x7f || byte == '\n' || byte == '\t' {
+            out.push_byte(byte)
+        }
+    }
+    out
+}

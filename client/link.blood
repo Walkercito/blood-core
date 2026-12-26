@@ -1,0 +1,235 @@
+namespace bc.link
+
+pub const GONE: str = "the core went away"
+
+pub linear struct Link {
+    priv fd: std.os.Fd,
+    priv rx: std.bytes.Bytes,
+}
+
+pub fn Link.new(move fd: std.os.Fd) -> Link { Link { fd, rx: std.bytes.Bytes.new() } }
+
+pub fn Link.close(move l: Link) needs { std.sys.Net } {
+    let Link { fd, .. } = move l
+    std.sys.Net.close_quiet(move fd)
+}
+
+pub fn Link.call(
+    mut l: Link,
+    method: str,
+    params: str,
+) -> str needs { std.sys.Net } fails { std.json.Bad, bc.api.Refusal } {
+    unwrap(l.line_for(method, params)?)?
+}
+
+/// The whole line that answers a request.
+priv fn Link.line_for(
+    mut l: Link,
+    method: str,
+    params: str,
+) -> Vec<u8> needs { std.sys.Net } fails { bc.api.Refusal } {
+    let out = std.bytes.Bytes.new()
+    out.push_str(request(method, params))
+    out.push_byte('\n')
+    l.push(out)?
+    l.line() catch {
+        bc.api.Refusal { .. } => fail if bc.core.is_safe(method) { gone() } else {
+            bc.api.advise(
+                "lost",
+                "${GONE}; it may have happened",
+                if method.starts_with("network.") {
+                    "look first (bc space ls, bc space log), then repeat it if it did not"
+                } else { "look first (bc ls, bc read <t>), then repeat it if it did not" },
+            )
+        },
+    }
+}
+
+pub fn Link.ask(
+    mut l: Link,
+    s: bc.session.Session,
+    method: str,
+    params: str,
+) -> str needs { std.sys.Random, std.sys.Net, std.sys.Unix, std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Poll, std.sys.Env, bc.pidfd.Sys, std.sys.ProcSys, bc.child.Linux, bc.native.Quic } fails { std.sys.IoError, std.json.Bad, bc.api.Refusal } {
+    unwrap(l.answer(s, method, params)?)?
+}
+
+/// Asks the core of `s`. When it goes away meanwhile, a wait or a method that only looks is asked once more, of the core
+/// that comes next. A second loss is an error, so nobody overlooks a core that ends again and again; only a wait goes
+/// on from each core that lived for `STEADY_NS`.
+pub fn Link.answer(
+    mut l: Link,
+    s: bc.session.Session,
+    method: str,
+    params: str,
+) -> Vec<
+    u8,
+> needs { std.sys.Random, std.sys.Net, std.sys.Unix, std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Poll, std.sys.Env, bc.pidfd.Sys, std.sys.ProcSys, bc.child.Linux, bc.native.Quic } fails { std.sys.IoError, bc.api.Refusal } {
+    let wait: Option<Lasting> = if method == "terminal.wait" { Lasting.of(params) } else { .None }
+    let seeks: Option<str> = if wait is .Some(w) && w.asks.output is .Some(_) {
+        w.asks.terminal
+    } else { .None }
+    let own = if wait is .Some(w) { std.json.encode(w.asks) } else { "" }
+    let again = false
+    loop {
+        let began = std.sys.Clock.now()
+        try {
+            return if own.is_empty() { l.line_for(method, params)? } else {
+                l.line_for(method, own)?
+            }
+        } catch {
+            bc.api.Refusal { kind, message, hint } => {
+                let steady = wait is .Some(_) && std.sys.Clock.now() - began > STEADY_NS
+                let goes_on = !again && (wait is .Some(_) || bc.core.only_looks(method))
+                if message != GONE || !(steady || goes_on) {
+                    let lost = again && (message == GONE || kind == "lost")
+                    fail if lost && seeks is .Some(t) { bc.core.text_lost(message, t) } else {
+                        bc.api.Refusal { kind, message, hint }
+                    }
+                }
+            },
+        }
+        let next = if bc.server.knock_for(s.core, bc.server.GAP_TRIES) is .Some(fd) {
+            move fd
+        } else {
+            bc.server.open(s)?
+        }
+        std.sys.Net.close_quiet(std.mem.replace(mut l.fd, move next))
+        l.rx.clear()
+        if wait is .Some(w) { own = w.next() }
+        again = true
+    }
+}
+
+const STEADY_NS: u64 = 1_000_000_000
+
+/// A wait that goes on at the next core. One for output has a mark, by which that core knows what was heard before.
+priv struct Lasting { asks: bc.ask.Wait, began: u64 }
+
+/// `.None` for params that the core will refuse.
+priv fn Lasting.of(
+    params: str,
+) -> Option<Lasting> needs { std.sys.Random, std.sys.Clock } {
+    let asks = std.json.decode<bc.ask.Wait>(params) catch { std.json.Bad { .. } => return .None }
+    if asks.output is .Some(_) && asks.mark is .None {
+        let name = std.sys.Random.bytes(16) catch { std.os.Errno { .. } => return .None }
+        asks.mark = .Some(std.enc.hex_str(name))
+    }
+    .Some(Lasting { asks, began: std.sys.Clock.now() })
+}
+
+/// The params with the time that is left. Without a timeout the time of the settings begins anew.
+priv fn Lasting.next(w: Lasting) -> str needs { std.sys.Clock } {
+    let asks = w.asks.clone()
+    asks.again = asks.output is .Some(_)
+    if asks.timeout is .Some(s) {
+        let gone = (std.sys.Clock.now() - w.began).to_f64() / 1000000000.0
+        asks.timeout = .Some(std.f64.max(s - gone, 0.0))
+    }
+    std.json.encode(asks)
+}
+
+/// The next line from the core.
+pub fn Link.line(mut l: Link) -> Vec<u8> needs { std.sys.Net } fails { bc.api.Refusal } {
+    let from: u64 = 0
+    loop {
+        let end = std.bytes.find_byte(l.rx.view_of(), from, l.rx.len(), '\n')
+        if end < l.rx.len() {
+            let line = l.rx.view_range(0, end).to_vec()
+            l.rx.consume(end + 1)
+            return line
+        }
+        from = l.rx.len()
+        l.pull()?
+    }
+}
+
+/// Switches to frames and attaches. The stream then goes on over `Link.stream`.
+pub fn Link.attach(
+    mut l: Link,
+    params: str,
+) -> bc.api.Attached needs { std.sys.Net } fails { std.json.Bad, bc.api.Refusal } {
+    let _ = l.call("hello", "{\"framed\":true}")?
+    let out = std.bytes.Bytes.new()
+    bc.frame.push(
+        mut out,
+        0,
+        bc.wire.DATA,
+        std.bytes.of_str(request("terminal.attach", params)).view_of(),
+    )
+    l.push(out)?
+    loop {
+        let next = bc.frame.next(l.rx, 0) catch {
+            bc.frame.TooLong { .. } => fail bc.api.refuse(
+                "unavailable",
+                "the core sent a bad frame",
+            ),
+        }
+        if next is .Some(head) {
+            let answer = l.rx.view_range(head.from, head.to).to_vec()
+            l.rx.consume(head.to)
+            return std.json.decode<bc.api.Attached>(unwrap(answer)?)?
+        }
+        l.pull()?
+    }
+}
+
+/// The connection itself, with what has arrived on it.
+pub fn Link.stream(move l: Link) -> bc.conn.Conn needs { std.sys.Net } {
+    let Link { fd, rx } = move l
+    let conn = bc.conn.Conn.new(move fd)
+    conn.rx = rx
+    conn
+}
+
+fn Link.push(mut l: Link, out: std.bytes.Bytes) needs { std.sys.Net } fails { bc.api.Refusal } {
+    let sent: u64 = 0
+    while sent < out.len() {
+        sent += std.sys.Net.send_from(l.fd, out, sent) catch {
+            std.sys.IoError { .. } => fail gone(),
+        }
+    }
+}
+
+priv fn gone() -> bc.api.Refusal {
+    bc.api.advise(
+        "unavailable",
+        GONE,
+        "repeat it; if it goes again, the end of core.log in the state folder says why",
+    )
+}
+
+/// A core that dies with a request unread resets the connection instead of closing it.
+fn Link.pull(mut l: Link) needs { std.sys.Net } fails { bc.api.Refusal } {
+    if (std.sys.Net.recv_upto(l.fd, mut l.rx, bc.conn.READ_CHUNK) ?? 0) == 0 { fail gone() }
+}
+
+pub fn request(method: str, params: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":${std.json.encode(method)},\"params\":${params}}"
+}
+
+pub fn Link.drain(mut l: Link) needs { std.sys.Net } fails { std.sys.IoError } {
+    while std.sys.Net.recv_upto(l.fd, mut l.rx, bc.conn.READ_CHUNK)? > 0 { l.rx.clear() }
+}
+
+/// The answer to `file.read`. `std.json` reads all of it but the text, which is long.
+pub fn file(line: [u8]) -> bc.api.FileText fails { std.json.Bad, bc.api.Refusal } {
+    let head = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"text\":\""
+    if std.bytes.starts_with(line, head) && bc.quote.read(line, head.len()) is .Some(found) {
+        let rest = std.bytes.Bytes.new()
+        rest.push_str("${head}\"")
+        rest.push_bytes(line[found.1..line.len])
+        let part = std.json.decode<bc.api.FileText>(unwrap(rest.view_of())?)?
+        return bc.api.FileText { text: found.0, ..part }
+    }
+    std.json.decode<bc.api.FileText>(unwrap(line)?)?
+}
+
+pub fn unwrap(line: [u8]) -> str fails { std.json.Bad, bc.api.Refusal } {
+    let doc = std.json.Cursor.new(line)
+    if doc.get_field("result")? is .Some(found) { return std.text.from_utf8_lossy(found.raw()?) }
+    let e = doc.field("error")?
+    let message = e.str_or("message", "the core refused the request")?
+    let .Some(d) = e.opt_field("data")? else { fail bc.api.refuse("usage", message) }
+    fail bc.api.Refusal { kind: d.str_or("kind", "usage")?, message, hint: d.opt_str("hint")? }
+}

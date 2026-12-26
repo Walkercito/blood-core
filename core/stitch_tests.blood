@@ -1,0 +1,427 @@
+namespace bc.stitch
+
+const MS: u64 = 1000000
+const WIDTH: u64 = 20
+
+/// A row whose last column shows `edge`.
+fn edged(text: str, edge: str) -> Row {
+    let line = "${text}${std.text.repeat(" ", WIDTH - 1 - std.text.char_count(text))}${edge}"
+    Row { text: std.text.trim_end(line), edge: .of(std.text.decode_char(edge, 0).c) }
+}
+
+fn rows(lines: [str]) -> Vec<Row> {
+    let out: Vec<Row> = []
+    for l in lines { out.push(edged(l, " ")) }
+    out
+}
+
+fn page(lines: [str]) -> Page { Page.of(rows(lines)) }
+
+fn word(m: Merge) -> str {
+    match m {
+        .Unchanged => "unchanged",
+        .Unaligned => "unaligned",
+        .Advanced { at, to } => "advanced ${to - at}",
+        .Blank => "blank",
+        .Beyond { .. } => "beyond",
+    }
+}
+
+/// How each page joined the one before it, and all rows with text in the end.
+fn glued(pages: [Page], below: [str]) -> (Vec<str>, Vec<str>) {
+    let r = Reader.new(0, 0, 0)
+    for i in 0..below.len() { r.rows.push(edged(below[below.len() - 1 - i], " ")) }
+    for i in 0..pages[0].rows.len() {
+        r.rows.push(pages[0].rows[pages[0].rows.len() - 1 - i].clone())
+    }
+    let hows: Vec<str> = []
+    for i in 1..pages.len() {
+        let how = merge(r.head(pages[i].rows.len()), pages[i - 1], pages[i])
+        hows.push(word(how))
+        r.add(how, pages[i])
+    }
+    let all: Vec<str> = []
+    for i in 0..r.rows.len() {
+        let text = r.rows[r.rows.len() - 1 - i].text.clone()
+        if text != "" { all.push(text) }
+    }
+    (hows, all)
+}
+
+/// Ten rows of text from `first` on, with a thumb on rows 3 to 5 if it has a scrollbar, a prompt and a status.
+fn transcript(first: u64, bar: [str]) -> Vec<Row> {
+    let out: Vec<Row> = []
+    for i in 0..10 {
+        out.push(edged("line ${first + i}", if i >= 3 && i < 6 { bar[0] } else { bar[1] }))
+    }
+    out.push(edged("prompt", " "))
+    out.push(edged("status", " "))
+    out
+}
+
+/// A blank stretch, where only the thumb shows the place.
+fn stretch(thumb: u64) -> Vec<Row> {
+    let out: Vec<Row> = []
+    for i in 0..8 { out.push(edged("", if i >= thumb && i < thumb + 3 { "┃" } else { "│" })) }
+    out.push(edged("status", " "))
+    out
+}
+
+test "a screen is the same although a small part of it changes" {
+    let a = page(["line 1", "line 2", "worked for 2s", "prompt"])
+    assert a.similar(page(["line 1", "line 2", "worked for 3s", "prompt"]))
+    assert !a.similar(page(["older", "line 1", "line 2", "prompt"]))
+    assert !a.similar(page(["line 1", "line 2", "worked for 2s"]))
+}
+
+test "a scroll adds only the new rows, below a pinned header too" {
+    let (how, all) = glued(
+        [
+            page(["line 3", "line 4", "line 5", "status"]),
+            page(["line 1", "line 2", "line 3", "line 4"]),
+        ],
+        [],
+    )
+    assert how == ["advanced 2"]
+    assert all == ["line 1", "line 2", "line 3", "line 4", "line 5", "status"]
+    let (how, all) = glued(
+        [
+            page(["pinned", "line 4", "line 5", "line 6", "line 7"]),
+            page(["pinned", "line 2", "line 3", "line 4", "line 5"]),
+        ],
+        [],
+    )
+    assert how == ["advanced 2"]
+    assert all == ["pinned", "line 2", "line 3", "line 4", "line 5", "line 6", "line 7"]
+}
+
+test "text that a pinned header hid comes back with the next page" {
+    let (how, all) = glued(
+        [
+            page(["line 4", "line 5", "line 6", "line 7", "line 8"]),
+            page(["pinned", "line 3", "line 4", "line 5", "line 6"]),
+            page(["pinned", "line 1", "line 2", "line 3", "line 4"]),
+            page(["title", "line 0", "line 1", "line 2", "line 3"]),
+        ],
+        [],
+    )
+    for h in how { assert h.starts_with("advanced") }
+    assert std.text.join(all, ",")
+        == "title,line 0,line 1,line 2,line 3,line 4,line 5,line 6,line 7,line 8"
+}
+
+test "rows that repeat are neither lost nor taken for a distance" {
+    let lines: Vec<str> = []
+    for n in 1..19 { lines.append_cloned(["line $n begins", "same continuation", "same ending"]) }
+    for shift in [3u64, 15] {
+        for from in 0..3 {
+            let below = from + shift
+            let (how, all) = glued(
+                [page(lines[below..below + 36]), page(lines[from..from + 36])],
+                [],
+            )
+            assert how == ["advanced $shift"]
+            assert all == lines[from..below + 36].to_vec()
+        }
+    }
+    let (how, _) = glued(
+        [page(["a", "b", "a", "b", "a", "b"]), page(["b", "a", "b", "a", "b", "a"])],
+        [],
+    )
+    assert how == ["unaligned"]
+    let (how, _) = glued(
+        [page(["U1", "U2", "U3", "c", "d"]), page(["a", "b", "U2", "U3", "U1"])],
+        [],
+    )
+    assert how == ["unaligned"]
+}
+
+test "a scrollbar that appears, moves or is covered hides no text" {
+    let first = transcript(10, [" ", " "])
+    let second = transcript(7, ["┃", "│"])
+    let third = transcript(4, ["│", "█"])
+    assert Page.of(first.clone()).similar(Page.of(transcript(10, ["┃", "│"])))
+    assert !Page.of(first.clone()).similar(Page.of(second.clone()))
+    let (how, _) = glued([Page.of(move first), Page.of(second.clone()), Page.of(move third)], [])
+    assert how == ["advanced 3", "advanced 3"]
+
+    let covered = transcript(10, ["┃", "│"])
+    covered[6] = edged("line 16", " ")
+    assert Page.of(move covered).ids[8] == "line 18"
+
+    let older = transcript(4, ["┃", "│"])
+    for i in 0..3 { second[i] = edged("repeated", "│") }
+    for i in 3..6 { older[i] = edged("repeated", "┃") }
+    let start = Page.of(transcript(10, ["┃", "│"]))
+    let (how, _) = glued([start, Page.of(move second), Page.of(move older)], [])
+    assert how == ["advanced 3", "advanced 3"]
+}
+
+test "a box is no scrollbar, and its corner ends one" {
+    let boxed: Vec<Row> = [edged("one", "│"), edged("two", "│"), edged("three", "│")]
+    assert Page.of(move boxed).ids[0].ends_with("│")
+    let headed: Vec<Row> = [edged("┌──", "┐"), edged("│ Header", "│"), edged("└──", "┘")]
+    headed.append_move(stretch(0))
+    assert !Page.of(move headed).is_down()
+    assert Page.of(stretch(4)).is_down()
+    assert !Page.of(stretch(4)).similar(Page.of(stretch(2)))
+    assert Page.of(stretch(4)).similar(Page.of(stretch(4)))
+}
+
+test "a page that did not move or shows something else adds nothing" {
+    let a = ["line 1", "line 2", "line 3", "line 4", "wheels=3"]
+    let (how, all) = glued([page(a), page(a)], [])
+    assert how == ["unchanged"] && all == a.to_vec()
+    let (how, all) = glued(
+        [page(a), page(["line 1", "line 2", "line 3", "line 4", "wheels=6"])],
+        [],
+    )
+    assert how == ["unchanged"] && all == a.to_vec()
+    let (how, all) = glued([page(a), page(["other a", "other b", "other c", "d", "e"])], [])
+    assert how == ["unaligned"] && all == a.to_vec()
+    let (how, _) = glued(
+        [
+            page(["pinned", "title", "line 1", "line 2", "line 3", "status"]),
+            page(["", "title", "line 1", "line 2", "line 3", "status"]),
+        ],
+        [],
+    )
+    assert how == ["unchanged"]
+}
+
+test "text on both sides of a picture higher than the screen is kept, whatever the step" {
+    let all: Vec<str> = []
+    for n in 1..7 { all.push("line $n") }
+    for _ in 0..10 { all.push("") }
+    for n in 7..13 { all.push("line $n") }
+    let last = all.len() - 8
+    for step in 1..8 {
+        let pages: Vec<Page> = []
+        let top = last
+        loop {
+            let lines = all[top..top + 8].to_vec()
+            lines.append_cloned(["prompt", "status"])
+            pages.push(page(lines))
+            if top == 0 { break }
+            top -= std.num.min(step, top)
+        }
+        let (how, got) = glued(pages, [])
+        assert !how.contains("unaligned")
+        got.retain(|l| l.starts_with("line"))
+        assert got.len() == 12 && got[0] == "line 1" && got[11] == "line 12"
+    }
+    let (how, got) = glued(
+        [
+            page(["pinned", "", "", "", "", "status"]),
+            page(["line 1", "line 2", "", "", "", "status"]),
+        ],
+        ["line 9"],
+    )
+    assert how == ["beyond"] && got == ["line 1", "line 2", "status", "line 9"]
+}
+
+/// A full-screen program with a clock of its own.
+struct App {
+    text: Vec<str>,
+    /// How far it is scrolled up.
+    up: u64,
+    /// Between a wheel step and its redraw.
+    slow: u64,
+    /// It redraws a clock this often.
+    blink: Option<u64>,
+    /// The clock stands still until then.
+    still: u64,
+    /// It ignores the wheel.
+    fixed: bool,
+    /// It does not come back to where it was: each step down writes a line.
+    forgets: bool,
+    /// Steps not drawn yet: when each one shows, and how far it moves.
+    steps: Vec<(u64, bool)>,
+    sent: u64,
+}
+
+const HEIGHT: u64 = 8
+
+fn App.new(lines: u64) -> App {
+    let text: Vec<str> = []
+    for n in 1..lines + 1 { text.push("line $n") }
+    App {
+        text,
+        up: 0,
+        slow: 2 * MS,
+        blink: .None,
+        still: 0,
+        fixed: false,
+        forgets: false,
+        steps: [],
+        sent: 0,
+    }
+}
+
+fn App.page(a: App, now: u64) -> Page {
+    let last = a.text.len() - std.num.min(HEIGHT, a.text.len())
+    let from = last - std.num.min(a.up, last)
+    let lines: Vec<str> = []
+    for i in from..from + HEIGHT {
+        lines.push(if i < a.text.len() { a.text[i].clone() } else { "" })
+    }
+    lines.push(if a.blink is .Some(every) { "clock ${now / every}" } else { "status" })
+    page(lines)
+}
+
+/// Runs a read to its end, or calls it off at `stop`. Returns what it got and how long it took in ms.
+fn run(mut a: App, lines: u64, stop: Option<u64>) -> (Option<Capture>, u64) {
+    let now: u64 = MS
+    let r = Reader.new(lines, now, 0)
+    let highest = a.text.len() - std.num.min(HEIGHT, a.text.len())
+    while now < 60000 * MS {
+        now += MS
+        if stop is .Some(at) && now >= at { r.call_off() }
+        let printed = if a.blink is .Some(every) { now > a.still && now % every == 0 } else {
+            false
+        }
+        while a.steps.len() > 0 && a.steps[0].0 <= now {
+            let .Some((_, up)) = a.steps.try_remove(0) else { break }
+            if a.fixed { continue }
+            if a.forgets && !up && a.up > 0 { a.text.push("more ${a.text.len()}") }
+            let was = a.up
+            a.up = if up { std.num.min(a.up + 1, highest) } else { a.up - std.num.min(a.up, 1) }
+            printed = printed || a.up != was
+        }
+        if printed { r.heard(now) }
+        if r.due(false) > now { continue }
+        match r.look(now, a.page(now)) {
+            .Wait => {},
+            .Wheel { up, notches } => {
+                a.sent += notches
+                for _ in 0..notches { a.steps.push((now + a.slow, up)) }
+            },
+            .Done(c) => { return (move c, now / MS) },
+        }
+    }
+    (.None, now / MS)
+}
+
+test "a whole read gets every line once and puts the program back" {
+    let a = App.new(50)
+    let (got, took) = run(mut a, 200, .None)
+    let .Some(c) = got else {
+        assert false
+        return
+    }
+    let answer = c.answer(200)
+    let want = a.text.clone()
+    want.push("status")
+    assert answer.complete && answer.why is .None && answer.text == std.text.join(want, "\n")
+    assert a.up == 0 && took < 3500
+    assert c.covers(5) && c.answer(5).text.starts_with("line 38\n") && c.answer(5).complete
+}
+
+test "a short read stops early, and says nothing about more lines" {
+    let a = App.new(50)
+    let (got, _) = run(mut a, 1, .None)
+    let .Some(c) = got else {
+        assert false
+        return
+    }
+    assert c.answer(1).complete && !c.covers(40) && !c.answer(40).complete && a.up == 0
+}
+
+test "a slow program is read whole too, and one too slow is not called complete" {
+    let a = App.new(30)
+    a.slow = 60 * MS
+    let (got, _) = run(mut a, 200, .None)
+    let .Some(c) = got else {
+        assert false
+        return
+    }
+    assert c.answer(200).complete && a.up == 0
+    let slow = App.new(300)
+    slow.slow = 330 * MS
+    let (got, _) = run(mut slow, 1000, .None)
+    let .Some(c) = got else {
+        assert false
+        return
+    }
+    let answer = c.answer(1000)
+    assert !answer.complete && answer.why == .Some("timeout") && slow.up == 0
+    assert answer.text.contains("line 250\n") && !answer.text.contains("line 1\n")
+}
+
+test "a read called off at any moment puts the program back" {
+    for at in 1..120 {
+        let a = App.new(50)
+        a.slow = 25 * MS
+        let (got, took) = run(mut a, 200, .Some(at * 20 * MS))
+        for (_, up) in a.steps { a.up = if up { a.up + 1 } else { a.up - std.num.min(a.up, 1) } }
+        assert a.up == 0
+        if at < 40 { assert got is .None && took < at * 20 + 1500 }
+    }
+}
+
+test "a view that a person scrolled up stays where it is" {
+    for up in [1u64, 6, 20] {
+        let a = App.new(50)
+        a.up = up
+        let (got, took) = run(mut a, 200, .None)
+        assert got is .None && a.up == up && took < 2500
+    }
+}
+
+test "a program that nothing moves is not called complete" {
+    let a = App.new(50)
+    a.fixed = true
+    let (got, _) = run(mut a, 200, .None)
+    let .Some(c) = got else {
+        assert false
+        return
+    }
+    assert !c.answer(200).complete && c.answer(200).why == .Some("unmoved")
+    let few = App.new(3)
+    let (got, _) = run(mut few, 200, .None)
+    let .Some(c) = got else {
+        assert false
+        return
+    }
+    assert c.answer(200).why == .Some("unmoved")
+}
+
+test "a clock on the screen does not stop a read, but endless output does" {
+    let a = App.new(50)
+    a.blink = .Some(1500 * MS)
+    let (got, _) = run(mut a, 200, .None)
+    let .Some(c) = got else {
+        assert false
+        return
+    }
+    assert c.answer(200).complete && a.up == 0
+    let busy = App.new(50)
+    busy.blink = .Some(5 * MS)
+    let (got, took) = run(mut busy, 200, .None)
+    assert got is .None && busy.sent == 0 && took < 2100
+}
+
+test "a program that prints all the time is read soon, and whole if it pauses between its lines" {
+    for every in [5u64, 9, 20, 100, 300, 700] {
+        let a = App.new(200)
+        a.blink = .Some(every * MS)
+        a.still = 30 * MS
+        let (got, took) = run(mut a, 1000, .None)
+        let .Some(c) = got else {
+            assert false
+            return
+        }
+        assert c.answer(1000).complete == (every > 10) && a.up == 0 && took < 9000
+        assert c.answer(1000).text.contains("line 190\n")
+    }
+}
+
+test "a program that never shows the same place again is not waited for without end" {
+    for (lines, most) in [(50u64, 11000u64), (3000, 35000)] {
+        let a = App.new(lines)
+        a.blink = .Some(300 * MS)
+        a.forgets = true
+        let (got, took) = run(mut a, 10000, .None)
+        assert got is .None && took < most
+    }
+}

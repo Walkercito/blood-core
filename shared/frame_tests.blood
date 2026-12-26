@@ -1,0 +1,44 @@
+namespace bc.frame
+
+test "a frame is found only when every byte has arrived" {
+    let whole = std.bytes.Bytes.new()
+    push(mut whole, 7, 3, b"hello")
+    let rx = std.bytes.Bytes.new()
+    for i in 0..whole.len() {
+        assert next(rx, 0)? is .None
+        rx.push_byte(whole.byte(i))
+    }
+    let .Some(head) = next(rx, 0)? else {
+        assert false
+        return
+    }
+    assert head.channel == 7
+    assert head.kind == 3
+    assert rx.view_range(head.from, head.to) == b"hello"
+}
+
+test "frames follow each other, empty ones too" {
+    let rx = std.bytes.Bytes.new()
+    push(mut rx, 4294967295, 255, b"")
+    push(mut rx, 1, 0, b"x")
+    let .Some(first) = next(rx, 0)? else {
+        assert false
+        return
+    }
+    assert first.channel == 4294967295
+    assert first.from == first.to
+    let .Some(second) = next(rx, first.to)? else {
+        assert false
+        return
+    }
+    assert rx.view_range(second.from, second.to) == b"x"
+}
+
+test "a length over the cap is refused before its payload arrives" {
+    let rx = std.bytes.Bytes.new()
+    rx.push_u32_le(0)
+    rx.push_byte(0)
+    rx.push_u32_le(16777217)
+    let refused = try { next(rx, 0)? is .Some(_) } catch { TooLong { len } => len == 16777217 }
+    assert refused
+}

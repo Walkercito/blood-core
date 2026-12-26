@@ -1,0 +1,318 @@
+namespace bc.child
+
+const DEV_NULL: str = "/dev/null"
+const MFD_CLOEXEC: u32 = 1
+const STDIN: i32 = 0
+const OWN_INPUT: str = "/proc/self/fd/0"
+
+/// How the system names the memory file that a core leaves to the next one.
+pub const NEXT: str = "bc-next"
+const LEFT: str = "/memfd:${NEXT}"
+const EVERY_SIGNAL: u64 = std.u64.MAX
+
+/// This very program, also after an update has replaced its file.
+pub const SELF: str = "/proc/self/exe"
+const STDERR: i32 = 2
+const MAX_WORD: u64 = 256
+
+/// `RLIMIT_NOFILE`, and how many files a holder or a core may want: each terminal takes some.
+const FILES: i32 = 7
+const WANTED_FILES: u64 = 8192
+
+/// `M_MMAP_THRESHOLD`, `M_TRIM_THRESHOLD` and `M_TOP_PAD`: from which size a buffer has pages of its own, how much the
+/// heap may keep unused at its end, and how much more than it needs it asks for.
+const OWN_PAGES: i32 = -3
+const UNUSED: i32 = -1
+const SPARE: i32 = -2
+const LARGE: u64 = 262144
+
+/// What the kernel calls `rlimit`.
+@derive(Copy)
+@repr(C)
+pub struct Limit { soft: u64, hard: u64 }
+
+/// The word that tells a new holder that its first core is already on its standard input.
+pub const LINKED: str = "linked"
+
+pub extern service Linux {
+    fn create(name: std.ffi.CStr, flags: u32) -> i32 fails { std.os.Errno } = "memfd_create"
+    fn prctl(option: i32, ...value: u64) -> i32 fails { std.os.Errno } = "prctl"
+    fn getrlimit(what: i32, mut now: Limit) -> i32 fails { std.os.Errno } = "getrlimit"
+    fn setrlimit(what: i32, wanted: Limit) -> i32 fails { std.os.Errno } = "setrlimit"
+    fn mallopt(what: i32, value: i32) -> i32 = "mallopt"
+    fn chdir(path: std.ffi.CStr) -> i32 fails { std.os.Errno } = "chdir"
+    fn dup2(from: i32, to: i32) -> i32 fails { std.os.Errno } = "dup2"
+    fn renameat2(
+        call: i64,
+        ...from_dir: i64,
+        from: std.ffi.CStr,
+        to_dir: i64,
+        to: std.ffi.CStr,
+        flags: i64,
+    ) -> i64 fails { std.os.Errno } = "syscall"
+}
+
+/// A program with pipes in place of a terminal, behind a `guard` that ends it when this process does not live to do it.
+/// The standard library can start one too, but hides the descriptors that the loop has to watch.
+pub linear struct Child {
+    /// Of the guard.
+    pub pid: i32,
+    pub out: std.os.Fd,
+    pub err: std.os.Fd,
+    /// Readable once the program and its guard have exited.
+    pub exit: std.os.Fd,
+    life: std.os.Fd,
+}
+
+/// Lets this process and all that it starts open more files, as far as the system allows it.
+pub fn raise_files() needs { Linux } {
+    let now = Limit { soft: 0, hard: 0 }
+    Linux.getrlimit(FILES, mut now) catch { std.os.Errno { .. } => { return } }
+    let soft = std.num.max(now.soft, std.num.min(now.hard, WANTED_FILES))
+    if soft == now.soft { return }
+    let _ = Linux.setrlimit(FILES, Limit { soft, hard: now.hard }) catch {
+        std.os.Errno { .. } => 0,
+    }
+}
+
+/// Gives all of a large buffer back when it goes, and takes memory for a new one only where something is written. The
+/// runtime chooses the opposite at the first such buffer, and only then, so that one has to come first.
+pub fn use_own_pages() needs { Linux } {
+    let _ = std.bytes.Bytes.with_capacity(LARGE)
+    let _ = Linux.mallopt(OWN_PAGES, LARGE.to_i32())
+    let _ = Linux.mallopt(UNUSED, LARGE.to_i32())
+}
+
+/// Asks the system for no more memory than is needed: what is left over gets cleared, and so taken, for the next screen,
+/// most of which stays empty.
+pub fn spare_nothing() needs { Linux } {
+    let _ = Linux.mallopt(SPARE, 0)
+}
+
+/// `input` goes into a file in memory, whole: a program that does not read it cannot hold up the core. `leaves` is
+/// `NOTHING` or `DAEMONS`.
+pub fn start(
+    leaves: str,
+    argv: Vec<str>,
+    cwd: str,
+    env: Vec<str>,
+    input: Option<Vec<u8>>,
+) -> Child needs { std.sys.ProcSys, std.os.Libc, bc.pidfd.Sys, Linux, std.sys.Fs, std.sys.Net, std.sys.Unix } fails { std.sys.IoError, std.os.Errno } {
+    let stdin = if input is .Some(bytes) { filled(c"stdin", bytes)? } else {
+        std.sys.Fs.open(DEV_NULL, .Read)?
+    }
+    defer std.sys.Net.close_quiet(move stdin)
+    start_with(leaves, argv, cwd, env, stdin)?
+}
+
+/// Also returns the end of its stdin that this process writes. It does not block; closing it is the end of the input.
+pub fn start_fed(argv: Vec<str>, cwd: str, env: Vec<str>) -> (
+    Child,
+    std.os.Fd,
+) needs { std.sys.ProcSys, std.os.Libc, bc.pidfd.Sys, std.sys.Net, std.sys.Unix } fails { std.sys.IoError, std.os.Errno } {
+    let (stdin, feed) = pipe(.Write)?
+    defer std.sys.Net.close_quiet(move stdin)
+    errdefer std.sys.Net.close_quiet(move feed)
+    let child = start_with(NOTHING, argv, cwd, env, stdin)?
+    (move child, move feed)
+}
+
+priv fn start_with(
+    leaves: str,
+    argv: Vec<str>,
+    cwd: str,
+    env: Vec<str>,
+    stdin: std.os.Fd,
+) -> Child needs { std.sys.ProcSys, std.os.Libc, bc.pidfd.Sys, std.sys.Net, std.sys.Unix } fails { std.sys.IoError, std.os.Errno } {
+    let (out, out_end) = pipe(.Read)?
+    defer std.sys.Net.close_quiet(move out_end)
+    errdefer std.sys.Net.close_quiet(move out)
+    let (err, err_end) = pipe(.Read)?
+    defer std.sys.Net.close_quiet(move err_end)
+    errdefer std.sys.Net.close_quiet(move err)
+    let (life, far) = std.sys.Unix.pair()?
+    defer std.sys.Net.close_quiet(move far)
+    errdefer std.sys.Net.close_quiet(move life)
+    let words: Vec<str> = ["bc", "guard", leaves.clone()]
+    for word in argv { words.push(word.clone()) }
+    let pid = spawn(SELF, words, cwd, env, [raw(stdin), raw(out_end), raw(err_end), raw(far)])?
+    let exit = bc.pidfd.open(pid.to_u32()) catch {
+        e => {
+            end(pid)
+            reap(pid)
+            fail e
+        },
+    }
+    std.sys.Net.set_nonblocking(life, true) ?? ()
+    Child { pid, out, err, exit: std.os.from_raw(exit), life }
+}
+
+/// Has the guard end the program and all that came from it. The exit then comes as for any other end.
+pub fn Child.stop(c: Child) needs { std.sys.Net } { std.sys.Net.shutdown_write(c.life) ?? () }
+
+/// The last word of the guard, once `exit` is readable. If somebody ended the guard itself, this ends its program: at
+/// once, while the number still belongs to it. What has left the group of the program stays.
+pub fn Child.ending(c: Child) -> Ending needs { std.sys.Fs, std.sys.ProcSys } {
+    reap(c.pid)
+    let words = std.bytes.Bytes.with_capacity(MAX_WORD)
+    std.sys.Fs.read_some(c.life, mut words) ?? 0
+    let last = Ending {}
+    for line in std.text.split(std.text.trim_end(words.into_str_lossy()), "\n") {
+        last = std.json.decode<Ending>(line) catch { std.json.Bad { .. } => Ending {} }
+    }
+    let .Some(pid) = last.pid else { return last }
+    end(pid)
+    Ending { status: .Some(std.sys.SIGKILL), stopped: true }
+}
+
+/// Ends the program and everything in its group. Call it before `reap`, which gives the number back.
+pub fn end(pid: i32) needs { std.sys.ProcSys } {
+    let _ = std.sys.ProcSys.kill(-pid, std.sys.SIGKILL)
+}
+
+/// Only for a program that has exited or was ended: it waits.
+pub fn reap(pid: i32) -> std.sys.Exit needs { std.sys.ProcSys } {
+    let status = std.sys.SpawnStatus { value: 0 }
+    std.sys.ProcSys.wait(pid, mut status, 0) catch { std.os.Errno { .. } => 0 }
+    std.sys.wait_exit(status.value)
+}
+
+/// Without a wait: whether the system has forgotten a program that has ended.
+pub fn reaped(pid: i32) -> bool needs { std.sys.ProcSys } {
+    let status = std.sys.SpawnStatus { value: 0 }
+    let who = std.sys.ProcSys.wait(pid, mut status, WNOHANG) catch { std.os.Errno { .. } => pid }
+    who != 0
+}
+
+pub fn Child.close(move c: Child) needs { std.sys.Net } {
+    let Child { out, err, exit, life, .. } = move c
+    std.sys.Net.close_quiet(move life)
+    std.sys.Net.close_quiet(move out)
+    std.sys.Net.close_quiet(move err)
+    std.sys.Net.close_quiet(move exit)
+}
+
+priv fn raw(fd: std.os.Fd) -> i32 { fd.borrow().raw_fd() }
+
+/// Written at a position, so the program reads it from the start.
+priv fn filled(
+    name: std.ffi.CStr,
+    bytes: Vec<u8>,
+) -> std.os.Fd needs { Linux, std.sys.Fs, std.sys.Net } fails { std.sys.IoError, std.os.Errno } {
+    let fd = std.os.from_raw(Linux.create(name, MFD_CLOEXEC)?)
+    errdefer std.sys.Net.close_quiet(move fd)
+    let at: u64 = 0
+    while at < bytes.len() { at += std.sys.Fs.write_at(fd, at, bytes.view_range(at, bytes.len()))? }
+    fd
+}
+
+/// Makes `text` the standard input of this process, for the next program that inherits it. It is in memory only: no
+/// file has it.
+pub fn leave_text(
+    text: str,
+) needs { Linux, std.sys.Fs, std.sys.Net } fails { std.sys.IoError, std.os.Errno } {
+    let fd = filled(c"bc-next", std.bytes.of_str(text))?
+    defer std.sys.Net.close_quiet(move fd)
+    let _ = Linux.dup2(raw(fd), STDIN)?
+}
+
+/// Takes what `leave_text` left for this process, and empties it. Any other standard input stays as it is.
+pub fn left_text() -> Option<str> needs { std.sys.Fs, std.sys.Net } {
+    try {
+        let from = std.sys.Fs.read_link(OWN_INPUT)?
+        if !from.starts_with(LEFT) && !bc.service.left(from) { return .None }
+        let text = std.sys.Fs.read_text(OWN_INPUT)?
+        std.sys.Net.close_quiet(std.sys.Fs.open(OWN_INPUT, .Truncate)?)
+        .Some(text)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+}
+
+/// The end of a pipe that this process keeps, which must not block.
+@derive(Copy, Eq)
+priv enum Mine { Read, Write }
+
+/// The end to read, then the end to write.
+priv fn pipe(mine: Mine) -> (
+    std.os.Fd,
+    std.os.Fd,
+) needs { std.sys.ProcSys, std.os.Libc } fails { std.os.Errno } {
+    let ends = std.sys.PipePair { read: -1, write: -1 }
+    std.sys.ProcSys.pipe2(mut ends, std.os.O_CLOEXEC)?
+    std.os.fcntl_nonblocking(if mine == .Read { ends.read } else { ends.write }, true) ?? ()
+    (std.os.from_raw(ends.read), std.os.from_raw(ends.write))
+}
+
+/// The core ignores a broken pipe, and what its starter ignored, as `nohup` does. A program that inherits this would
+/// write to a closed pipe without end, and a shell could not trap the signal that asks it to close.
+priv fn spawn(
+    path: str,
+    argv: Vec<str>,
+    cwd: str,
+    env: Vec<str>,
+    stdio: [i32],
+) -> i32 needs { std.sys.ProcSys } fails { std.os.Errno } {
+    let actions = std.sys.SpawnActions { words: [0; 12] }
+    worked(std.sys.ProcSys.actions_init(mut actions))?
+    defer std.sys.ProcSys.actions_destroy(mut actions)
+    for i in 0..stdio.len() {
+        worked(std.sys.ProcSys.actions_dup(mut actions, stdio[i], i.to_i32()))?
+    }
+    worked(std.sys.actions_dir(mut actions, cwd))?
+    let attrs = std.sys.SpawnAttrs { words: [0; 48] }
+    worked(std.sys.ProcSys.attrs_init(mut attrs))?
+    defer std.sys.ProcSys.attrs_destroy(mut attrs)
+    let none = std.sys.SigSet { words: [0; 16] }
+    let all = std.sys.SigSet { words: [0; 16] }
+    all.words[0] = EVERY_SIGNAL
+    worked(std.sys.ProcSys.attrs_sigmask(mut attrs, mut none))?
+    worked(std.sys.ProcSys.attrs_sigdefault(mut attrs, mut all))?
+    worked(
+        std.sys.ProcSys.attrs_flags(
+            mut attrs,
+            std.sys.SPAWN_SETSID | std.sys.SPAWN_SETSIGDEF | std.sys.SPAWN_SETSIGMASK,
+        ),
+    )?
+    let pid = std.sys.SpawnPid { value: 0 }
+    worked(std.sys.ProcSys.spawn_attrs(mut pid, path, .Some(actions), .Some(attrs), argv, env)?)?
+    pid.value
+}
+
+/// These calls return the error instead of setting `errno`.
+priv fn worked(code: i32) fails { std.os.Errno } { if code != 0 { fail std.os.Errno { code } } }
+
+/// Starts this program with `args`, to do for a core what may hang: with one end of a socket pair as stdin, only `env`
+/// as its environment, and `locks` as the only other things it holds. Returns its pid and the other end.
+pub fn writer(name: str, args: [str], env: Vec<str>, locks: [i32]) -> (
+    i32,
+    std.os.Fd,
+) needs { std.sys.ProcSys, std.sys.Net, std.sys.Unix } fails { std.os.Errno, std.sys.IoError } {
+    let (io, far) = std.sys.Unix.pair()?
+    defer std.sys.Net.close_quiet(move far)
+    errdefer std.sys.Net.close_quiet(move io)
+    let words: Vec<str> = [name.clone()]
+    for one in args { words.push(one.clone()) }
+    let stdio = [raw(far), STDERR, STDERR].to_vec()
+    for fd in locks { stdio.push(fd) }
+    (spawn(SELF, words, "/", env, stdio)?, move io)
+}
+
+/// Starts `argv` with one end of a socket pair as stdin and stdout, for whoever speaks with it as with a peer.
+/// Returns its pid, the other end and its stderr. The end of the program is the end of the pair, so it needs no pidfd.
+pub fn tie(argv: Vec<str>, cwd: str, env: Vec<str>) -> (
+    i32,
+    std.os.Fd,
+    std.os.Fd,
+) needs { std.sys.ProcSys, std.os.Libc, std.sys.Net, std.sys.Unix } fails { std.sys.IoError, std.os.Errno } {
+    let (io, far) = std.sys.Unix.pair()?
+    defer std.sys.Net.close_quiet(move far)
+    errdefer std.sys.Net.close_quiet(move io)
+    let (err, err_end) = pipe(.Read)?
+    defer std.sys.Net.close_quiet(move err_end)
+    errdefer std.sys.Net.close_quiet(move err)
+    let pid = spawn(argv[0], argv, cwd, env, [raw(far), raw(far), raw(err_end)])?
+    std.sys.Net.set_nonblocking(err, true) ?? ()
+    (pid, move io, move err)
+}

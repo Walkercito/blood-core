@@ -1,0 +1,200 @@
+/// What this core decides for the space, for itself or for another that asks.
+namespace bc.net
+
+/// Writes an entry of this core. It is on the disk when this returns, and `step` sends it on.
+pub fn Node.act(
+    mut n: Node,
+    act: bc.space.Act,
+    now: u64,
+) needs { std.sys.Fs, bc.native.Quic } fails { bc.space.Refusal } {
+    n.ready()?
+    n.can_save()?
+    n.logs[0].log[0].write(n.seed, act)?
+    n.logs[0].stale = true
+    n.logs[0].unsaved = true
+    n.pass_on(0, n.logs[0].log[0].len() - 1, .None, now)
+    n.review(now)
+    n.save_log(0) catch {
+        e => {
+            n.trouble = .Some("$e")
+            n.save_soon(now + SAVE_AGAIN)
+            fail disk(e)
+        },
+    }
+}
+
+/// Order: the invite is spent on the disk, then the member is written, then the answer goes out. After a crash in
+/// between only the same key can go on.
+fn Node.let_in(
+    mut n: Node,
+    i: u64,
+    secret: [u8; 16],
+    name: str,
+    now: u64,
+) needs { std.sys.Fs, bc.native.Quic } fails { bc.space.Refusal } {
+    let key = n.peers[i].key
+    let at = n.invites.find(secret, key, n.clock())?
+    n.refresh()
+    if n.logs[0].member(key) is .Some(_) { return }
+    if !bc.space.is_name(name) {
+        fail bc.space.refuse(
+            "bad_name",
+            "a name has 1 to 32 characters from a-z, 0-9, - and _, and is not t with a number",
+        )
+    }
+    let given = n.invites.all[at]
+    let act: bc.space.Act = .Add {
+        key,
+        name: name.clone(),
+        rights: given.rights,
+        until: given.until,
+    }
+    n.logs[0].log[0].allows(n.me, act)?
+    n.can_save()?
+    n.invites.take(at, key)
+    n.store.keep_invites(n.invites) catch { e => fail disk(e) }
+    n.act(act, now)?
+    n.news.push(.Joined { name: name.clone(), key })
+}
+
+/// While the files cannot be written, nothing new is decided here: it would be lost with the next crash.
+fn Node.can_save(n: Node) fails { bc.space.Refusal } {
+    if n.trouble is .Some(why) {
+        fail bc.space.refuse("disk", "cannot write the files of the space: $why")
+    }
+}
+
+fn Node.ready(n: Node) fails { bc.space.Refusal } {
+    if n.logs[0].log.is_empty() {
+        fail bc.space.refuse(
+            "not_ready",
+            "this core has not joined the space yet; wait for the join to end",
+        )
+    }
+}
+
+/// A member that wants to leave: an admin writes it down, so its key is of no use afterwards.
+fn Node.release(mut n: Node, i: u64, now: u64) needs { std.sys.Fs, bc.native.Quic } {
+    if n.peers[i].space != n.logs[0].id { return }
+    let key = n.peers[i].key
+    n.act(.Revoke { key }, now) catch {
+        bc.space.Refusal { code, .. } => if !n.peers[i].gone { n.end(i, CODE_REFUSED, code, now) },
+    }
+}
+
+/// An invite for one core: `rights` and `until` are what it gets. The text is a secret until it is used.
+pub fn Node.invite(
+    mut n: Node,
+    rights: bc.space.Rights,
+    until: u64,
+) -> str needs { std.sys.Fs, bc.native.Quic } fails { bc.space.Refusal } {
+    let card = n.card()?
+    let .Some(own) = n.logs[0].member(n.me) else {
+        fail bc.space.refuse("not_member", "this core is not a member of the space")
+    }
+    if !own.admin {
+        fail bc.space.refuse("not_admin", "only an admin of the space can invite; ask one of them")
+    }
+    n.can_save()?
+    card.secret = .Some(n.invites.make(rights, until, n.clock())?)
+    n.store.keep_invites(n.invites) catch {
+        e => {
+            let _ = n.invites.all.pop() ?? n.invites.all[0]
+            fail disk(e)
+        },
+    }
+    let made = n.invites.all[n.invites.all.len() - 1]
+    for i in 0..n.peers.len() {
+        if n.peers[i].relay && n.peers[i].stage == .Up && !n.peers[i].gone { n.name_door(i, made) }
+    }
+    card.text()
+}
+
+pub fn Node.cancel(mut n: Node, id: str) needs { std.sys.Fs } fails { bc.space.Refusal } {
+    n.invites.cancel(id)?
+    n.store.keep_invites(n.invites) catch { e => fail disk(e) }
+}
+
+/// Where this space is, for an admin of another space who wants to link the two. It holds no secret.
+pub fn Node.card(n: Node) -> bc.space.Card needs { bc.native.Quic } fails { bc.space.Refusal } {
+    n.ready()?
+    let places = n.places()
+    let relays = if n.logs[0].state is .Some(home) { home.relays.clone() } else { [] }
+    if places.is_empty() && relays.is_empty() {
+        fail bc.space.refuse(
+            "no_address",
+            "this core has no address that another machine can reach; connect it to a network or add a relay",
+        )
+    }
+    bc.space.Card {
+        space: n.logs[0].id,
+        key: n.me,
+        mark: n.logs[0].log[0].mark(),
+        secret: .None,
+        places,
+        relays,
+    }
+}
+
+/// Gives the members of another space rights in this one: `gets` at most, here and on every member. `text` is the card
+/// of that space. Nothing passes until an admin there links this space as well; the card is kept until then. Again with
+/// other rights, it changes them.
+pub fn Node.link_with(
+    mut n: Node,
+    text: str,
+    gets: bc.space.Level,
+    now: u64,
+) needs { std.sys.Fs, bc.native.Quic } fails { bc.space.Refusal } {
+    let card = bc.space.read_card(text)?
+    if card.secret is .Some(_) {
+        fail bc.space.refuse(
+            "not_a_space_card",
+            "this is an invite, which joins a space; to link two spaces ask for the card of the other one (bc space link)",
+        )
+    }
+    n.ready()?
+    let act: bc.space.Act = .Link { space: card.space, gets, mark: card.mark.clone() }
+    n.logs[0].log[0].allows(n.me, act)?
+    n.doors.retain(|c| c.space != card.space)
+    n.doors.push(card.clone())
+    let lines: Vec<str> = []
+    for c in n.doors { lines.push(c.text()) }
+    bc.session.replace_private(
+        n.store.path(DOORS),
+        std.bytes.of_str(std.text.join(lines, "\n")),
+        .Some(.Stable),
+    ) catch { e => fail disk(e) }
+    n.act(act, now)?
+    n.seek(card.key, card.space, true, false, now)
+}
+
+/// An admin writes its own removal. Any other member asks a connected admin for it, and `News.Out` tells when it is done.
+pub fn Node.leave(
+    mut n: Node,
+    now: u64,
+) needs { std.sys.Fs, bc.native.Quic } fails { bc.space.Refusal } {
+    n.ready()?
+    let .Some(home) = n.logs[0].state.clone() else { return }
+    let .Some(own) = home.member(n.me) else { return }
+    for i in 0..n.peers.len() {
+        if n.peers[i].gone || n.peers[i].stage != .Up || n.peers[i].space != home.id { continue }
+        if own.admin {
+            n.act(.Revoke { key: n.me }, now)?
+            return
+        }
+        if !(home.member(n.peers[i].key) is .Some(m) && m.admin) { continue }
+        n.leaving = true
+        push_frame(mut n.peers[i].outbox, .Leave)
+        return
+    }
+    if own.admin {
+        fail bc.space.refuse(
+            "nobody_here",
+            "no other member is connected, so nobody would know that this core left; try again later",
+        )
+    }
+    fail bc.space.refuse(
+        "no_admin_here",
+        "no admin of the space is connected; try again later, or ask an admin to revoke this member",
+    )
+}
