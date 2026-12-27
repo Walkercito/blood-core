@@ -86,14 +86,19 @@ fn Site.close(
     bc.holder.Holder.close(move hold)
 }
 
-/// An address of their own, because other tests take the free ports of the usual one in the meantime.
+/// An address of their own, because other tests take the free ports of the usual one in the meantime. A Mac has only the
+/// addresses that `ci.yml` gave it.
 priv fn found_and_join(
     one: str,
     two: str,
     has: bc.space.Rights,
 ) needs { std.sys.Host, bc.native.Quic } fails { std.sys.IoError, bc.space.Refusal, Late } {
     let dice = bc.key.random32()
-    let ip = std.sys.format_ipv4([127, dice[0], dice[1], 1 + dice[2] % 250])
+    let ip = std.sys.format_ipv4(
+        if std.os.target() is .MacOs { [127, 0, 3, 1 + dice[2] % 9] } else {
+            [127, dice[0], dice[1], 1 + dice[2] % 250]
+        },
+    )
     let at = std.sys.SocketAddr.parse("${ip}:0") ?? std.sys.SocketAddr.localhost(0)
     let start = std.sys.Clock.now()
     let secret = bc.key.Seed.new()

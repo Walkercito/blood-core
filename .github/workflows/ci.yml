@@ -60,7 +60,7 @@ jobs:
           [ "$up" -gt 125 ] || sleep $((125 - up))
       - name: Give the Mac the loopback addresses of the strangers in the tests, which Linux has by itself
         if: matrix.system == 'macos'
-        run: for end in 0.{2..21} 1.{1..10} 2.1; do sudo ifconfig lo0 alias "127.0.$end"; done
+        run: for end in 0.{2..21} 1.{1..10} 2.1 3.{1..9}; do sudo ifconfig lo0 alias "127.0.$end"; done
       - run: scripts/check.sh test
 
   build:
@@ -105,6 +105,8 @@ jobs:
   scenarios:
     name: scenarios (${{ matrix.system }}-${{ matrix.arch }})
     needs: build
+    # A system whose build found no runner does not keep the others from their scenarios.
+    if: ${{ !cancelled() }}
     strategy:
       fail-fast: false
       matrix:

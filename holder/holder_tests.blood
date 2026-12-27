@@ -1,5 +1,8 @@
 namespace bc.holder
 
+/// Short, because a socket of macOS holds only 8 KiB, and the holder and its core take turns here.
+const TURN_NS: u64 = 1000000
+
 priv struct Seen { kind: u8, id: u32, payload: Vec<u8> }
 
 priv fn until(mut h: Holder, mut core: bc.conn.Conn, id: u32, kind: u8) -> Vec<
@@ -9,7 +12,7 @@ priv fn until(mut h: Holder, mut core: bc.conn.Conn, id: u32, kind: u8) -> Vec<
     let deadline = std.sys.Clock.now() + 5000000000
     while std.sys.Clock.now() < deadline {
         core.flush()
-        h.step(.Some(20000000))?
+        h.step(.Some(TURN_NS))?
         core.fill()
         while bc.frame.next(core.rx, 0)? is .Some(head) {
             let done = head.kind == kind && head.channel == id
@@ -220,6 +223,7 @@ test "a program has its input in the step that hears it" {
     }
 }
 
+/// macOS closes the terminal for all when its first program ends, so there is nothing to wait for.
 test "a program that outlives the first one of its terminal adds nothing after the exit" {
     provide {
         bc.native.Quic,
@@ -248,8 +252,8 @@ test "a program that outlives the first one of its terminal adds nothing after t
         )
         let began = std.sys.Clock.now()
         assert text(until(mut h, mut core, 1, EXITED)?, OUTPUT) == "BEFORE"
-        assert std.sys.Clock.now() - began >= EXIT_DRAIN_NS
-        assert rest(mut h, mut core, 600000000)?.is_empty()
+        assert std.os.target() is .MacOs || std.sys.Clock.now() - began >= EXIT_DRAIN_NS
+        assert rest(mut h, mut core, 1000000000)?.is_empty()
         assert std.sys.Fs.exists(tried)?
 
         let next = bc.conn.Conn.new(std.sys.Unix.connect(path)?)
