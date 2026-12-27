@@ -16,6 +16,8 @@ Package {
             "tcgetpgrp",
             "getsid",
             "getpid",
+            "geteuid",
+            "umask",
             "kill",
             "renamex_np",
             "kqueue",

@@ -7,6 +7,8 @@ LIBC = ctypes.CDLL(None, use_errno=True)
 CTL_KERN, KERN_PROCARGS2 = 1, 49
 PROC_PIDLISTFDS, PROC_PIDTBSDINFO, PROC_PIDTASKINFO, PROC_PIDVNODEPATHINFO = 1, 3, 4, 9
 PROC_PIDFDVNODEPATHINFO = 2
+PROC_PIDCOALITIONINFO = 20
+CS_DARWIN_USER_TEMP_DIR = 65537
 RUSAGE_INFO_V4 = 4
 FOOTPRINT, PEAK = 7, 28
 KINDS = {1: "file:", 2: "socket:", 5: "kqueue:", 6: "pipe:"}
@@ -91,6 +93,14 @@ def program(pid):
 
 def folder(pid):
     return info(pid, PROC_PIDVNODEPATHINFO, 2352)[152:1176].split(b"\0")[0].decode()
+
+
+def coalition(pid):
+    return struct.unpack_from("Q", info(pid, PROC_PIDCOALITIONINFO, 40))[0]
+
+
+def own_temp():
+    return os.confstr(CS_DARWIN_USER_TEMP_DIR)
 
 
 def cpu_s(pid):

@@ -1,12 +1,16 @@
 """The core and the holder as services of a systemd. A false `systemd-run` starts them, and keeps the real one out."""
 import json
 import os
+import subprocess
 import sys
 
 from e2e_config import config, log
 from e2e_logout import systemd
 from e2e_restart import variables
-from harness import proc, until
+from harness import MAC, linux_only, proc, until
+
+if MAC:
+    import mac
 
 RUN = f"""#!{sys.executable}
 import json, os, re, shutil, subprocess, sys
@@ -155,8 +159,22 @@ def nobody_gets_a_service_unasked(bc):
     assert not units(root) and not folders(bc)
 
 
+def a_core_is_apart_from_the_app_that_asked(bc):
+    """macOS ends an app with its coalition, which only a job of launchd leaves."""
+    line = f"umask 027; ulimit -n 300; exec {bc.bin} server start"
+    subprocess.run(["sh", "-c", line], env=bc.env, check=True, capture_output=True, timeout=20)
+    assert bc("exec", "--", "sh", "-c", "umask; ulimit -n") == "0027\n300\n", "a program has the bounds of the one who asked"
+    if MAC:
+        assert "launchd" not in log(bc), log(bc)
+        assert mac.coalition(bc.core()) != mac.coalition(os.getpid())
+        assert mac.coalition(bc.holder()) != mac.coalition(os.getpid())
+        assert not [name for name in os.listdir(mac.own_temp()) if name.startswith("bc-start-")]
+
+
 SCENARIOS = [
+    a_core_is_apart_from_the_app_that_asked, *map(linux_only("it has no systemd"), (
     a_service_listens_where_it_was_told,
     a_core_can_be_a_service, a_service_hands_over_to_a_service, without_systemd_it_starts_anyway,
     a_service_that_ends_at_once_is_said, nobody_gets_a_service_unasked,
+    )),
 ]

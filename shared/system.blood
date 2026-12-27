@@ -24,8 +24,11 @@ pub extern service Sys {
     fn prctl(option: i32, ...value: u64) -> i32 fails { std.os.Errno } = "prctl"
     @target(os = "linux")
     fn mallopt(what: i32, value: i32) -> i32 = "mallopt"
+    fn geteuid() -> u32 = "geteuid"
     @target(os = "macos")
     fn getpid() -> i32 = "getpid"
+    @target(os = "macos")
+    fn umask(mask: u16) -> u16 = "umask"
     fn probe(pid: i32, signal: i32) -> i32 fails { std.os.Errno } = "kill"
     @target(os = "macos")
     fn getsid(pid: i32) -> i32 fails { std.os.Errno } = "getsid"
@@ -90,7 +93,7 @@ pub extern service Sys {
 }
 
 /// What the kernel calls `rlimit`.
-@derive(Copy)
+@derive(Copy, std.Json)
 @repr(C)
 pub struct Limit { soft: u64, hard: u64 }
 
@@ -386,6 +389,42 @@ pub fn language() -> Option<str> needs { Sys } {
         return .Some(if known == "" { "en_US.UTF-8" } else { known })
     }
     .None
+}
+
+/// What a program inherits besides its environment: one limit for each number of the system, and the mask of new files.
+@derive(std.Json)
+pub struct Bounds { limits: Vec<Limit>, mask: u32 }
+
+/// The number of limits that macOS has.
+const LIMITS: i32 = 9
+const NOTHING: u16 = 63
+const MODES: u32 = 511
+
+pub fn bounds() -> Bounds needs { Sys } {
+    let out = Bounds { limits: [], mask: 0 }
+    if std.os.target() is .MacOs {
+        for i in 0..LIMITS {
+            let now = Limit { soft: 0, hard: 0 }
+            Sys.getrlimit(i, mut now) catch { std.os.Errno { .. } => { break } }
+            out.limits.push(now)
+        }
+        let mask = Sys.umask(NOTHING)
+        let _ = Sys.umask(mask)
+        out.mask = mask.to_u32()
+    }
+    out
+}
+
+/// Takes `b` for this process. A limit that the system does not allow stays as it is.
+pub fn Bounds.take(b: Bounds) needs { Sys } {
+    if std.os.target() is .MacOs {
+        let i = 0
+        for wanted in b.limits {
+            let _ = Sys.setrlimit(i, wanted) catch { std.os.Errno { .. } => 0 }
+            i += 1
+        }
+        let _ = Sys.umask((b.mask & MODES).to_u16())
+    }
 }
 
 /// Where programs are, before any startup file says more.

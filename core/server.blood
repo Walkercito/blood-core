@@ -334,7 +334,11 @@ priv fn reach(
             0
         },
     }
-    let found = if served(s, args, env, .None) is .Some(folder) { answer_of(path, folder) } else {
+    let found = if served(s, args, env, .None) is .Some(folder) {
+        answer_of(path, folder)
+    } else if path == s.core && bc.launchd.begin(program()?, args, s.log, env) {
+        knock_for(path, TRIES)
+    } else {
         let child = launch(args, s.log, env, .Null)?
         let found = awaited(path, mut child)
         if found is .Some(fd) && !is_from(fd, std.sys.IoChild.pid(child)) {
@@ -371,6 +375,16 @@ priv fn served(
     }
     let me = program() catch { std.sys.IoError { .. } => { return .None } }
     bc.service.begin(manager, me, args, s.log, env, input)
+}
+
+/// Starts what the order in `folder` says. This process is a job of launchd and ends then.
+pub fn launched(
+    folder: str,
+) needs { std.sys.Process, std.sys.Fs, std.os.Libc, std.sys.Env, bc.system.Sys } fails { std.sys.IoError, std.json.Bad } {
+    let order = bc.launchd.order(folder)?
+    order.bounds.take()
+    let _ = leave(launch(order.args, order.log, order.env, .Null)?)
+    bc.launchd.done(folder)?
 }
 
 /// Starts this program apart from the one that asks. A log that cannot be written does not stop it.

@@ -166,7 +166,7 @@ goes on with the defaults:
   headless = \"200x120\"       the size of a terminal that nobody has shown
   history_mb = 5             output kept above each screen, about 3000 lines
   socket = \"/a/core.sock\"   where the core listens, unless BC_SOCKET says it
-  service = true             start as services of your systemd, to save before a shutdown
+  service = true             start as services of your systemd, to save before a shutdown (Linux)
   restore_screen = true      show the last screen above the new shell of a kept one
 ~/.config/blood-core/templates/<name>.md is a template:
   ---
