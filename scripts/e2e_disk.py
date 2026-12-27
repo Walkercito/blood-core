@@ -12,18 +12,21 @@ import time
 
 from e2e_config import config, log
 from e2e_runs import steps
-from harness import alive, BC, memory_mb, proc, until
+from guard import MAC, everything, folder as folder_of, opened, proc
+from harness import alive, BC, memory_mb, until
+
+MAC_OFD_SETLK = 90  # its fcntl.h has it, and Python does not
 
 
 def writers(bc):
     """It has no environment that tells its session: its state folder does."""
     found = []
-    for pid in filter(str.isdigit, os.listdir("/proc")):
+    for pid in everything():
         if proc(pid, "cmdline") != "bc\0write\0":
             continue
         with contextlib.suppress(OSError):
-            if any(os.readlink(f"/proc/{pid}/fd/{fd}").startswith(bc.state) for fd in os.listdir(f"/proc/{pid}/fd")):
-                found.append(int(pid))
+            if any(one.startswith(os.path.realpath(bc.state)) for one in opened(pid).values()):
+                found.append(pid)
     return found
 
 
@@ -46,7 +49,7 @@ def the_writer_comes_with_the_first_save(bc):
     c.ok("terminal.run", argv=["cat"], name="one")
     [first] = writers(bc)
     assert proc(first, "environ") == "", proc(first, "environ")
-    held = {fd: os.readlink(f"/proc/{first}/fd/{fd}") for fd in os.listdir(f"/proc/{first}/fd")}
+    held = opened(first)
     assert held.pop("0").startswith("socket:"), held
     assert held.pop("1") == held.pop("2") == f"{bc.state}/core.log", held
     locks = sorted(v for v in held.values() if not v.startswith("anon_inode:"))
@@ -123,6 +126,8 @@ def the_last_save_outlives_its_writer(bc):
         files = [os.path.join(at, name) for at, _, names in os.walk(bc.state) for name in names if name != "core.log"]
         assert any(f"got-{word}-last" in open(file, errors="replace").read() for file in files), (word, log(bc))
         assert "save" not in log(bc), log(bc)
+    if MAC:
+        return "that a core which cannot save says so, because nobody sets the limits of another process there"
     bc("get", "one")
     [writer] = writers(bc) or [0]
     core = bc.core()
@@ -240,13 +245,16 @@ def a_cut_record_is_set_aside(bc):
 def no_file_changes(bc):
     """Every write and edit of a file hangs until the end of the block, as on a network disk that is gone."""
     with open(f"{bc.run}/core.lock", "r+b") as f:
-        everything = struct.pack("hhqqi4x", fcntl.F_WRLCK, os.SEEK_SET, 0, 0, 0)
-        fcntl.fcntl(f, fcntl.F_OFD_SETLK, everything)
+        if MAC:
+            command, everything = MAC_OFD_SETLK, struct.pack("qqihh", 0, 0, 0, fcntl.F_WRLCK, os.SEEK_SET)
+        else:
+            command, everything = fcntl.F_OFD_SETLK, struct.pack("hhqqi4x", fcntl.F_WRLCK, os.SEEK_SET, 0, 0, 0)
+        fcntl.fcntl(f, command, everything)
         yield
 
 
 def clerks():
-    return [int(p) for p in filter(str.isdigit, os.listdir("/proc")) if proc(p, "cmdline").startswith("bc\0files\0")]
+    return [p for p in everything() if proc(p, "cmdline").startswith("bc\0files\0")]
 
 
 def own_clerks(bc):
@@ -288,8 +296,8 @@ def one_that_waits_for_work_holds_nothing(bc):
     assert c.ok("file.read", path="a", cwd=folder)["text"] == "more"
     assert c.refused("file.read", path=folder) and c.refused("file.edit", path=f"{folder}/a", edits=[{"old": "none", "new": ""}])
     [pid] = own_clerks(bc)
-    held = [os.readlink(f"/proc/{pid}/fd/{n}") for n in os.listdir(f"/proc/{pid}/fd")]
-    assert os.readlink(f"/proc/{pid}/cwd") == "/", held
+    held = list(opened(pid).values())
+    assert folder_of(pid) == "/", held
     assert not [one for one in held if one.startswith("/") and not one.endswith("/core.log")], held
 
 

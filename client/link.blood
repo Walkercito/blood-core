@@ -50,7 +50,7 @@ pub fn Link.ask(
     s: bc.session.Session,
     method: str,
     params: str,
-) -> str needs { std.sys.Random, std.sys.Net, std.sys.Unix, std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Poll, std.sys.Env, bc.pidfd.Sys, std.sys.ProcSys, bc.child.Linux, bc.native.Quic } fails { std.sys.IoError, std.json.Bad, bc.api.Refusal } {
+) -> str needs { std.sys.Random, std.sys.Net, std.sys.Unix, std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Poll, std.sys.Env, bc.system.Sys, std.sys.ProcSys, bc.native.Quic } fails { std.sys.IoError, std.json.Bad, bc.api.Refusal } {
     unwrap(l.answer(s, method, params)?)?
 }
 
@@ -64,7 +64,7 @@ pub fn Link.answer(
     params: str,
 ) -> Vec<
     u8,
-> needs { std.sys.Random, std.sys.Net, std.sys.Unix, std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Poll, std.sys.Env, bc.pidfd.Sys, std.sys.ProcSys, bc.child.Linux, bc.native.Quic } fails { std.sys.IoError, bc.api.Refusal } {
+> needs { std.sys.Random, std.sys.Net, std.sys.Unix, std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Poll, std.sys.Env, bc.system.Sys, std.sys.ProcSys, bc.native.Quic } fails { std.sys.IoError, bc.api.Refusal } {
     let wait: Option<Lasting> = if method == "terminal.wait" { Lasting.of(params) } else { .None }
     let seeks: Option<str> = if wait is .Some(w) && w.asks.output is .Some(_) {
         w.asks.terminal

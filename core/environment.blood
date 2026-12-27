@@ -26,6 +26,9 @@ const EMULATED: str = "ghostty"
 
 /// Programs choose features by it, so it is that of the reference, whose answers the emulator is held to.
 const EMULATED_VERSION: str = "1.3.2-dev"
+
+/// Each one chooses the characters of a program.
+const LOCALE: Vec<str> = ["LANG", "LC_ALL", "LC_CTYPE"]
 const X_SOCKETS: str = "/tmp/.X11-unix"
 const MAX_SOCKETS: u64 = 4194304
 
@@ -39,7 +42,7 @@ priv fn environment(
     token: Option<bc.resume.Resume>,
     scope: str,
     desktop: std.Map<str, str>,
-) -> Vec<bc.holder.EnvVar> needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+) -> Vec<bc.holder.EnvVar> needs { std.sys.Env, std.sys.Fs, std.os.Libc, bc.system.Sys } {
     let env = inherited(desktop)
     for (k, v) in [
         ("TERM", TERM),
@@ -75,7 +78,7 @@ priv fn identity(extra: std.Map<str, str>) -> str {
 priv fn inherited(desktop: std.Map<str, str>) -> std.Map<
     str,
     str,
-> needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+> needs { std.sys.Env, std.sys.Fs, std.os.Libc, bc.system.Sys } {
     let env = std.Map<str, str>.new()
     for (k, v) in std.sys.Env.vars() {
         if !LOCAL.contains(k) && !bc.manager.SERVICE.contains(k) {
@@ -94,6 +97,10 @@ priv fn inherited(desktop: std.Map<str, str>) -> std.Map<
             && gone(if display.starts_with("/") { display } else { "${home ?? ""}/${display}" }) {
             env.remove("WAYLAND_DISPLAY")
         }
+    }
+    if !LOCALE.any({ name => (env.lookup(name) ?? "") != "" })
+        && bc.system.language() is .Some(language) {
+        env.insert("LANG", language)
     }
     env
 }
@@ -119,6 +126,7 @@ priv fn gone(path: str) -> bool needs { std.os.Libc, std.sys.Fs } {
 
 /// An X server may listen without a file, under the same name.
 priv fn listed(path: str) -> bool needs { std.sys.Fs } {
+    if std.os.target() is .MacOs { return false }
     let all = std.sys.Fs.read_regular_bounded("/proc/net/unix", MAX_SOCKETS) catch {
         std.sys.IoError { .. } => { return true },
     }

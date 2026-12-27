@@ -6,8 +6,9 @@ const MAX_FLOWS: u64 = 32
 /// A stream puts nothing more on a line that has this much to send: a key typed in a terminal waits behind it.
 const FLOW_ROOM: u64 = 131072
 
-/// `F_DUPFD_CLOEXEC`
+/// `F_DUPFD_CLOEXEC` of Linux and of macOS.
 const DUP_CLOSED: i32 = 1030
+const DUP_CLOSED_THERE: i32 = 67
 
 /// What another core streams here.
 enum Target {
@@ -62,7 +63,7 @@ priv fn open_flow(
     i: u64,
     request: str,
     a: bc.ask.StreamOpen,
-) -> str needs { std.sys.Env, std.sys.Fs, std.os.Libc } fails { bc.api.Refusal } {
+) -> str needs { std.sys.Env, std.sys.Fs, std.os.Libc, bc.system.Sys } fails { bc.api.Refusal } {
     if a.on is .Some(_) || c.clients[i].side == .Local || !c.clients[i].framed {
         fail no_stream(a.on)
     }
@@ -117,7 +118,7 @@ priv fn no_stream(on: Option<str>) -> bc.api.Refusal {
 priv fn target_of(
     a: bc.ask.StreamOpen,
     desktop: std.Map<str, str>,
-) -> Target needs { std.sys.Env, std.sys.Fs, std.os.Libc } fails { bc.api.Refusal } {
+) -> Target needs { std.sys.Env, std.sys.Fs, std.os.Libc, bc.system.Sys } fails { bc.api.Refusal } {
     check_stream(a)?
     if a.port is .Some(port) { return .Port(port) }
     .Program(planned(desktop, a.argv, a.line, a.cwd, std.Map.new())?)
@@ -142,7 +143,7 @@ priv fn flows_of(c: Core, client: u64) -> u64 {
 /// Starts what was asked for since the last step.
 priv fn start_flows(
     mut c: Core,
-) needs { std.sys.Poll, std.sys.Net, std.os.Libc, std.sys.ProcSys, bc.pidfd.Sys, std.sys.Unix } fails { std.sys.IoError } {
+) needs { std.sys.Poll, std.sys.Net, std.os.Libc, std.sys.ProcSys, bc.system.Sys, std.sys.Unix } fails { std.sys.IoError } {
     for i in 0..c.flows.len() {
         if !(c.flows[i].stage is .New) { continue }
         let .Some(at) = seat(c, c.flows[i].client) else { continue }
@@ -161,7 +162,7 @@ priv fn run_flow(
     mut c: Core,
     i: u64,
     own: Own,
-) needs { std.sys.Poll, std.sys.Net, std.os.Libc, std.sys.ProcSys, bc.pidfd.Sys, std.sys.Unix } fails { std.sys.IoError } {
+) needs { std.sys.Poll, std.sys.Net, std.os.Libc, std.sys.ProcSys, bc.system.Sys, std.sys.Unix } fails { std.sys.IoError } {
     let started = try { Option.Some(bc.child.start_fed(own.argv, own.cwd, own.env)?) } catch {
         std.sys.IoError { kind, .. } => {
             c.flows[i].fault(not_started(own.argv[0], kind))
@@ -239,7 +240,8 @@ priv fn unanswered(port: u16) -> bc.api.Refusal {
 /// The port has answered. Each half gets its own descriptor, because the loop watches them apart.
 fn Flow.join(mut f: Flow) needs { std.os.Libc } {
     let raw = f.feed[0].borrow().raw_fd()
-    let half = std.os.Libc.fcntl(raw, DUP_CLOSED, 0) catch {
+    let dup = if std.os.target() is .MacOs { DUP_CLOSED_THERE } else { DUP_CLOSED }
+    let half = std.os.Libc.fcntl(raw, dup, 0) catch {
         std.os.Errno { code } => {
             f.fault(bc.api.refuse("io", "no connection there: ${std.sys.io_of(code, "").kind}"))
             return
@@ -535,7 +537,7 @@ priv fn flow_frame(
     i: u64,
     head: bc.frame.Head,
     payload: [u8],
-) -> Option<bool> needs { std.sys.Net, std.sys.ProcSys } {
+) -> Option<bool> needs { std.sys.Net } {
     let client = c.clients[i].id
     for k in 0..c.flows.len() {
         if c.flows[k].client != client || c.flows[k].channel != head.channel { continue }
@@ -574,7 +576,7 @@ fn Flow.hear(mut f: Flow, kind: u8, payload: [u8]) -> bool {
 }
 
 /// The other core does not want it any more.
-fn Flow.drop(mut f: Flow) needs { std.sys.Net, std.sys.ProcSys } {
+fn Flow.drop(mut f: Flow) needs { std.sys.Net } {
     f.client = NOBODY
     f.out.open = false
     f.err.open = false
@@ -586,7 +588,7 @@ priv fn cut_flow(
     mut c: Core,
     k: u64,
     why: bc.api.Refusal,
-) needs { std.sys.Net, std.sys.ProcSys } {
+) needs { std.sys.Net } {
     if seat(c, c.flows[k].client) is .Some(l) {
         close_channel(
             mut c.clients[l],
@@ -602,7 +604,7 @@ priv fn drop_flows(
     mut c: Core,
     client: u64,
     request: Option<str>,
-) needs { std.sys.Net, std.sys.ProcSys } {
+) needs { std.sys.Net } {
     for k in 0..c.flows.len() {
         if c.flows[k].client != client
             || !(request is .None || request == .Some(c.flows[k].request.clone())) { continue }

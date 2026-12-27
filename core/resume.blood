@@ -165,7 +165,10 @@ pub fn Resume.owners(r: Resume) -> Vec<Being> {
 
 /// Drops the wishes of programs that have ended by themselves. Returns whether something changed, and whether an
 /// owner is gone whose time is not up yet.
-pub fn Resume.watch(mut r: Resume, now_ms: u64) -> (bool, bool) needs { std.sys.Fs } {
+pub fn Resume.watch(mut r: Resume, now_ms: u64) -> (
+    bool,
+    bool,
+) needs { std.sys.Fs, bc.system.Sys } {
     let changed = false
     let waits = false
     for i in 0..r.words.len() {
@@ -184,7 +187,7 @@ pub fn Resume.watch(mut r: Resume, now_ms: u64) -> (bool, bool) needs { std.sys.
 /// What `pid` asks for, when it is a program of this user at or below the first one of this terminal.
 pub fn Resume.owner(r: Resume, pid: u32, argv: Vec<str>, cwd: Option<str>) -> Option<
     Wanted,
-> needs { std.sys.Fs, std.sys.Process } {
+> needs { std.sys.Fs, std.sys.Process, bc.system.Sys } {
     let .Some(root) = r.root else { return .None }
     let .Here(first) = look(pid) else { return .None }
     if !(user() is .Some(me) && me == first.uid) { return .None }
@@ -200,9 +203,7 @@ pub fn Resume.owner(r: Resume, pid: u32, argv: Vec<str>, cwd: Option<str>) -> Op
         life = parent
     }
     if life.being != root { return .None }
-    let owner_cwd = std.sys.Fs.read_link("/proc/${pid}/cwd") catch {
-        std.sys.IoError { .. } => { return .None },
-    }
+    let .Some(owner_cwd) = bc.system.folder_of(pid) else { return .None }
     if !(look(pid) is .Here(still) && still.being == first.being) { return .None }
     .Some(
         Wanted {
@@ -216,20 +217,22 @@ pub fn Resume.owner(r: Resume, pid: u32, argv: Vec<str>, cwd: Option<str>) -> Op
     )
 }
 
-pub fn being(pid: u32) -> Option<Being> needs { std.sys.Fs } {
+pub fn being(pid: u32) -> Option<Being> needs { std.sys.Fs, bc.system.Sys } {
     if look(pid) is .Here(life) { .Some(life.being) } else { .None }
 }
 
 /// A name for whoever runs this command outside a terminal: the shell or script above it. The start time is in it,
 /// because the system gives the number to another program later.
-pub fn asker() -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+pub fn asker() -> Option<
+    str,
+> needs { std.sys.Fs, std.sys.Process, bc.system.Sys } {
     let .Here(life) = look(std.sys.Process.pid()) else { return .None }
     let .Here(above) = look(life.parent) else { return .None }
     .Some("${bc.api.SCRIPT}${above.being.pid}:${above.being.start}")
 }
 
 /// Whether the system says clearly that this process is gone.
-pub fn gone(being: Being) -> bool needs { std.sys.Fs } {
+pub fn gone(being: Being) -> bool needs { std.sys.Fs, bc.system.Sys } {
     match look(being.pid) {
         .Here(life) => life.being != being,
         .Gone => true,
@@ -239,19 +242,23 @@ pub fn gone(being: Being) -> bool needs { std.sys.Fs } {
 
 /// The user this program runs as. `.None` for root and for one with borrowed rights: what a program asks for must
 /// never start with more rights than it had.
-pub fn user() -> Option<u32> needs { std.sys.Fs, std.sys.Process } {
+pub fn user() -> Option<u32> needs { std.sys.Fs, std.sys.Process, bc.system.Sys } {
     if look(std.sys.Process.pid()) is .Here(life) && life.uid != 0 && life.uid == life.real {
         .Some(life.uid)
     } else { .None }
 }
 
 /// Whether nobody but this user can change what is in the folder `path`.
-pub fn is_private(path: str) -> bool needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+pub fn is_private(
+    path: str,
+) -> bool needs { std.sys.Fs, std.os.Libc, std.sys.Process, bc.system.Sys } {
     let mode = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => { return false } }
     mode.kind == .Dir && mode.mode.to_u32() & OTHERS == 0 && is_ours(path)
 }
 
-pub fn is_ours(path: str) -> bool needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+pub fn is_ours(
+    path: str,
+) -> bool needs { std.sys.Fs, std.os.Libc, std.sys.Process, bc.system.Sys } {
     let owner = std.sys.stat_uid(
         std.os.lstat(path) catch { std.os.Errno { .. } => { return false } },
     )
@@ -263,7 +270,14 @@ struct Life { being: Being, parent: u32, real: u32, uid: u32 }
 /// What the system says about a pid. Only a clear answer counts as gone.
 enum Look { Here(Life), Gone, Unknown }
 
-pub fn look(pid: u32) -> Look needs { std.sys.Fs } {
+pub fn look(pid: u32) -> Look needs { std.sys.Fs, bc.system.Sys } {
+    if std.os.target() is .MacOs {
+        if bc.system.facts_of(pid) is .Some(facts) {
+            let being = Being { pid, start: facts.start() }
+            return .Here(Life { being, parent: facts.parent, real: facts.real, uid: facts.uid })
+        }
+        return if bc.system.is_gone(pid) { .Gone } else { .Unknown }
+    }
     if proc_file(pid, "stat") is .Some(stat) && proc_file(pid, "status") is .Some(status) {
         let life = life_of(pid, stat, status)
         return if life is .Some(found) { .Here(found) } else if ended(stat) { .Gone } else {

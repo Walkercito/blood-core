@@ -128,16 +128,11 @@ const CODE_GIVEN: Vec<str> = ["-c", "-e", "-m", "--eval"]
 /// Words that ask such a program for its prompt.
 const PROMPTS: Vec<str> = ["-", "repl", "console", "shell"]
 
-/// What the system adds to the file of a program that was replaced since it started.
-const DELETED: str = " (deleted)"
-
 /// Whether text that is typed for `f` may run as a command. A program that hides behind another name is told by its
 /// file; one whose file this core may not see counts as one that does.
-priv fn reads_commands(f: bc.api.Foreground) -> bool needs { std.sys.Fs } {
-    let file = std.sys.Fs.read_link("/proc/${f.pid}/exe") catch {
-        std.sys.IoError { .. } => return true,
-    }
-    is_reader(f.name, f.argv, std.text.strip_suffix(file, DELETED) ?? file)
+priv fn reads_commands(f: bc.api.Foreground) -> bool needs { std.sys.Fs, bc.system.Sys } {
+    let .Some(file) = bc.system.file_of(f.pid) else { return true }
+    is_reader(f.name, f.argv, file)
 }
 
 /// An interpreter that gave itself another name runs a program already: a prompt keeps the name it was started with.

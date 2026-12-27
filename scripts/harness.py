@@ -10,11 +10,13 @@ import sys
 import tempfile
 import time
 
-from guard import inside, proc
+from guard import MAC, inside, opened, proc
 
 BC = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else "bc")
 PATIENCE = 20
 DATA, CREDIT, CLOSE, RESIZE = range(4)
+if MAC:
+    import mac
 GUARD = subprocess.Popen([sys.executable, "-B", f"{os.path.dirname(os.path.abspath(__file__))}/guard.py"],
                          stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, start_new_session=True)
 
@@ -210,8 +212,8 @@ class Framed:
 class Bc:
     def __init__(self):
         self.bin = BC
-        self.dir = tempfile.TemporaryDirectory(prefix="bc-")
-        self.root = self.dir.name
+        self.dir = tempfile.TemporaryDirectory(prefix="bc-", dir="/tmp")
+        self.root = os.path.realpath(self.dir.name)
         os.write(GUARD.stdin.fileno(), f"{self.root}\n".encode())
         self.run = f"{self.root}/run/blood-core/e2e"
         self.state = f"{self.root}/state/blood-core/e2e"
@@ -295,22 +297,58 @@ class Bc:
             return f.read()
 
 
+def linux_only(why):
+    """For a scenario that a Mac has no way to run."""
+    def mark(scenario):
+        def told(_):
+            return f"all of it, because {why}"
+        told.__name__ = scenario.__name__
+        return told if MAC else scenario
+    return mark
+
+
+def ignored(pid):
+    """The signals that a process ignores."""
+    said = subprocess.run(["ps", "-o", "ignored=", "-p", str(pid)], capture_output=True, text=True, check=True).stdout
+    return {one.name.removeprefix("SIG") for one in signal.Signals if int(said, 16) >> one - 1 & 1}
+
+
+def asked(pid):
+    """Whether a command waits for the answer of its core."""
+    if not MAC:
+        return "unix_stream" in proc(pid, "wchan")
+    before = mac.switches(pid)
+    time.sleep(0.3)
+    return "socket:" in opened(pid).values() and mac.switches(pid) == before
+
+
 def alive(pid):
     stat = proc(pid, "stat")
     return bool(stat) and stat.rsplit(")", 1)[1].split()[0] != "Z"
 
 
 def cpu_s(pid):
+    if MAC:
+        return mac.cpu_s(pid)
     fields = proc(pid, "stat").rsplit(")", 1)[1].split()
     return (int(fields[11]) + int(fields[12])) / os.sysconf("SC_CLK_TCK")
 
 
 def memory_mb(pid, field="VmRSS"):
+    if MAC:
+        return mac.memory(pid, field == "VmHWM") // 1024**2
     return next(int(line.split()[1]) // 1024 for line in proc(pid, "status").splitlines() if line.startswith(field))
 
 
+def switches(pid):
+    """How often it went to sleep."""
+    if MAC:
+        return mac.switches(pid)
+    return next(int(line.split()[1]) for line in proc(pid, "status").splitlines() if line.startswith("voluntary"))
+
+
 def descriptors(pid):
-    return len(os.listdir(f"/proc/{pid}/fd"))
+    return len(opened(pid))
 
 
 def limit_descriptors(pid, soft):

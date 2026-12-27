@@ -68,7 +68,7 @@ priv fn hang_up(move one: Client) needs { std.sys.Net } {
 priv fn attend(
     mut c: Core,
     event: std.sys.PollEvent,
-) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Fs, std.os.Libc, std.sys.ProcSys, std.sys.Random, std.sys.Unix, bc.native.Quic } {
+) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Fs, std.os.Libc, std.sys.ProcSys, std.sys.Random, std.sys.Unix, bc.native.Quic, bc.system.Sys } {
     for i in 0..c.clients.len() {
         if c.clients[i].id != event.token.raw { continue }
         if c.clients[i].closed {
@@ -90,7 +90,7 @@ priv fn heard(
     mut c: Core,
     i: u64,
     open: bool,
-) needs { std.sys.Unix, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Fs, std.os.Libc, std.sys.ProcSys, std.sys.Net, std.sys.Random, bc.native.Quic } {
+) needs { std.sys.Unix, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Fs, std.os.Libc, std.sys.ProcSys, std.sys.Net, std.sys.Random, bc.native.Quic, bc.system.Sys } {
     if !open { c.clients[i].closed = true }
     if c.clients[i].side != .Local { line_heard(mut c, i) }
     serve(mut c, i)
@@ -100,7 +100,7 @@ priv fn heard(
 priv fn serve(
     mut c: Core,
     i: u64,
-) needs { std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Fs, std.os.Libc, std.sys.ProcSys, std.sys.Net, std.sys.Random, std.sys.Unix, bc.native.Quic } {
+) needs { std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Fs, std.os.Libc, std.sys.ProcSys, std.sys.Net, std.sys.Random, std.sys.Unix, bc.native.Quic, bc.system.Sys } {
     let rx = std.bytes.Bytes.new()
     std.mem.swap(mut rx, mut c.clients[i].conn.rx)
     let at: u64 = 0
@@ -187,7 +187,7 @@ fn Client.put(mut one: Client, channel: u32, kind: u8, payload: [u8]) {
 /// Goes on with the requests of clients that have read their answers since.
 priv fn resume(
     mut c: Core,
-) needs { std.sys.Unix, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Fs, std.os.Libc, std.sys.ProcSys, std.sys.Net, std.sys.Random, bc.native.Quic } {
+) needs { std.sys.Unix, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Fs, std.os.Libc, std.sys.ProcSys, std.sys.Net, std.sys.Random, bc.native.Quic, bc.system.Sys } {
     for i in 0..c.clients.len() { if can_go_on(c, i) { serve(mut c, i) } }
 }
 
@@ -216,7 +216,7 @@ priv fn reply_to(mut c: Core, client: u64, request: str, line: str) {
 /// that was served before it, so everyone is served again after that.
 priv fn settle_clients(
     mut c: Core,
-) needs { std.sys.Poll, std.sys.Net, std.sys.ProcSys, std.sys.Clock, std.sys.Fs, std.os.Libc, bc.native.Quic } fails { std.sys.IoError } {
+) needs { std.sys.Poll, std.sys.Net, std.sys.ProcSys, std.sys.Clock, std.sys.Fs, std.os.Libc, bc.native.Quic, bc.system.Sys } fails { std.sys.IoError } {
     pump(mut c)
     let lost: Vec<(u64, Side)> = []
     let again = false

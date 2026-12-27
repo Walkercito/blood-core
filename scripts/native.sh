@@ -15,6 +15,10 @@ readonly OPENSSL_WITHOUT="no-shared no-module no-dso no-autoload-config no-legac
     no-integrity-only-ciphers no-cmac no-hmac-drbg-kdf no-kbkdf no-krb5kdf no-pvkkdf no-snmpkdf no-sshkdf no-sskdf
     no-x942kdf no-x963kdf no-ikev2kdf no-srtpkdf"
 
+# A Mac has no timeout, and no sha256sum before version 15.
+command -v timeout >/dev/null || timeout() { perl -e 'alarm shift; exec @ARGV' "$@"; }
+command -v sha256sum >/dev/null || sha256sum() { shasum -a 256 "$@"; }
+
 readonly kept=$PWD/.blood/native
 readonly built=$kept/out
 recipe=$(sha256sum <scripts/native.sh)
@@ -27,10 +31,10 @@ if [ "$(cat "$built/recipe" 2>/dev/null)" != "$recipe" ]; then
         local archive=$kept/${1##*/}
         if [ ! -f "$archive" ]; then
             timeout 600 curl -fsSL --proto '=https' --proto-redir '=https' -o "$work/archive" "$1"
-            echo "$2  $work/archive" | sha256sum --check --quiet
+            echo "$2  $work/archive" | sha256sum -c - >/dev/null
             mv "$work/archive" "$archive"
         fi
-        echo "$2  $archive" | sha256sum --check --quiet
+        echo "$2  $archive" | sha256sum -c - >/dev/null
         tar -xf "$archive" -C "$work" --no-same-owner
     }
     source_of "https://github.com/openssl/openssl/releases/download/openssl-$OPENSSL/openssl-$OPENSSL.tar.gz" $OPENSSL_SHA256
@@ -45,12 +49,12 @@ if [ "$(cat "$built/recipe" 2>/dev/null)" != "$recipe" ]; then
         cd "$work/openssl-$OPENSSL" &&
         # shellcheck disable=SC2086
         CFLAGS="${CFLAGS/-O2/-Os}" ./Configure $OPENSSL_WITHOUT --prefix=/nonexistent --libdir=lib --openssldir=/nonexistent &&
-        make -j"$(nproc)" build_libs &&
+        make -j"$(getconf _NPROCESSORS_ONLN)" build_libs &&
         make install_dev DESTDIR="$work/root" &&
         cd "$work/ngtcp2-$NGTCP2" &&
         OPENSSL_CFLAGS=-I$out/include OPENSSL_LIBS="-L$out/lib -lssl -lcrypto" \
             ./configure --prefix=/nonexistent --enable-lib-only --disable-shared --with-openssl &&
-        make -j"$(nproc)" install DESTDIR="$work/root"
+        make -j"$(getconf _NPROCESSORS_ONLN)" install DESTDIR="$work/root"
     } >"$work/log" 2>&1 || { tail -n 30 "$work/log" >&2; exit 1; }
     mkdir "$out/licenses"
     cp "$work/openssl-$OPENSSL/LICENSE.txt" "$out/licenses/openssl-$OPENSSL"
@@ -59,5 +63,5 @@ if [ "$(cat "$built/recipe" 2>/dev/null)" != "$recipe" ]; then
     echo '/// Only scripts/native.sh makes this file: a build that finds it has the pinned libraries.' >"$out/include/bc_pinned.h"
     echo "$recipe" >"$out/recipe"
     rm -rf "$built"
-    mv -T "$out" "$built"
+    mv "$out" "$built"
 fi

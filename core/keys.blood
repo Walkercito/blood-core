@@ -60,7 +60,7 @@ priv fn interrupt(
     client: u64,
     request: str,
     a: bc.ask.Interrupt,
-) needs { std.sys.Clock, std.sys.Fs } fails { bc.api.Refusal } {
+) needs { std.sys.Clock, std.sys.Fs, bc.system.Sys } fails { bc.api.Refusal } {
     let i = named(c, a.terminal)?
     let deadline = timeout(a.timeout)? ?? std.sys.Clock.now() + INTERRUPT_NS
     check_up(c, i)?

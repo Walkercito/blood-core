@@ -18,8 +18,7 @@ test "a member does what its level allows here, and nothing more" {
         std.os.Libc,
         pty.PtySys,
         std.sys.ProcSys,
-        bc.pidfd.Sys,
-        bc.child.Linux,
+        bc.system.Sys,
     } {
         let s = Sites.two(bc.space.FULL)?
         defer Sites.close(move s)
@@ -71,8 +70,7 @@ test "no answer and no event tells a member what a program asked to have started
         std.os.Libc,
         pty.PtySys,
         std.sys.ProcSys,
-        bc.pidfd.Sys,
-        bc.child.Linux,
+        bc.system.Sys,
     } {
         let s = Sites.two(bc.space.FULL)?
         defer Sites.close(move s)
@@ -137,8 +135,7 @@ test "nobody goes through this core to a third one, and a terminal of a member k
         std.os.Libc,
         pty.PtySys,
         std.sys.ProcSys,
-        bc.pidfd.Sys,
-        bc.child.Linux,
+        bc.system.Sys,
     } {
         let s = Sites.two(bc.space.FULL)?
         defer Sites.close(move s)
@@ -176,8 +173,7 @@ test "a right that is taken before the text, or before its Enter, stops the mess
         std.os.Libc,
         pty.PtySys,
         std.sys.ProcSys,
-        bc.pidfd.Sys,
-        bc.child.Linux,
+        bc.system.Sys,
     } {
         let s = Sites.two(bc.space.FULL)?
         defer Sites.close(move s)
@@ -217,8 +213,7 @@ test "talk reaches an agent, and not the shell that comes after it" {
         std.os.Libc,
         pty.PtySys,
         std.sys.ProcSys,
-        bc.pidfd.Sys,
-        bc.child.Linux,
+        bc.system.Sys,
     } {
         let s = Sites.two(rights(.Talk, .Full))?
         defer Sites.close(move s)
@@ -254,8 +249,7 @@ test "a terminal that a member holds open ends when the right to it is gone" {
         std.os.Libc,
         pty.PtySys,
         std.sys.ProcSys,
-        bc.pidfd.Sys,
-        bc.child.Linux,
+        bc.system.Sys,
     } {
         let s = Sites.two(bc.space.FULL)?
         defer Sites.close(move s)
@@ -284,8 +278,7 @@ test "a member that gives no right is there, and nothing goes to it" {
         std.os.Libc,
         pty.PtySys,
         std.sys.ProcSys,
-        bc.pidfd.Sys,
-        bc.child.Linux,
+        bc.system.Sys,
     } {
         let s = Sites.two(rights(.Full, .Full))?
         defer Sites.close(move s)
@@ -318,8 +311,7 @@ test "this core hangs up when a member may no longer even see" {
         std.os.Libc,
         pty.PtySys,
         std.sys.ProcSys,
-        bc.pidfd.Sys,
-        bc.child.Linux,
+        bc.system.Sys,
     } {
         let s = Sites.two(bc.space.FULL)?
         defer Sites.close(move s)
@@ -341,8 +333,7 @@ test "programs and files that are on their way stop with the right to them" {
         std.os.Libc,
         pty.PtySys,
         std.sys.ProcSys,
-        bc.pidfd.Sys,
-        bc.child.Linux,
+        bc.system.Sys,
     } {
         let s = Sites.two(bc.space.FULL)?
         defer Sites.close(move s)
@@ -389,8 +380,7 @@ test "the first message of a member's run needs the right when it is typed, not 
         std.os.Libc,
         pty.PtySys,
         std.sys.ProcSys,
-        bc.pidfd.Sys,
-        bc.child.Linux,
+        bc.system.Sys,
     } {
         let s = Sites.two(bc.space.FULL)?
         defer Sites.close(move s)
@@ -422,8 +412,7 @@ test "a member cannot hold more than its lines" {
         std.os.Libc,
         pty.PtySys,
         std.sys.ProcSys,
-        bc.pidfd.Sys,
-        bc.child.Linux,
+        bc.system.Sys,
     } {
         let s = Sites.two(bc.space.FULL)?
         defer Sites.close(move s)
@@ -454,8 +443,7 @@ test "a refused message names the right that it really needs" {
         std.os.Libc,
         pty.PtySys,
         std.sys.ProcSys,
-        bc.pidfd.Sys,
-        bc.child.Linux,
+        bc.system.Sys,
     } {
         let s = Sites.two(bc.space.FULL)?
         defer Sites.close(move s)
@@ -480,8 +468,7 @@ test "a member that is blocked here loses what it runs, and comes back when a pe
         std.os.Libc,
         pty.PtySys,
         std.sys.ProcSys,
-        bc.pidfd.Sys,
-        bc.child.Linux,
+        bc.system.Sys,
     } {
         let s = Sites.two(bc.space.FULL)?
         defer Sites.close(move s)
@@ -521,8 +508,7 @@ test "what one member makes this core keep has a limit, whatever its requests ho
         std.os.Libc,
         pty.PtySys,
         std.sys.ProcSys,
-        bc.pidfd.Sys,
-        bc.child.Linux,
+        bc.system.Sys,
     } {
         let s = Sites.two(rights(.See, .Full))?
         defer Sites.close(move s)
@@ -562,8 +548,7 @@ test "a member hears of no child on a third machine" {
         std.os.Libc,
         pty.PtySys,
         std.sys.ProcSys,
-        bc.pidfd.Sys,
-        bc.child.Linux,
+        bc.system.Sys,
     } {
         let s = Sites.two(rights(.See, .Full))?
         defer Sites.close(move s)
@@ -594,8 +579,7 @@ test "talk does not reach a shell, whatever its arguments and its status say" {
         std.os.Libc,
         pty.PtySys,
         std.sys.ProcSys,
-        bc.pidfd.Sys,
-        bc.child.Linux,
+        bc.system.Sys,
     } {
         let s = Sites.two(rights(.Talk, .Full))?
         defer Sites.close(move s)
@@ -628,8 +612,7 @@ test "a status counts only for a program that was there before it" {
         std.os.Libc,
         pty.PtySys,
         std.sys.ProcSys,
-        bc.pidfd.Sys,
-        bc.child.Linux,
+        bc.system.Sys,
     } {
         let s = Sites.two(rights(.Talk, .Full))?
         defer Sites.close(move s)
@@ -656,8 +639,7 @@ test "a member speaks under the name that its machine has here" {
         std.os.Libc,
         pty.PtySys,
         std.sys.ProcSys,
-        bc.pidfd.Sys,
-        bc.child.Linux,
+        bc.system.Sys,
     } {
         let s = Sites.two(bc.space.FULL)?
         defer Sites.close(move s)
@@ -705,8 +687,7 @@ test "what a member queues leaves the person here their place, and comes after t
         std.os.Libc,
         pty.PtySys,
         std.sys.ProcSys,
-        bc.pidfd.Sys,
-        bc.child.Linux,
+        bc.system.Sys,
     } {
         let s = Sites.two(rights(.Talk, .Full))?
         defer Sites.close(move s)
@@ -742,8 +723,7 @@ test "a member that may only look does not scroll a program" {
         std.os.Libc,
         pty.PtySys,
         std.sys.ProcSys,
-        bc.pidfd.Sys,
-        bc.child.Linux,
+        bc.system.Sys,
     } {
         let s = Sites.two(rights(.Talk, .Full))?
         defer Sites.close(move s)
@@ -775,8 +755,7 @@ test "members leave places for the files of the person here, and an empty piece 
         std.os.Libc,
         pty.PtySys,
         std.sys.ProcSys,
-        bc.pidfd.Sys,
-        bc.child.Linux,
+        bc.system.Sys,
     } {
         let s = Sites.two(bc.space.FULL)?
         defer Sites.close(move s)
@@ -810,8 +789,7 @@ test "members leave places for the programs of the person here, also when they l
         std.os.Libc,
         pty.PtySys,
         std.sys.ProcSys,
-        bc.pidfd.Sys,
-        bc.child.Linux,
+        bc.system.Sys,
     } {
         let s = Sites.two(bc.space.FULL)?
         defer Sites.close(move s)

@@ -10,7 +10,7 @@ linear struct Watched { term: u32, owner: bc.resume.Being, fd: std.os.Fd, token:
 /// descriptor can watch, leads to a look.
 priv fn watch_programs(
     mut c: Core,
-) needs { std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Clock, bc.pidfd.Sys } {
+) needs { std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Clock, bc.system.Sys } {
     if !c.rewatch { return }
     c.rewatch = false
     let at: u64 = 0
@@ -48,10 +48,9 @@ priv fn watch_program(
     mut c: Core,
     i: u64,
     owner: bc.resume.Being,
-) -> bool needs { std.sys.Poll, std.sys.Net, std.sys.Fs, bc.pidfd.Sys } {
+) -> bool needs { std.sys.Poll, std.sys.Net, std.sys.Fs, bc.system.Sys } {
     if c.watched.len() >= MAX_WATCHED { return false }
-    let raw = bc.pidfd.open(owner.pid) catch { std.os.Errno { .. } => { return false } }
-    let fd = std.os.from_raw(raw)
+    let fd = bc.system.exit_of(owner.pid) catch { std.os.Errno { .. } => { return false } }
     let token = c.next_client
     let good = !bc.resume.gone(owner)
         && try {
@@ -77,7 +76,7 @@ priv fn look_at_program(
     mut c: Core,
     i: u64,
     owner: bc.resume.Being,
-) needs { std.sys.Fs, std.sys.Clock } {
+) needs { std.sys.Fs, std.sys.Clock, bc.system.Sys } {
     let now = std.sys.Clock.now()
     let by = if bc.resume.gone(owner) { now } else { now + c.look_ns }
     c.terms[i].look_at = .Some(std.num.min(c.terms[i].look_at ?? by, by))
@@ -87,7 +86,7 @@ priv fn look_at_program(
 priv fn attend_program(
     mut c: Core,
     token: u64,
-) -> bool needs { std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Clock } {
+) -> bool needs { std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Clock, bc.system.Sys } {
     for at in 0..c.watched.len() {
         if c.watched[at].token != token { continue }
         let owner = c.watched[at].owner

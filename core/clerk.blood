@@ -52,7 +52,7 @@ priv fn ask_clerk(
     request: str,
     method: str,
     p: std.json.Cursor,
-) needs { std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.ProcSys } fails { bc.api.Refusal, std.json.Bad } {
+) needs { std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.ProcSys, bc.system.Sys } fails { bc.api.Refusal, std.json.Bad } {
     let params = p.raw()?
     let own: u64 = 0
     let left: u64 = 0
@@ -78,7 +78,7 @@ priv fn give(
     method: str,
     request: str,
     params: [u8],
-) -> u64 needs { std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.ProcSys } fails { bc.api.Refusal } {
+) -> u64 needs { std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.ProcSys, bc.system.Sys } fails { bc.api.Refusal } {
     let i = c.clerks.find_index(|one| one.idle) ?? start_clerk(mut c)?
     c.clerks[i].client = client
     c.clerks[i].request = request.clone()
@@ -91,7 +91,7 @@ priv fn give(
 
 priv fn start_clerk(
     mut c: Core,
-) -> u64 needs { std.sys.Env, std.sys.Net, std.sys.Unix, std.sys.ProcSys } fails { bc.api.Refusal } {
+) -> u64 needs { std.sys.Env, std.sys.Net, std.sys.Unix, std.sys.ProcSys, bc.system.Sys } fails { bc.api.Refusal } {
     let args = [CLERK, c.lock_path.clone()].to_vec()
     let (pid, io) = bc.child.writer("bc", args, ["HOME=${home()}"], []) catch {
         _ => fail bc.api.refuse("unavailable", "cannot start the process that does it"),
@@ -134,7 +134,7 @@ priv fn settle_clerks(mut c: Core) needs { std.sys.Net, std.sys.Poll } fails { s
 priv fn attend_clerk(
     mut c: Core,
     token: u64,
-) -> bool needs { std.sys.Env, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.ProcSys, std.sys.Clock } {
+) -> bool needs { std.sys.Env, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.ProcSys, std.sys.Clock, bc.system.Sys } {
     let .Some(i) = c.clerks.find_index(|one| one.token == token) else { return false }
     let open = c.clerks[i].hears()
     let size = c.clerks[i].conn.rx.len()
@@ -184,7 +184,7 @@ priv fn redone(
     mut c: Core,
     i: u64,
     move work: std.bytes.Bytes,
-) -> bool needs { std.sys.Env, std.sys.Net, std.sys.Unix, std.sys.ProcSys } {
+) -> bool needs { std.sys.Env, std.sys.Net, std.sys.Unix, std.sys.ProcSys, bc.system.Sys } {
     let n = start_clerk(mut c) catch { bc.api.Refusal { .. } => return false }
     c.clerks[n].client = c.clerks[i].client
     c.clerks[n].left = c.clerks[i].left
@@ -201,7 +201,7 @@ priv fn clear_away(
     mut c: Core,
     path: str,
     pid: i32,
-) needs { std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.ProcSys } {
+) needs { std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.ProcSys, bc.system.Sys } {
     let what = std.json.encode(Leftover { path: path.clone(), pid })
     let i = give(mut c, OWN, CLEAR, "0", std.bytes.of_str(what).view_of()) catch {
         bc.api.Refusal { .. } => return,

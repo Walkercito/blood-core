@@ -1,6 +1,8 @@
 namespace bc.group
 
+/// Of Linux and of macOS.
 const SIGCONT: i32 = 18
+const SIGCONT_THERE: i32 = 19
 
 extern service Sys {
     fn foreground(terminal: i32) -> i32 fails { std.os.Errno } = "tcgetpgrp"
@@ -42,7 +44,7 @@ pub fn hang_up(
     for group in groups {
         if group != own && (Sys.session(group) ?? -1) != own { continue }
         send(group, std.os.SIGHUP)
-        send(group, SIGCONT)
+        send(group, if std.os.target() is .MacOs { SIGCONT_THERE } else { SIGCONT })
     }
 }
 

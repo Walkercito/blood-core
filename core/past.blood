@@ -27,8 +27,8 @@ pub linear struct Past {
 pub fn Past.read(
     dir: str,
     run: str,
-) -> Past needs { std.sys.Fs, std.os.Libc, std.sys.Random, std.sys.Clock, std.sys.ProcSys, std.sys.Net, std.sys.Process } fails { std.sys.IoError, std.os.Errno } {
-    let system = system_id()
+) -> Past needs { std.sys.Fs, std.os.Libc, std.sys.Random, std.sys.Clock, std.sys.ProcSys, std.sys.Net, std.sys.Process, bc.system.Sys } fails { std.sys.IoError, std.os.Errno } {
+    let system = bc.system.computer()
     leave_copied(dir, system)?
     let saved = load(dir)?
     if bc.session.was_open(dir) { distrust(dir, mut saved)? }
@@ -169,7 +169,9 @@ priv fn recall<T: std.Json>(path: str, max: u64) -> Option<
 
 /// Whether a program of the core that was here last still runs, as far as its record in `dir` tells. Nothing changes, so
 /// a command may ask.
-pub fn left_running(dir: str) -> bool needs { std.sys.Fs, std.sys.Net, std.os.Libc } {
+pub fn left_running(
+    dir: str,
+) -> bool needs { std.sys.Fs, std.sys.Net, std.os.Libc, bc.system.Sys } {
     let fd = std.sys.Fs.open(state_path(dir), .ReadNonBlockNoFollow) catch {
         std.sys.IoError { .. } => { return false },
     }

@@ -1,0 +1,20 @@
+namespace bc.launchd
+
+test "a job has every word as it is" {
+    let text = job("bc-start-1", ["/a & b/<bc>", HELPER], "/tmp/log")?
+    assert std.text.contains(
+        text,
+        "<array><string>/a &amp; b/&lt;bc&gt;</string><string>${HELPER}</string></array>",
+    )
+    assert std.text.contains(text, "<key>Label</key><string>bc-start-1</string>")
+    let refused = try {
+        let _ = job("x", ["/a\nb"], "/tmp/log")?
+        false
+    } catch { Refused { .. } => true }
+    assert refused
+}
+
+test "a program does not believe that it is the job" {
+    assert passed(["XPC_FLAGS=1", "A=b", "XPC_SERVICE_NAME=bc-start-1"])
+        == ["XPC_SERVICE_NAME=0", "A=b"]
+}

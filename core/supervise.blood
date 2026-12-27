@@ -25,7 +25,7 @@ pub fn hold(
     socket: str,
     core: Option<str>,
     linked: bool,
-) needs { std.sys.Poll, std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, pty.PtySys, std.os.Libc, bc.pidfd.Sys, bc.group.Sys, bc.child.Linux, std.sys.ProcSys, bc.native.Quic } fails { std.sys.IoError } {
+) needs { std.sys.Poll, std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, pty.PtySys, std.os.Libc, bc.system.Sys, bc.group.Sys, std.sys.ProcSys, bc.native.Quic } fails { std.sys.IoError } {
     bc.child.raise_files()
     bc.child.use_own_pages()
     let own: Option<bc.session.Session> = try {

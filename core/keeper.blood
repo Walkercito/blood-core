@@ -82,7 +82,7 @@ fn Link.new(
     path: str,
     move conn: bc.conn.Conn,
     now: u64,
-) -> Link needs { std.os.Libc, std.sys.Fs } {
+) -> Link needs { std.os.Libc, std.sys.Fs, bc.system.Sys } {
     let who = if conn.fd is .Some(fd) { who_holds(fd) } else { Option<Who>.None }
     Link {
         conn,
@@ -147,13 +147,13 @@ priv fn close_sweeper(move one: Sweeper) needs { std.sys.Net } {
 
 /// The process at the other end of the holder's socket. It is not in the protocol, so it is known for the
 /// holder of an older bc too.
-fn who_holds(fd: std.os.Fd) -> Option<Who> needs { std.os.Libc, std.sys.Fs } {
-    let peer = std.os.unix_peer(fd) catch { std.os.Errno { .. } => { return .None } }
-    let .Some(pid) = peer.pid() else { return .None }
-    .Some(who_is(pid.to_u32()))
+fn who_holds(fd: std.os.Fd) -> Option<
+    Who,
+> needs { std.os.Libc, std.sys.Fs, bc.system.Sys } {
+    .Some(who_is(bc.system.peer_of(fd)?))
 }
 
-priv fn who_is(pid: u32) -> Who needs { std.sys.Fs } {
+priv fn who_is(pid: u32) -> Who needs { std.sys.Fs, bc.system.Sys } {
     let start = if bc.resume.being(pid) is .Some(b) { b.start } else { 0 }
     Who { pid, instance: "${pid}-${start}" }
 }
@@ -167,7 +167,7 @@ priv fn new_scope() -> str needs { std.sys.Random } fails { std.os.Errno } {
 priv fn holder_ended(
     mut c: Core,
     h: u64,
-) needs { bc.native.Quic, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.os.Libc, std.sys.ProcSys, std.sys.Process } fails { std.sys.IoError } {
+) needs { bc.native.Quic, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.os.Libc, std.sys.ProcSys, std.sys.Process, bc.system.Sys } fails { std.sys.IoError } {
     let .Some(was) = c.holders[h].who.take() else { return }
     let now = std.sys.Clock.now()
     let token = c.holders[h].token
@@ -195,7 +195,7 @@ priv fn holder_ended(
 }
 
 /// One that ended the connection but lives on is of no use to anybody, and would start a core of its own.
-priv fn kill_holder(who: Who) needs { std.sys.ProcSys, std.sys.Fs } {
+priv fn kill_holder(who: Who) needs { std.sys.ProcSys, std.sys.Fs, bc.system.Sys } {
     if who != UNNAMED && who_is(who.pid) == who {
         let _ = std.sys.ProcSys.kill(who.pid.to_i32(), std.sys.SIGKILL)
     }
@@ -237,7 +237,9 @@ priv fn say_lost(who: Who, what: str, lost: u64, how: str) needs { std.os.Libc }
 }
 
 /// Clients may come in once every holder has said what it runs. What none of them has is lost.
-priv fn all_met(mut c: Core) needs { std.sys.Clock, std.os.Libc, std.sys.Fs, std.sys.Process } {
+priv fn all_met(
+    mut c: Core,
+) needs { std.sys.Clock, std.os.Libc, std.sys.Fs, std.sys.Process, bc.system.Sys } {
     if c.welcomed { return }
     for h in 0..c.holders.len() {
         if !c.holders[h].met || !c.holders[h].expected.is_empty() { return }
@@ -255,7 +257,7 @@ priv fn relinked(
     mut c: Core,
     h: u64,
     now: u64,
-) -> bool needs { bc.native.Quic, std.sys.Clock, std.os.Libc, std.sys.Fs, std.sys.Net } {
+) -> bool needs { bc.native.Quic, std.sys.Clock, std.os.Libc, std.sys.Fs, std.sys.Net, bc.system.Sys } {
     if !may_ask_again(c.holders[h], now) { return false }
     let fd = bc.local.reconnect(c.holders[h].path) catch {
         std.sys.IoError { .. } => { return false },
@@ -275,7 +277,7 @@ priv fn relinked(
 fn hear_sense(
     mut c: Core,
     h: u64,
-) -> bool needs { std.sys.Clock, std.sys.Fs, std.os.Libc, std.sys.Process } fails { BadHolder } {
+) -> bool needs { std.sys.Clock, std.sys.Fs, std.os.Libc, std.sys.Process, bc.system.Sys } fails { BadHolder } {
     hear(mut c, h) catch {
         BadHolder {} => {
             if !may_ask_again(c.holders[h], std.sys.Clock.now()) { fail BadHolder {} }
@@ -305,7 +307,7 @@ priv fn link(mut l: Link, move conn: bc.conn.Conn, now: u64) needs { std.sys.Net
 /// Starts a holder once there is something for it. The connection is its first one, so nobody can come between.
 priv fn bring_holder(
     mut c: Core,
-) needs { std.sys.Clock, std.sys.Env, std.sys.Net, std.sys.Unix, std.sys.ProcSys, std.sys.Fs, std.os.Libc, std.sys.Process } {
+) needs { std.sys.Clock, std.sys.Env, std.sys.Net, std.sys.Unix, std.sys.ProcSys, std.sys.Fs, std.os.Libc, std.sys.Process, bc.system.Sys } {
     let now = std.sys.Clock.now()
     if !lacks_holder(c) || now < c.keeper.again_at { return }
     c.keeper.again_at = now
@@ -355,7 +357,7 @@ priv fn shed(mut c: Core) {
 priv fn sweep_due(
     mut c: Core,
     now: u64,
-) needs { std.sys.ProcSys, std.sys.Net, std.sys.Unix, std.os.Libc } {
+) needs { std.sys.ProcSys, std.sys.Net, std.sys.Unix, std.os.Libc, bc.system.Sys } {
     c.keeper.ending.retain { pid => !bc.child.reaped(pid) }
     if !c.keeper.sweeper.is_empty() {
         if c.keeper.sweeper[0].deadline is .Some(d) && d <= now {
@@ -399,7 +401,7 @@ priv fn attend_sweeper(mut c: Core) needs { std.sys.Net, std.sys.Poll } {
 /// spoken: until then nobody can use what it says.
 priv fn settle_holder(
     mut c: Core,
-) needs { std.sys.Clock, std.sys.Env, std.sys.Net, std.sys.Unix, std.sys.ProcSys, std.sys.Poll, std.sys.Fs, std.os.Libc, std.sys.Process } fails { std.sys.IoError } {
+) needs { std.sys.Clock, std.sys.Env, std.sys.Net, std.sys.Unix, std.sys.ProcSys, std.sys.Poll, std.sys.Fs, std.os.Libc, std.sys.Process, bc.system.Sys } fails { std.sys.IoError } {
     let ends = bc.conn.Watch { read: true, write: false, hangup: true }
     if !c.keeper.sweeper.is_empty() {
         let have = c.keeper.sweeper[0].watch
@@ -431,7 +433,7 @@ priv fn settle_holder(
 priv fn bye_due(
     mut c: Core,
     now: u64,
-) needs { std.sys.ProcSys, std.sys.Fs } {
+) needs { std.sys.ProcSys, std.sys.Fs, bc.system.Sys } {
     if !c.keeper.bye { return }
     let late = c.stop_by is .Some(by) && now >= by
     if any_holder(c) {

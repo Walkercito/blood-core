@@ -100,7 +100,7 @@ priv fn right_to_send(force: bool, agent: bool) -> bc.space.Level {
 
 /// Whether the program that has terminal `t` now is the one that reported the status. Read fresh each time: the record
 /// of the foreground is late.
-priv fn is_agent(t: bc.term.Term) -> bool needs { std.sys.Fs } {
+priv fn is_agent(t: bc.term.Term) -> bool needs { std.sys.Fs, bc.system.Sys } {
     if !t.up() || !t.info.reported || t.info.status is .None { return false }
     let .Some(pid) = t.info.pid else { return false }
     let .Some(reporter) = t.reporter else { return false }
@@ -109,7 +109,7 @@ priv fn is_agent(t: bc.term.Term) -> bool needs { std.sys.Fs } {
 }
 
 /// The leader of the foreground in the terminal of `pid`.
-priv fn in_front(pid: u32) -> Option<Reporter> needs { std.sys.Fs } {
+priv fn in_front(pid: u32) -> Option<Reporter> needs { std.sys.Fs, bc.system.Sys } {
     leader_of(pid)?.reporter()
 }
 
@@ -119,7 +119,9 @@ priv fn author(c: Core, client: u64, full: bool) -> Option<Author> {
 }
 
 /// Why nothing of `by` may be typed in terminal `i` now.
-priv fn bar(c: Core, i: u64, by: Author) -> Option<bc.api.Refusal> needs { std.sys.Fs } {
+priv fn bar(c: Core, i: u64, by: Author) -> Option<
+    bc.api.Refusal,
+> needs { std.sys.Fs, bc.system.Sys } {
     let needed = if by.full { bc.space.Level.Full } else {
         right_to_send(false, is_agent(c.terms[i]))
     }
@@ -146,7 +148,7 @@ priv fn member_params(
     from: Origin,
     row: Method,
     p: std.json.Cursor,
-) -> str needs { std.sys.Fs } fails { bc.api.Refusal, std.json.Bad } {
+) -> str needs { std.sys.Fs, bc.system.Sys } fails { bc.api.Refusal, std.json.Bad } {
     let forced = row.name == "terminal.send"
         && try { p.decode<bc.ask.Send>()?.force } catch {
             std.json.Bad { .. } => false,

@@ -164,7 +164,7 @@ priv fn types_at(c: Core, i: u64) -> Option<u64> {
     .Some(c.terms[i].typed_until)
 }
 
-priv fn type_due(mut c: Core, now: u64) needs { std.sys.Clock, std.sys.Fs } {
+priv fn type_due(mut c: Core, now: u64) needs { std.sys.Clock, std.sys.Fs, bc.system.Sys } {
     for i in 0..c.terms.len() {
         while types_at(c, i) is .Some(at) && at <= now {
             let settling = c.terms[i].queue[0].hold is .Some(hold) && hold.settle is .Some(_)
@@ -251,7 +251,11 @@ priv fn take_back(mut c: Core, client: u64, request: Option<str>) {
     }
 }
 
-priv fn type_next(mut c: Core, i: u64, now: u64) needs { std.sys.Clock, std.sys.Fs } {
+priv fn type_next(
+    mut c: Core,
+    i: u64,
+    now: u64,
+) needs { std.sys.Clock, std.sys.Fs, bc.system.Sys } {
     let ticket = c.terms[i].queue[0].ticket
     if c.terms[i].queue[0].by is .Some(by) && bar(c, i, by) is .Some(why) {
         let left = if held(c.terms[i], ticket) { "nothing was typed" } else {

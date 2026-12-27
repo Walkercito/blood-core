@@ -92,7 +92,11 @@ priv fn park(
 
 /// Terminal `i` has a program, maybe in place of one it lost. A program met again, over a new connection to its
 /// holder or by the next core, is no news.
-priv fn started(mut c: Core, i: u64, pid: u32) needs { std.sys.Fs, std.sys.Clock } {
+priv fn started(
+    mut c: Core,
+    i: u64,
+    pid: u32,
+) needs { std.sys.Fs, std.sys.Clock, bc.system.Sys } {
     let info = c.terms[i].info.clone()
     c.terms[i].info.pid = .Some(pid)
     c.terms[i].start_by = .None
@@ -156,7 +160,7 @@ priv fn failed_again(
 priv fn revive_due(
     mut c: Core,
     now: u64,
-) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Random } {
+) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Random, bc.system.Sys } {
     for i in 0..c.terms.len() {
         if c.stopping || !(c.terms[i].revive_at is .Some(at) && at <= now) { continue }
         if !knows_desktop(mut c, now) { return }
@@ -195,7 +199,7 @@ priv fn revive(
     mut c: Core,
     i: u64,
     way: Option<Restart>,
-) needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Random } {
+) needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Random, bc.system.Sys } {
     let settings = c.config.last
     let argv = settings.command()
     let cwd = folder_of(c.terms[i])

@@ -1,15 +1,18 @@
 namespace bc.holder
 
+/// Short, because a socket of macOS holds only 8 KiB, and the holder and its core take turns here.
+const TURN_NS: u64 = 1000000
+
 priv struct Seen { kind: u8, id: u32, payload: Vec<u8> }
 
 priv fn until(mut h: Holder, mut core: bc.conn.Conn, id: u32, kind: u8) -> Vec<
     Seen,
-> needs { std.sys.Poll, std.sys.Net, std.sys.Clock, pty.PtySys, std.os.Libc, bc.pidfd.Sys, bc.group.Sys, std.sys.ProcSys, bc.native.Quic } fails { std.sys.IoError, bc.frame.TooLong } {
+> needs { std.sys.Poll, std.sys.Net, std.sys.Clock, pty.PtySys, std.os.Libc, bc.system.Sys, bc.group.Sys, std.sys.ProcSys, bc.native.Quic } fails { std.sys.IoError, bc.frame.TooLong } {
     let seen: Vec<Seen> = []
     let deadline = std.sys.Clock.now() + 5000000000
     while std.sys.Clock.now() < deadline {
         core.flush()
-        h.step(.Some(20000000))?
+        h.step(.Some(TURN_NS))?
         core.fill()
         while bc.frame.next(core.rx, 0)? is .Some(head) {
             let done = head.kind == kind && head.channel == id
@@ -54,10 +57,10 @@ test "programs outlive the core and the next core gets their output and exit" {
         bc.native.Quic,
         std.os.Libc,
         pty.PtySys,
-        bc.pidfd.Sys,
+        bc.system.Sys,
         bc.group.Sys,
     } {
-        let dir = std.test.TempDir.with_prefix("bc")?
+        let dir = std.test.TempDir.new_in("/tmp", "bc")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = "${dir.path()}/holder.sock"
         let h = Holder.open(bc.local.listen(path)?)?
@@ -105,10 +108,10 @@ test "output printed just before the exit survives a core that is slow to read" 
         bc.native.Quic,
         std.os.Libc,
         pty.PtySys,
-        bc.pidfd.Sys,
+        bc.system.Sys,
         bc.group.Sys,
     } {
-        let dir = std.test.TempDir.with_prefix("bc")?
+        let dir = std.test.TempDir.new_in("/tmp", "bc")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = "${dir.path()}/holder.sock"
         let h = Holder.open(bc.local.listen(path)?)?
@@ -133,7 +136,7 @@ test "output printed just before the exit survives a core that is slow to read" 
 /// Reads until nothing comes for `quiet_ns`, so that what would come too late is seen too.
 priv fn rest(mut h: Holder, mut core: bc.conn.Conn, quiet_ns: u64) -> Vec<
     Seen,
-> needs { bc.native.Quic, std.sys.Poll, std.sys.Net, std.sys.Clock, pty.PtySys, std.os.Libc, bc.pidfd.Sys, bc.group.Sys, std.sys.ProcSys } fails { std.sys.IoError, bc.frame.TooLong } {
+> needs { bc.native.Quic, std.sys.Poll, std.sys.Net, std.sys.Clock, pty.PtySys, std.os.Libc, bc.system.Sys, bc.group.Sys, std.sys.ProcSys } fails { std.sys.IoError, bc.frame.TooLong } {
     let seen: Vec<Seen> = []
     let deadline = std.sys.Clock.now() + quiet_ns
     while std.sys.Clock.now() < deadline {
@@ -166,10 +169,10 @@ test "a program that ends while another floods gives all its output, then its ex
         std.sys.ProcSys,
         std.os.Libc,
         pty.PtySys,
-        bc.pidfd.Sys,
+        bc.system.Sys,
         bc.group.Sys,
     } {
-        let dir = std.test.TempDir.with_prefix("bc")?
+        let dir = std.test.TempDir.new_in("/tmp", "bc")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = "${dir.path()}/holder.sock"
         let h = Holder.open(bc.local.listen(path)?)?
@@ -200,10 +203,10 @@ test "a program has its input in the step that hears it" {
         bc.native.Quic,
         std.os.Libc,
         pty.PtySys,
-        bc.pidfd.Sys,
+        bc.system.Sys,
         bc.group.Sys,
     } {
-        let dir = std.test.TempDir.with_prefix("bc")?
+        let dir = std.test.TempDir.new_in("/tmp", "bc")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = "${dir.path()}/holder.sock"
         let h = Holder.open(bc.local.listen(path)?)?
@@ -220,6 +223,7 @@ test "a program has its input in the step that hears it" {
     }
 }
 
+/// macOS closes the terminal for all when its first program ends, so there is nothing to wait for.
 test "a program that outlives the first one of its terminal adds nothing after the exit" {
     provide {
         bc.native.Quic,
@@ -227,10 +231,10 @@ test "a program that outlives the first one of its terminal adds nothing after t
         std.sys.ProcSys,
         std.os.Libc,
         pty.PtySys,
-        bc.pidfd.Sys,
+        bc.system.Sys,
         bc.group.Sys,
     } {
-        let dir = std.test.TempDir.with_prefix("bc")?
+        let dir = std.test.TempDir.new_in("/tmp", "bc")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = "${dir.path()}/holder.sock"
         let h = Holder.open(bc.local.listen(path)?)?
@@ -248,8 +252,8 @@ test "a program that outlives the first one of its terminal adds nothing after t
         )
         let began = std.sys.Clock.now()
         assert text(until(mut h, mut core, 1, EXITED)?, OUTPUT) == "BEFORE"
-        assert std.sys.Clock.now() - began >= EXIT_DRAIN_NS
-        assert rest(mut h, mut core, 600000000)?.is_empty()
+        assert std.os.target() is .MacOs || std.sys.Clock.now() - began >= EXIT_DRAIN_NS
+        assert rest(mut h, mut core, 1000000000)?.is_empty()
         assert std.sys.Fs.exists(tried)?
 
         let next = bc.conn.Conn.new(std.sys.Unix.connect(path)?)
@@ -277,10 +281,10 @@ test "a core that stops reading does not hold up the next one, which gets the la
         std.sys.ProcSys,
         std.os.Libc,
         pty.PtySys,
-        bc.pidfd.Sys,
+        bc.system.Sys,
         bc.group.Sys,
     } {
-        let dir = std.test.TempDir.with_prefix("bc")?
+        let dir = std.test.TempDir.new_in("/tmp", "bc")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = "${dir.path()}/holder.sock"
         let h = Holder.open(bc.local.listen(path)?)?
@@ -325,10 +329,10 @@ test "what a replaced core still says does not reach the holder" {
         std.sys.ProcSys,
         std.os.Libc,
         pty.PtySys,
-        bc.pidfd.Sys,
+        bc.system.Sys,
         bc.group.Sys,
     } {
-        let dir = std.test.TempDir.with_prefix("bc")?
+        let dir = std.test.TempDir.new_in("/tmp", "bc")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = "${dir.path()}/holder.sock"
         let h = Holder.open(bc.local.listen(path)?)?
@@ -355,10 +359,10 @@ test "the next core learns how much a program printed, also when the holder has 
         std.sys.ProcSys,
         std.os.Libc,
         pty.PtySys,
-        bc.pidfd.Sys,
+        bc.system.Sys,
         bc.group.Sys,
     } {
-        let dir = std.test.TempDir.with_prefix("bc")?
+        let dir = std.test.TempDir.new_in("/tmp", "bc")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = "${dir.path()}/holder.sock"
         let h = Holder.open(bc.local.listen(path)?)?

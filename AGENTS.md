@@ -14,20 +14,20 @@
 
 ## Layout
 
-A directory does not change a namespace: every file in `core/` except `term`, `rest`, `status`, `person`, `paint` and `wheel` (all `bc.term`), `images`, `scan`, `stitch`, `report`, `resume`, `launch`, `login`, `manager`, `service`, `owner`, `child`, `guard` (also `bc.child`), `server` and `supervise` (also `bc.server`) is `bc.core`. Tests sit next to their module as `*_tests.blood`.
+A directory does not change a namespace: every file in `core/` except `term`, `rest`, `status`, `person`, `paint` and `wheel` (all `bc.term`), `images`, `scan`, `stitch`, `report`, `resume`, `launch`, `login`, `manager`, `service`, `owner`, `child`, `guard` (also `bc.child`), `launchd`, `server` and `supervise` (also `bc.server`) is `bc.core`. Tests sit next to their module as `*_tests.blood`.
 
 - `main.blood`: the entry; picks the client, the core or the holder.
 - `core/`: serves clients, parses screens, keeps the records, holds the lines to other machines. `table.blood` has each method once: add one there, with its record in `shared/ask.blood`, and the schema follows. Its `guest` column is all that a machine may ask of this core.
 - `holder/`: owns the PTYs and the programs, and knows nothing else.
 - `client/`: the command line and the viewer.
-- `shared/`: the protocols, the records of the API, framing, connections and session paths. Only `reach.blood` knows ssh.
+- `shared/`: the protocols, the records of the API, framing, connections and session paths. Only `reach.blood` knows ssh, and only `system.blood` (`bc.system`) what Linux and macOS do differently.
 - `link/` (`bc.quic`), `space/`, `net/`: other machines without ssh. QUIC with its C code, the signed log of members and rights, and one node for each space; `net/README.md` has the decisions and limits. Only `core/spaces.blood` and `client/relay.blood` run nodes; `network.blood`, `invites.blood` and `admin.blood` hold their methods, `rights.blood` asks what a member may do, and `lookups.blood` looks up names beside the loop. `space/` has no sockets.
 - `lab/`: the program of the proofs (`bc.lab`), not part of `bc`.
 - `scripts/`: `check.sh`, and the end-to-end scenarios with their harness. `build.sh` is the one place that says how `bc` is built; `native.sh`, which it calls, makes OpenSSL and ngtcp2 from pinned sources once; `proof.sh` runs the network cases in namespaces, so run it after a change in `link/`, `space/`, `net/` or `core/spaces.blood`.
 
 ## Checks
 
-- `scripts/check.sh`: format, native parts, lint, unit tests and all scenarios. `lint`, `test` or `scenarios` after it runs one part, as the CI does. They need `python3` (3.14), `zsh` and `unshare`. `python3 -B scripts/e2e.py ./bc NAME...` runs single scenarios.
+- `scripts/check.sh`: format, native parts, lint, unit tests and all scenarios. `lint`, `test` or `scenarios` after it runs one part, as the CI does. They need `python3` (3.14), `zsh` and `unshare`. `python3 -B scripts/e2e.py ./bc NAME...` runs single scenarios. On a Mac the unit tests also need the addresses that `ci.yml` adds to `lo0`.
 - `scripts/proof.sh [CASE...]`: the network cases, about a minute. It needs `unshare`, `ip`, `nft`, `tc`, `ss` and `cc`, but no root, and touches only its own namespaces.
 - `scripts/profile.sh`: makes `scripts/bc.profdata` again, in about a minute. The compiler makes the code small, except where this profile says that it runs often. An old profile is safe: a function that changed since is only built without it, so small and slower, and the build counts it as `stale`. Make it again before a release, after a change in the code that draws, reads output or answers requests, and when the build names stale functions that run often. It needs `llvm-profdata` and no network. `scripts/build.sh bc off` builds without it.
 - The test suite of herdr-core is not in this repository: the maintainer runs it against `bc` before a release.
@@ -48,7 +48,8 @@ Blood is pre-1.0 and changes often, so trust the installed toolchain over memory
 - `linear` values are consumed on every exit, `?` included: use `defer X.close(move x)`.
 - To mutate a `Vec` of linear elements, index it (`v[i].field`). A `for x in mut v` loop is refused.
 - `$name` in a string interpolates; write `$$` for a dollar sign.
-- There is no SIGCHLD: `bc.pidfd` gives a descriptor that is readable when a child exits (Linux only).
+- There is no SIGCHLD: `bc.system.exit_of` gives a descriptor that is readable when a child exits.
+- `@target(os = "macos")` marks a foreign function of one system. Call it only inside `if std.os.target() is .MacOs { … }`: the compiler refuses one that the other system can reach.
 
 ## Standards
 

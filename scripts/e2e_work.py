@@ -11,7 +11,7 @@ import time
 
 import harness
 from e2e_config import config
-from harness import Bc, alive, cpu_s, memory_mb, proc, until
+from harness import Bc, alive, cpu_s, ignored, memory_mb, proc, until
 
 MB = 1 << 20
 
@@ -111,18 +111,16 @@ def exec_leaves_nothing(bc):
 
 
 def who_starts_the_core_does_not_choose_the_signals_of_programs(bc):
-    subprocess.run(["env", "--ignore-signal=HUP,INT,CHLD", bc.bin, "ls"], env=bc.env, check=True, capture_output=True, timeout=harness.PATIENCE)
+    def deaf():
+        for one in (signal.SIGHUP, signal.SIGINT, signal.SIGCHLD):
+            signal.signal(one, signal.SIG_IGN)
+    subprocess.run([bc.bin, "ls"], env=bc.env, preexec_fn=deaf, check=True, capture_output=True, timeout=harness.PATIENCE)
     assert "HUP" in ignored(bc.core()) and "HUP" in ignored(bc.holder()), "the core and the holder go on ignoring it, as nohup wants"
-    asks = ["sh", "-c", "grep SigIgn /proc/self/status; exit 3"]
-    assert int(bc("exec", *asks, code=3).split()[1], 16) == 0
+    asks = ["sh", "-c", "sh -c 'exec ps -o ignored= -p $$'; exit 3"]
+    assert int(bc("exec", *asks, code=3).split()[0], 16) == 0
     bc("run", "--name", "x", "--", *asks[:2], asks[2].replace("exit", "sleep 0.1; exit"), code=None)
     until(lambda: bc.json("get", "x").get("exit_code") == 3, "the exit code of a terminal")
-    assert int(bc("read", "x").split()[1], 16) == 0
-
-
-def ignored(pid):
-    mask = int(next(line for line in proc(pid, "status").splitlines() if line.startswith("SigIgn")).split()[1], 16)
-    return {one.name.removeprefix("SIG") for one in signal.Signals if mask >> one - 1 & 1}
+    assert int(bc("read", "x").split()[0], 16) == 0
 
 
 def what_exec_leaves_has_time_to_close(bc):

@@ -5,7 +5,7 @@ const STDOUT: i32 = 1
 
 /// Opens the same terminal once more, so that writes which do not wait stay a matter of this process: the
 /// flag for that is shared with everyone who has the standard output.
-const OWN_STDOUT: str = "/proc/self/fd/1"
+const OWN_STDOUT: str = "/dev/fd/1"
 const KEYBOARD: std.sys.Token = std.sys.Token { raw: 0 }
 const CORE: std.sys.Token = std.sys.Token { raw: 1 }
 const SIGNALS: std.sys.Token = std.sys.Token { raw: 2 }

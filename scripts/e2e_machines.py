@@ -96,7 +96,7 @@ def ssh_logs_in_once_and_is_shared(a):
         assert one.run.wait(20) == 0
         assert a("machine", "add", "lab", "--session", "e2e", code=1)
         a("machine", "rm", "box")
-        until(lambda: not any(b"ssh" in open(f"/proc/{p}/cmdline", "rb").read() for p in a.processes()), "the shared login to end")
+        until(lambda: not any("ssh" in proc(p, "cmdline") for p in a.processes()), "the shared login to end")
 
 
 def has_ipv6():

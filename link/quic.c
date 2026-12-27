@@ -190,6 +190,19 @@ void bq_from_sockaddr(const struct sockaddr_in6 *in, bq_addr *out) {
     memset(out->near, 0, 16);
 }
 
+int bq_from_any(const struct sockaddr *in, bq_addr *out) {
+    struct sockaddr_in6 sa = {.sin6_family = AF_INET6};
+    if (in->sa_family == AF_INET) {
+        const struct sockaddr_in *v4 = (const struct sockaddr_in *)in;
+        sa.sin6_port = v4->sin_port;
+        sa.sin6_addr.s6_addr[10] = sa.sin6_addr.s6_addr[11] = 0xff;
+        memcpy(sa.sin6_addr.s6_addr + 12, &v4->sin_addr, 4);
+    } else if (in->sa_family == AF_INET6) sa = *(const struct sockaddr_in6 *)in;
+    else return 0;
+    bq_from_sockaddr(&sa, out);
+    return 1;
+}
+
 typedef struct {
     struct sockaddr_in6 near, far;
 } ends;
@@ -216,12 +229,19 @@ static void from_path(const ngtcp2_path *path, int client, bq_addr *out) {
 }
 
 int32_t bq_udp_tune(int32_t fd, uint32_t buffer) {
-    int probe = IPV6_PMTUDISC_PROBE, probe4 = IP_PMTUDISC_PROBE, size = (int)buffer, on = 1;
+    int size = (int)buffer, on = 1;
     setsockopt(fd, IPPROTO_IPV6, IPV6_RECVPKTINFO, &on, sizeof on);
-    setsockopt(fd, IPPROTO_IP, IP_MTU_DISCOVER, &probe4, sizeof probe4);
     setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &size, sizeof size);
     setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &size, sizeof size);
+#ifdef __APPLE__
+    setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof on);
+    setsockopt(fd, IPPROTO_IP, IP_DONTFRAG, &on, sizeof on);
+    return setsockopt(fd, IPPROTO_IPV6, IPV6_DONTFRAG, &on, sizeof on);
+#else
+    int probe = IPV6_PMTUDISC_PROBE, probe4 = IP_PMTUDISC_PROBE;
+    setsockopt(fd, IPPROTO_IP, IP_MTU_DISCOVER, &probe4, sizeof probe4);
     return setsockopt(fd, IPPROTO_IPV6, IPV6_MTU_DISCOVER, &probe, sizeof probe);
+#endif
 }
 
 uint32_t bq_udp_port(int32_t fd) {
@@ -235,16 +255,10 @@ uint32_t bq_local_addrs(bq_addr *out, size_t cap) {
     uint32_t n = 0;
     if (getifaddrs(&all) != 0) return 0;
     for (struct ifaddrs *a = all; a && n < cap; a = a->ifa_next) {
-        struct sockaddr_in6 sa = {.sin6_family = AF_INET6};
         if (!a->ifa_addr || !(a->ifa_flags & IFF_UP) || (a->ifa_flags & IFF_LOOPBACK)) continue;
-        if (a->ifa_addr->sa_family == AF_INET) {
-            sa.sin6_addr.s6_addr[10] = sa.sin6_addr.s6_addr[11] = 0xff;
-            memcpy(sa.sin6_addr.s6_addr + 12, &((struct sockaddr_in *)a->ifa_addr)->sin_addr, 4);
-        } else if (a->ifa_addr->sa_family == AF_INET6) {
-            memcpy(&sa.sin6_addr, &((struct sockaddr_in6 *)a->ifa_addr)->sin6_addr, 16);
-            if (IN6_IS_ADDR_LINKLOCAL(&sa.sin6_addr)) continue;
-        } else continue;
-        bq_from_sockaddr(&sa, &out[n++]);
+        if (!bq_from_any(a->ifa_addr, &out[n]) || IN6_IS_ADDR_LINKLOCAL((struct in6_addr *)out[n].ip)) continue;
+        out[n].port = out[n].scope = 0;
+        n++;
     }
     freeifaddrs(all);
     return n;
@@ -264,11 +278,10 @@ int64_t bq_udp_recv(int32_t fd, uint8_t *buf, size_t cap, bq_addr *from) {
         .msg_control = &note, .msg_controllen = sizeof note,
     };
     ssize_t n;
-    do n = recvmsg(fd, &msg, MSG_DONTWAIT | MSG_TRUNC);
+    do n = recvmsg(fd, &msg, MSG_DONTWAIT);
     while (n < 0 && errno == EINTR);
     if (n < 0) return errno == EAGAIN ? -1 : 0;
-    if ((size_t)n > cap || sa.sin6_family != AF_INET6) return 0;
-    bq_from_sockaddr(&sa, from);
+    if ((msg.msg_flags & MSG_TRUNC) || !bq_from_any((struct sockaddr *)&sa, from)) return 0;
     for (struct cmsghdr *h = CMSG_FIRSTHDR(&msg); h; h = CMSG_NXTHDR(&msg, h)) {
         if (h->cmsg_level != IPPROTO_IPV6 || h->cmsg_type != IPV6_PKTINFO) continue;
         memcpy(from->near, CMSG_DATA(h) + offsetof(struct in6_pktinfo, ipi6_addr), 16);
@@ -291,6 +304,17 @@ int32_t bq_udp_send(int32_t fd, const uint8_t *buf, size_t len, const bq_addr *t
         note.head.cmsg_type = IPV6_PKTINFO;
         note.head.cmsg_len = CMSG_LEN(sizeof(struct in6_pktinfo));
         memcpy(CMSG_DATA(&note.head) + offsetof(struct in6_pktinfo, ipi6_addr), to->near, 16);
+#ifdef __APPLE__
+        if (IN6_IS_ADDR_V4MAPPED(&sa.sin6_addr)) {
+            struct in_pktinfo v4 = {0};
+            memcpy(&v4.ipi_spec_dst, to->near + 12, 4);
+            msg.msg_controllen = CMSG_SPACE(sizeof v4);
+            note.head.cmsg_level = IPPROTO_IP;
+            note.head.cmsg_type = IP_PKTINFO;
+            note.head.cmsg_len = CMSG_LEN(sizeof v4);
+            memcpy(CMSG_DATA(&note.head), &v4, sizeof v4);
+        }
+#endif
     }
     do n = sendmsg(fd, &msg, MSG_DONTWAIT | MSG_NOSIGNAL);
     while (n < 0 && errno == EINTR);

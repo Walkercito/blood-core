@@ -16,9 +16,7 @@ const INTERACTIVE: Vec<str> = ["-l", "-i", "-li", "-il", "--login"]
 const OTHERS: u32 = 63
 const SIGPIPE: i32 = 13
 const DEFAULT_ACTION: u64 = 0
-const HERE: i64 = -100
 const E2BIG: i32 = 7
-const NO_REPLACE: i64 = 1
 
 /// What the helper starts, and the shell for when it cannot.
 @derive(std.Json)
@@ -121,13 +119,13 @@ pub fn shown(word: str) -> str { if is_name(file_name(word)) { HIDDEN } else { w
 pub fn run(
     path: str,
     first: bool,
-) needs { std.sys.Fs, std.sys.Env, std.sys.ProcSys, std.os.Libc, std.sys.Process, bc.child.Linux } {
+) needs { std.sys.Fs, std.sys.Env, std.sys.ProcSys, std.os.Libc, std.sys.Process, bc.system.Sys } {
     let shell: Vec<str> = [std.sys.Env.var_non_empty("SHELL") ?? "/bin/sh"]
     try {
         provide { std.mem.Arena } {
             let launch = take(path)?
             if !launch.shell.is_empty() { shell = launch.shell.clone() }
-            bc.child.Linux.chdir(std.ffi.CStr.from_str(launch.cwd)?)?
+            bc.system.Sys.chdir(std.ffi.CStr.from_str(launch.cwd)?)?
             become(launch.argv, .Some(launch.cwd.clone()))?
         }
     } catch { _ => { std.os.eprint("bc: could not resume the program\n") ?? () } }
@@ -137,20 +135,13 @@ pub fn run(
 /// Reads and removes a launch file. Only one caller ever gets it, and only when nobody else can have written it.
 priv fn take(
     path: str,
-) -> Launch needs { std.mem.Arena, std.sys.Fs, std.os.Libc, std.sys.Process, bc.child.Linux } fails { std.Malformed, std.sys.IoError, std.os.Errno, std.json.Bad } {
+) -> Launch needs { std.mem.Arena, std.sys.Fs, std.os.Libc, std.sys.Process, bc.system.Sys } fails { std.Malformed, std.sys.IoError, std.os.Errno, std.json.Bad } {
     let dir = std.path.parent(path) ?? ""
     if !dir.starts_with("/") || !is_name(file_name(path)) || !bc.resume.is_private(dir) {
         fail std.os.Errno { code: std.os.EPERM }
     }
     let taken = "${std.text.strip_suffix(path, READY) ?? path}${TAKEN}"
-    bc.child.Linux.renameat2(
-        rename_call()?,
-        HERE,
-        std.ffi.CStr.from_str(path)?,
-        HERE,
-        std.ffi.CStr.from_str(taken)?,
-        NO_REPLACE,
-    )?
+    bc.system.rename_new(path, taken)?
     let fd = std.sys.Fs.open(taken, .ReadNonBlockNoFollow) catch {
         e => {
             std.sys.Fs.remove(taken) ?? ()
@@ -176,15 +167,6 @@ pub fn file_name(path: str) -> str {
         std.NotFound { .. } => { return path.clone() },
     }
     if cut.after.is_empty() { path.clone() } else { cut.after.clone() }
-}
-
-/// Not every C library that this program may meet has a name for this call.
-priv fn rename_call() -> i64 fails { std.os.Errno } {
-    match std.os.host_arch_raw() {
-        .Some(.X86_64) => 316,
-        .Some(.Aarch64) => 276,
-        _ => fail std.os.Errno { code: std.os.ENOSYS },
-    }
 }
 
 /// Returns only with the reason why it could not. A folder of `PATH` that is not absolute is left out: it would name

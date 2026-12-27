@@ -14,6 +14,7 @@ const GAP_NS: u64 = 4 * MS
 /// Pages of history, of 256 KiB each, that all terminals together have before the output of one that has none waits.
 const CROWD: u64 = 128
 const MAX_PROC: u64 = 65536
+const MAX_PID: u64 = 0x7fffffff
 
 /// Bytes of a command line that a record keeps.
 const MAX_ARGV: u64 = 4096
@@ -23,7 +24,10 @@ const SHELLS: Vec<str> = ["sh", "bash", "zsh", "fish", "nu", "dash", "ksh", "tcs
 /// Nothing says when the foreground changes. Most changes come with output, so output leads to a look. A silent
 /// one is seen when somebody asks for the record, and while somebody follows the terminal or waits for it. A quiet
 /// terminal that nobody asks about costs nothing.
-priv fn look_due(mut c: Core, now: u64) needs { std.sys.Fs, std.sys.Clock } {
+priv fn look_due(
+    mut c: Core,
+    now: u64,
+) needs { std.sys.Fs, std.sys.Clock, bc.system.Sys } {
     if follows_at(c) is .Some(at) && at <= now {
         c.look_all_at = now + c.ask_ns
         for i in 0..c.terms.len() { if is_followed(c, i) { look_again(mut c, i) } }
@@ -38,7 +42,10 @@ priv fn look_soon(mut c: Core, i: u64) needs { std.sys.Clock } {
 }
 
 /// Makes the record of terminal `i` fresh for somebody who asks.
-priv fn look_again(mut c: Core, i: u64) needs { std.sys.Fs, std.sys.Clock } {
+priv fn look_again(
+    mut c: Core,
+    i: u64,
+) needs { std.sys.Fs, std.sys.Clock, bc.system.Sys } {
     if std.sys.Clock.now() >= c.terms[i].looked_at + c.ask_ns { look(mut c, i) }
 }
 
@@ -91,7 +98,10 @@ priv fn tires(c: Core, i: u64) -> bool {
     c.terms[i].live() && (c.terms[i].stirred || c.terms[i].awake() && !watched(c, c.terms[i].id))
 }
 
-priv fn look(mut c: Core, i: u64) needs { std.sys.Fs, std.sys.Clock } {
+priv fn look(
+    mut c: Core,
+    i: u64,
+) needs { std.sys.Fs, std.sys.Clock, bc.system.Sys } {
     c.terms[i].looked_at = std.sys.Clock.now()
     c.terms[i].look_at = .None
     if !c.terms[i].up() { return }
@@ -105,7 +115,7 @@ priv fn look(mut c: Core, i: u64) needs { std.sys.Fs, std.sys.Clock } {
     if seen is .Some(found) {
         let s = found.clone()
         if s.cwd is .None && c.terms[i].said_folder is .Some(told) {
-            s.cwd = local_folder(told, proc_line("sys/kernel/hostname"))
+            s.cwd = local_folder(told, bc.system.host())
         }
         if s.cwd is .Some(cwd) { c.terms[i].folder = .Some(cwd.clone()) }
         if s.pid == pid && at_prompt(s) {
@@ -137,63 +147,78 @@ priv fn at_prompt(f: bc.api.Foreground) -> bool {
 }
 
 /// The leader of a process group, and what the kernel says about it.
-struct Leader { pid: u32, stat: str }
+struct Leader { pid: u32, name: str, start: Option<u64> }
 
 /// The leader of the process group that has the terminal of `pid`. `.None` when that has just gone.
-priv fn leader_of(pid: u32) -> Option<Leader> needs { std.sys.Fs } {
+priv fn leader_of(pid: u32) -> Option<Leader> needs { std.sys.Fs, bc.system.Sys } {
+    if std.os.target() is .MacOs {
+        let leader = front_there(pid)?
+        let facts = bc.system.facts_of(leader)
+        let name = if facts is .Some(f) { f.name() } else { bc.system.name_of(leader) }
+        let start: Option<u64> = if facts is .Some(f) { .Some(f.start()) } else { .None }
+        return .Some(Leader { pid: leader, name, start })
+    }
     let own = proc_line("${pid}/stat")
     let leader = foreground_group(own)?
-    .Some(
-        Leader { pid: leader, stat: if leader == pid { own } else { proc_line("${leader}/stat") } },
-    )
+    let stat = if leader == pid { own } else { proc_line("${leader}/stat") }
+    .Some(Leader { pid: leader, name: name_in(leader, stat), start: start_of(stat) })
+}
+
+priv fn front_there(pid: u32) -> Option<u32> needs { bc.system.Sys } {
+    let group = bc.system.facts_of(pid)?.front
+    if group == 0 || group.to_u64() > MAX_PID { .None } else { .Some(group) }
 }
 
 fn Leader.reporter(l: Leader) -> Option<Reporter> {
-    .Some(Reporter { pid: l.pid, start: start_of(l.stat)? })
+    .Some(Reporter { pid: l.pid, start: l.start? })
 }
 
 /// The name of a program. The kernel escapes some characters in `stat`, not in `comm`.
-fn Leader.name(l: Leader) -> str needs { std.sys.Fs } {
-    let name = program_name(l.stat)
-    if name.contains("\\") { proc_line("${l.pid}/comm") } else { name }
+priv fn name_in(pid: u32, stat: str) -> str needs { std.sys.Fs } {
+    let name = program_name(stat)
+    if name.contains("\\") { proc_line("${pid}/comm") } else { name }
 }
 
-priv fn foreground(pid: u32) -> Option<bc.api.Foreground> needs { std.sys.Fs } {
+priv fn foreground(pid: u32) -> Option<bc.api.Foreground> needs { std.sys.Fs, bc.system.Sys } {
     program_in_front(leader_of(pid)?)
 }
 
 /// Its group alone does not say whether something changed: a program can start another in its place, change its own
 /// arguments and go to another folder. So each look reads them all.
-priv fn program_in_front(l: Leader) -> Option<bc.api.Foreground> needs { std.sys.Fs } {
+priv fn program_in_front(l: Leader) -> Option<
+    bc.api.Foreground,
+> needs { std.sys.Fs, bc.system.Sys } {
     let leader = l.pid
-    let name = l.name()
-    if name.is_empty() { return .None }
+    if l.name.is_empty() { return .None }
     let argv: Vec<str> = []
     let left = MAX_ARGV
-    for arg in std.text.split(
-        std.text.strip_suffix(proc_text("${leader}/cmdline"), "\0") ?? "",
-        "\0",
-    ) {
+    for arg in words(leader) {
         if arg.len() > left { break }
         left -= arg.len()
         argv.push(bc.launch.shown(arg))
     }
-    let cwd: Option<str> = cwd_of(leader)
-    .Some(bc.api.Foreground { pid: leader, name, argv, cwd })
+    .Some(
+        bc.api.Foreground {
+            pid: leader,
+            name: l.name.clone(),
+            argv,
+            cwd: bc.system.folder_of(leader),
+        },
+    )
 }
 
 /// Whether another process group than the program's own has the terminal.
-priv fn has_job(t: bc.term.Term) -> bool needs { std.sys.Fs } {
+priv fn has_job(t: bc.term.Term) -> bool needs { std.sys.Fs, bc.system.Sys } {
     let .Some(pid) = t.info.pid else { return false }
-    let front = foreground_group(proc_line("${pid}/stat"))
+    let front = if std.os.target() is .MacOs { front_there(pid) } else {
+        foreground_group(proc_line("${pid}/stat"))
+    }
     front is .Some(group) && group != pid
 }
 
-/// The folder of a process. The kernel gives it whole, without links in it.
-priv fn cwd_of(pid: u32) -> Option<str> needs { std.sys.Fs } {
-    try { .Some(std.sys.Fs.read_link("/proc/${pid}/cwd")?) } catch {
-        std.sys.IoError { .. } => .None,
-    }
+priv fn words(pid: u32) -> Vec<str> needs { std.sys.Fs, bc.system.Sys } {
+    if std.os.target() is .MacOs { return bc.system.words_of(pid).0 }
+    std.text.split(std.text.strip_suffix(proc_text("${pid}/cmdline"), "\0") ?? "", "\0")
 }
 
 /// What stands between the first `(` and the last `)`.
@@ -212,7 +237,7 @@ priv fn foreground_group(stat: str) -> Option<u32> {
     )
     if fields.len() < 7 { return .None }
     let group = std.text.parse_u64(fields[6]) ?? 0
-    if group == 0 || group > 0x7fffffff { .None } else { .Some(group.to_u32()) }
+    if group == 0 || group > MAX_PID { .None } else { .Some(group.to_u32()) }
 }
 
 /// When a process started, in ticks. The name before it may hold anything, as above.

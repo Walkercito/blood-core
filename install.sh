@@ -16,18 +16,21 @@ fail() {
 
 # All of it is read before any of it runs: a download that is cut off does nothing.
 main() {
-    for tool in curl tar gzip sha256sum; do
+    for tool in curl tar gzip; do
         command -v "$tool" >/dev/null || fail "$tool is missing"
     done
     case "$(uname -s)" in
-        Linux) ;;
-        *) fail "bc runs on Linux only; on Windows, run this inside WSL" ;;
+        Linux) system=linux check=sha256sum needs="glibc 2.35 or later" ;;
+        Darwin) system=macos check="shasum -a 256" needs="macOS 15 or later" ;;
+        *) fail "bc runs on Linux and macOS; on Windows, run this inside WSL" ;;
     esac
     case "$(uname -m)" in
         x86_64 | amd64) arch=x86_64 ;;
         aarch64 | arm64) arch=arm64 ;;
         *) fail "there is no build for $(uname -m); build bc from its source" ;;
     esac
+    [ "$system-$arch" != macos-x86_64 ] || fail "there is no build for a Mac with an Intel processor"
+    command -v "${check%% *}" >/dev/null || fail "${check%% *} is missing"
     if [ -e "$bin/bc" ]; then
         was=$("$bin/bc" --version </dev/null 2>/dev/null) || was=
         case "$was" in
@@ -37,7 +40,7 @@ main() {
     fi
 
     if [ -n "${BC_VERSION:-}" ]; then from=$releases/download/v${BC_VERSION#v}; else from=$releases/latest/download; fi
-    file=bc-linux-$arch.tar.gz
+    file=bc-$system-$arch.tar.gz
     mkdir -p "$bin"
     # Beside its place and not in /tmp, where programs may not be allowed to run.
     work=$(mktemp -d "$bin/.bc-install.XXXXXX")
@@ -46,9 +49,9 @@ main() {
     for name in "$file" SHA256SUMS; do
         curl -fsSL -o "$work/$name" "$from/$name" || fail "$from/$name could not be downloaded"
     done
-    (cd "$work" && grep -F "  $file" SHA256SUMS | sha256sum -c - >/dev/null 2>&1) || fail "$file is damaged: its SHA-256 is not the published one"
+    (cd "$work" && grep -F "  $file" SHA256SUMS | $check -c - >/dev/null 2>&1) || fail "$file is damaged: its SHA-256 is not the published one"
     tar -xzf "$work/$file" -C "$work" bc
-    now=$("$work/bc" --version </dev/null) || fail "this bc does not run here: it needs glibc 2.35 or later"
+    now=$("$work/bc" --version </dev/null) || fail "this bc does not run here: it needs $needs"
 
     if [ -z "${was:-}" ]; then
         mv "$work/bc" "$bin/bc"

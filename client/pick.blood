@@ -24,7 +24,7 @@ pub fn one(
     ask: bool,
     mut look: bc.look.Look,
     s: bc.session.Session,
-) -> str needs { std.sys.Random, std.sys.Net, std.sys.Unix, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Tty, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Process, std.os.Libc, bc.pidfd.Sys, std.sys.ProcSys, bc.child.Linux, bc.native.Quic } fails { std.sys.IoError, std.json.Bad, bc.api.Refusal } {
+) -> str needs { std.sys.Random, std.sys.Net, std.sys.Unix, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Tty, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Process, std.os.Libc, bc.system.Sys, std.sys.ProcSys, bc.native.Quic } fails { std.sys.IoError, std.json.Bad, bc.api.Refusal } {
     let state = if cmd == "rm" { "finished" } else { "live" }
     let all = std.json.decode<Listed>(l.ask(s, "terminal.list", "{\"all\":true}")?)?
     let list = all.terminals.clone()

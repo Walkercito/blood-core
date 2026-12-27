@@ -14,10 +14,7 @@ const END: str = "\0${END_NAME}\0"
 const LIMIT_NS: u64 = 5000000000
 const LEAVE_NS: u64 = 1000000000
 const MAX_OUTPUT: u64 = 1048576
-const MAX_ACCOUNTS: u64 = 4194304
 const READ_SIZE: u64 = 65536
-const SYSTEM_PATH: str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
-const SYSTEM_TEMP: str = "/tmp"
 const OUT: std.sys.Token = std.sys.Token { raw: 0 }
 const ERR: std.sys.Token = std.sys.Token { raw: 1 }
 const EXIT: std.sys.Token = std.sys.Token { raw: 2 }
@@ -62,7 +59,7 @@ pub struct Unusable { why: str }
 
 /// Whether this process runs in the login shell of a core that is about to start. The variable alone does not say so:
 /// a daemon that a startup file left, and all that it starts, keep it.
-pub fn capturing() -> bool needs { std.sys.Env, std.sys.Fs } {
+pub fn capturing() -> bool needs { std.sys.Env, std.sys.Fs, bc.system.Sys } {
     std.sys.Env.var_non_empty(SELF) is .Some(_) && bc.child.guarded(bc.child.DAEMONS)
 }
 
@@ -73,7 +70,7 @@ pub fn environment(
     log: str,
 ) -> Vec<
     str,
-> needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.os.Libc, bc.pidfd.Sys, bc.child.Linux, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock } {
+> needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.os.Libc, bc.system.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock } {
     let caller = own()
     let lost = bc.variables.unreadable()
     lost.retain { name => name == "PATH" || known_before(name) }
@@ -87,7 +84,7 @@ pub fn over_ssh(
     log: str,
 ) -> Option<
     Vec<str>,
-> needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.os.Libc, bc.pidfd.Sys, bc.child.Linux, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock } {
+> needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.os.Libc, bc.system.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock } {
     let caller = own()
     if caller.contains(bc.child.SCOPE) || !REMOTE.any(|name| caller.contains(name)) {
         return .None
@@ -109,7 +106,7 @@ priv fn after_login(
     move lost: Vec<str>,
 ) -> Vec<
     str,
-> needs { std.sys.Process, std.sys.ProcSys, std.os.Libc, bc.pidfd.Sys, bc.child.Linux, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Env } {
+> needs { std.sys.Process, std.sys.ProcSys, std.os.Libc, bc.system.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Env } {
     let shell = seed.lookup("SHELL") ?? "/bin/sh"
     let found = seed.clone()
     try {
@@ -136,15 +133,15 @@ priv fn known_before(name: str) -> bool {
 priv fn person(caller: std.Map<str, str>) -> std.Map<
     str,
     str,
-> needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+> needs { std.sys.Fs, std.os.Libc, std.sys.Process, bc.system.Sys } {
     let known = std.Map<str, str>.new()
     for names in [PERSON.clone(), DESKTOP.clone(), REMOTE.clone(), bc.session.PLACES.clone()] {
         for name in names {
             if caller.lookup(name) is .Some(v) { known.insert(name.clone(), v.clone()) }
         }
     }
-    known.insert("PATH", SYSTEM_PATH.clone())
-    known.insert("TMPDIR", SYSTEM_TEMP.clone())
+    known.insert("PATH", bc.system.search_path())
+    known.insert("TMPDIR", bc.system.own_temp())
     if !["USER", "LOGNAME", "SHELL"].to_vec().all(|k| known.contains(k))
         && account() is .Some(fields) {
         for (name, at) in ACCOUNT {
@@ -157,12 +154,11 @@ priv fn person(caller: std.Map<str, str>) -> std.Map<
 }
 
 /// The line of this user in the list of accounts.
-pub fn account() -> Option<Vec<str>> needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+pub fn account() -> Option<
+    Vec<str>,
+> needs { std.sys.Fs, std.os.Libc, std.sys.Process, bc.system.Sys } {
     let .Some(me) = bc.resume.user() else { return .None }
-    let all = std.sys.Fs.read_regular_bounded("/etc/passwd", MAX_ACCOUNTS) catch {
-        std.sys.IoError { .. } => { return .None },
-    }
-    for line in std.text.split(std.text.from_utf8_lossy(all.view_of()), "\n") {
+    for line in std.text.split(bc.system.accounts(), "\n") {
         let fields = std.text.split(line, ":")
         if fields.len() == 7 && fields[2] == "${me}" { return .Some(fields) }
     }
@@ -185,7 +181,7 @@ pub fn merged(
     let folders: Vec<str> = []
     for path in [
         login.lookup("PATH") ?? "",
-        if (login.lookup("PATH") ?? "").is_empty() { SYSTEM_PATH } else { "" },
+        if (login.lookup("PATH") ?? "").is_empty() { bc.system.search_path() } else { "" },
         caller_path.clone(),
     ] {
         for folder in std.text.split(path, ":") {
@@ -230,7 +226,7 @@ pub fn unreadable_in(text: str) -> Vec<str> {
 priv fn capture(
     shell: str,
     known: std.Map<str, str>,
-) -> str needs { std.sys.Process, std.sys.ProcSys, std.os.Libc, bc.pidfd.Sys, bc.child.Linux, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Env } fails { Unusable } {
+) -> str needs { std.sys.Process, std.sys.ProcSys, std.os.Libc, bc.system.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Env } fails { Unusable } {
     try {
         let me = bc.server.program()?
         let env: Vec<str> = ["${SELF}=${me}"]

@@ -1,22 +1,24 @@
 namespace bc.child
 
 const DEV_NULL: str = "/dev/null"
-const MFD_CLOEXEC: u32 = 1
 const STDIN: i32 = 0
 const OWN_INPUT: str = "/proc/self/fd/0"
+
+/// The same on macOS, where the file has no name to know it by, but starts with a mark.
+const LEFT_MARK: str = "bc-next\n"
+const MAX_LEFT: u64 = 67108864
 
 /// How the system names the memory file that a core leaves to the next one.
 pub const NEXT: str = "bc-next"
 const LEFT: str = "/memfd:${NEXT}"
 const EVERY_SIGNAL: u64 = std.u64.MAX
 
-/// This very program, also after an update has replaced its file.
-pub const SELF: str = "/proc/self/exe"
 const STDERR: i32 = 2
 const MAX_WORD: u64 = 256
 
-/// `RLIMIT_NOFILE`, and how many files a holder or a core may want: each terminal takes some.
+/// `RLIMIT_NOFILE` of Linux and of macOS, and how many files a holder or a core may want: each terminal takes some.
 const FILES: i32 = 7
+const FILES_THERE: i32 = 8
 const WANTED_FILES: u64 = 8192
 
 /// `M_MMAP_THRESHOLD`, `M_TRIM_THRESHOLD` and `M_TOP_PAD`: from which size a buffer has pages of its own, how much the
@@ -26,31 +28,8 @@ const UNUSED: i32 = -1
 const SPARE: i32 = -2
 const LARGE: u64 = 262144
 
-/// What the kernel calls `rlimit`.
-@derive(Copy)
-@repr(C)
-pub struct Limit { soft: u64, hard: u64 }
-
 /// The word that tells a new holder that its first core is already on its standard input.
 pub const LINKED: str = "linked"
-
-pub extern service Linux {
-    fn create(name: std.ffi.CStr, flags: u32) -> i32 fails { std.os.Errno } = "memfd_create"
-    fn prctl(option: i32, ...value: u64) -> i32 fails { std.os.Errno } = "prctl"
-    fn getrlimit(what: i32, mut now: Limit) -> i32 fails { std.os.Errno } = "getrlimit"
-    fn setrlimit(what: i32, wanted: Limit) -> i32 fails { std.os.Errno } = "setrlimit"
-    fn mallopt(what: i32, value: i32) -> i32 = "mallopt"
-    fn chdir(path: std.ffi.CStr) -> i32 fails { std.os.Errno } = "chdir"
-    fn dup2(from: i32, to: i32) -> i32 fails { std.os.Errno } = "dup2"
-    fn renameat2(
-        call: i64,
-        ...from_dir: i64,
-        from: std.ffi.CStr,
-        to_dir: i64,
-        to: std.ffi.CStr,
-        flags: i64,
-    ) -> i64 fails { std.os.Errno } = "syscall"
-}
 
 /// A program with pipes in place of a terminal, behind a `guard` that ends it when this process does not live to do it.
 /// The standard library can start one too, but hides the descriptors that the loop has to watch.
@@ -65,28 +44,31 @@ pub linear struct Child {
 }
 
 /// Lets this process and all that it starts open more files, as far as the system allows it.
-pub fn raise_files() needs { Linux } {
-    let now = Limit { soft: 0, hard: 0 }
-    Linux.getrlimit(FILES, mut now) catch { std.os.Errno { .. } => { return } }
+pub fn raise_files() needs { bc.system.Sys } {
+    let files = if std.os.target() is .MacOs { FILES_THERE } else { FILES }
+    let now = bc.system.Limit { soft: 0, hard: 0 }
+    bc.system.Sys.getrlimit(files, mut now) catch { std.os.Errno { .. } => { return } }
     let soft = std.num.max(now.soft, std.num.min(now.hard, WANTED_FILES))
     if soft == now.soft { return }
-    let _ = Linux.setrlimit(FILES, Limit { soft, hard: now.hard }) catch {
+    let _ = bc.system.Sys.setrlimit(files, bc.system.Limit { soft, hard: now.hard }) catch {
         std.os.Errno { .. } => 0,
     }
 }
 
 /// Gives all of a large buffer back when it goes, and takes memory for a new one only where something is written. The
 /// runtime chooses the opposite at the first such buffer, and only then, so that one has to come first.
-pub fn use_own_pages() needs { Linux } {
+pub fn use_own_pages() needs { bc.system.Sys } {
+    if std.os.target() is .MacOs { return }
     let _ = std.bytes.Bytes.with_capacity(LARGE)
-    let _ = Linux.mallopt(OWN_PAGES, LARGE.to_i32())
-    let _ = Linux.mallopt(UNUSED, LARGE.to_i32())
+    let _ = bc.system.Sys.mallopt(OWN_PAGES, LARGE.to_i32())
+    let _ = bc.system.Sys.mallopt(UNUSED, LARGE.to_i32())
 }
 
 /// Asks the system for no more memory than is needed: what is left over gets cleared, and so taken, for the next screen,
 /// most of which stays empty.
-pub fn spare_nothing() needs { Linux } {
-    let _ = Linux.mallopt(SPARE, 0)
+pub fn spare_nothing() needs { bc.system.Sys } {
+    if std.os.target() is .MacOs { return }
+    let _ = bc.system.Sys.mallopt(SPARE, 0)
 }
 
 /// `input` goes into a file in memory, whole: a program that does not read it cannot hold up the core. `leaves` is
@@ -97,7 +79,7 @@ pub fn start(
     cwd: str,
     env: Vec<str>,
     input: Option<Vec<u8>>,
-) -> Child needs { std.sys.ProcSys, std.os.Libc, bc.pidfd.Sys, Linux, std.sys.Fs, std.sys.Net, std.sys.Unix } fails { std.sys.IoError, std.os.Errno } {
+) -> Child needs { std.sys.ProcSys, std.os.Libc, bc.system.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix } fails { std.sys.IoError, std.os.Errno } {
     let stdin = if input is .Some(bytes) { filled(c"stdin", bytes)? } else {
         std.sys.Fs.open(DEV_NULL, .Read)?
     }
@@ -109,7 +91,7 @@ pub fn start(
 pub fn start_fed(argv: Vec<str>, cwd: str, env: Vec<str>) -> (
     Child,
     std.os.Fd,
-) needs { std.sys.ProcSys, std.os.Libc, bc.pidfd.Sys, std.sys.Net, std.sys.Unix } fails { std.sys.IoError, std.os.Errno } {
+) needs { std.sys.ProcSys, std.os.Libc, bc.system.Sys, std.sys.Net, std.sys.Unix } fails { std.sys.IoError, std.os.Errno } {
     let (stdin, feed) = pipe(.Write)?
     defer std.sys.Net.close_quiet(move stdin)
     errdefer std.sys.Net.close_quiet(move feed)
@@ -123,7 +105,7 @@ priv fn start_with(
     cwd: str,
     env: Vec<str>,
     stdin: std.os.Fd,
-) -> Child needs { std.sys.ProcSys, std.os.Libc, bc.pidfd.Sys, std.sys.Net, std.sys.Unix } fails { std.sys.IoError, std.os.Errno } {
+) -> Child needs { std.sys.ProcSys, std.os.Libc, bc.system.Sys, std.sys.Net, std.sys.Unix } fails { std.sys.IoError, std.os.Errno } {
     let (out, out_end) = pipe(.Read)?
     defer std.sys.Net.close_quiet(move out_end)
     errdefer std.sys.Net.close_quiet(move out)
@@ -135,8 +117,14 @@ priv fn start_with(
     errdefer std.sys.Net.close_quiet(move life)
     let words: Vec<str> = ["bc", "guard", leaves.clone()]
     for word in argv { words.push(word.clone()) }
-    let pid = spawn(SELF, words, cwd, env, [raw(stdin), raw(out_end), raw(err_end), raw(far)])?
-    let exit = bc.pidfd.open(pid.to_u32()) catch {
+    let pid = spawn(
+        bc.system.own(),
+        words,
+        cwd,
+        env,
+        [raw(stdin), raw(out_end), raw(err_end), raw(far)],
+    )?
+    let exit = bc.system.exit_of(pid.to_u32()) catch {
         e => {
             end(pid)
             reap(pid)
@@ -144,7 +132,7 @@ priv fn start_with(
         },
     }
     std.sys.Net.set_nonblocking(life, true) ?? ()
-    Child { pid, out, err, exit: std.os.from_raw(exit), life }
+    Child { pid, out, err, exit, life }
 }
 
 /// Has the guard end the program and all that came from it. The exit then comes as for any other end.
@@ -198,8 +186,8 @@ priv fn raw(fd: std.os.Fd) -> i32 { fd.borrow().raw_fd() }
 priv fn filled(
     name: std.ffi.CStr,
     bytes: Vec<u8>,
-) -> std.os.Fd needs { Linux, std.sys.Fs, std.sys.Net } fails { std.sys.IoError, std.os.Errno } {
-    let fd = std.os.from_raw(Linux.create(name, MFD_CLOEXEC)?)
+) -> std.os.Fd needs { bc.system.Sys, std.sys.Fs, std.sys.Net, std.os.Libc } fails { std.sys.IoError, std.os.Errno } {
+    let fd = bc.system.unnamed(name)?
     errdefer std.sys.Net.close_quiet(move fd)
     let at: u64 = 0
     while at < bytes.len() { at += std.sys.Fs.write_at(fd, at, bytes.view_range(at, bytes.len()))? }
@@ -210,14 +198,16 @@ priv fn filled(
 /// file has it.
 pub fn leave_text(
     text: str,
-) needs { Linux, std.sys.Fs, std.sys.Net } fails { std.sys.IoError, std.os.Errno } {
-    let fd = filled(c"bc-next", std.bytes.of_str(text))?
+) needs { bc.system.Sys, std.sys.Fs, std.sys.Net, std.os.Libc } fails { std.sys.IoError, std.os.Errno } {
+    let mark = if std.os.target() is .MacOs { LEFT_MARK } else { "" }
+    let fd = filled(c"bc-next", std.bytes.of_str("$mark$text"))?
     defer std.sys.Net.close_quiet(move fd)
-    let _ = Linux.dup2(raw(fd), STDIN)?
+    let _ = bc.system.Sys.dup2(raw(fd), STDIN)?
 }
 
 /// Takes what `leave_text` left for this process, and empties it. Any other standard input stays as it is.
 pub fn left_text() -> Option<str> needs { std.sys.Fs, std.sys.Net } {
+    if std.os.target() is .MacOs { return left_there() }
     try {
         let from = std.sys.Fs.read_link(OWN_INPUT)?
         if !from.starts_with(LEFT) && !bc.service.left(from) { return .None }
@@ -230,6 +220,26 @@ pub fn left_text() -> Option<str> needs { std.sys.Fs, std.sys.Net } {
     }
 }
 
+/// Only a file that has no name any more and that starts with the mark is from a core. Opening it anew would share the
+/// position on macOS, so it is read by position and only its mark goes.
+priv fn left_there() -> Option<str> needs { std.sys.Fs } {
+    try {
+        let input = std.os.from_raw(STDIN)
+        defer {
+            let _ = std.os.into_raw(move input)
+        }
+        let info = std.sys.Fs.stat_fd(input)?
+        if info.kind != .File || info.nlink != 0 || info.len > MAX_LEFT { return .None }
+        let all = std.text.from_utf8_lossy(std.sys.Fs.read_exact_at(input, 0, info.len)?.view_of())
+        let text = std.text.strip_prefix(all, LEFT_MARK)?
+        std.sys.Fs.write_at(input, 0, [0u8])?
+        .Some(text)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.NotFound { .. } => .None,
+    }
+}
+
 /// The end of a pipe that this process keeps, which must not block.
 @derive(Copy, Eq)
 priv enum Mine { Read, Write }
@@ -238,11 +248,10 @@ priv enum Mine { Read, Write }
 priv fn pipe(mine: Mine) -> (
     std.os.Fd,
     std.os.Fd,
-) needs { std.sys.ProcSys, std.os.Libc } fails { std.os.Errno } {
-    let ends = std.sys.PipePair { read: -1, write: -1 }
-    std.sys.ProcSys.pipe2(mut ends, std.os.O_CLOEXEC)?
-    std.os.fcntl_nonblocking(if mine == .Read { ends.read } else { ends.write }, true) ?? ()
-    (std.os.from_raw(ends.read), std.os.from_raw(ends.write))
+) needs { std.sys.ProcSys, std.os.Libc, std.sys.Net } fails { std.os.Errno } {
+    let (read, write) = bc.system.pipe()?
+    std.os.fcntl_nonblocking(if mine == .Read { raw(read) } else { raw(write) }, true) ?? ()
+    (move read, move write)
 }
 
 /// The core ignores a broken pipe, and what its starter ignored, as `nohup` does. A program that inherits this would
@@ -288,7 +297,7 @@ priv fn worked(code: i32) fails { std.os.Errno } { if code != 0 { fail std.os.Er
 pub fn writer(name: str, args: [str], env: Vec<str>, locks: [i32]) -> (
     i32,
     std.os.Fd,
-) needs { std.sys.ProcSys, std.sys.Net, std.sys.Unix } fails { std.os.Errno, std.sys.IoError } {
+) needs { std.sys.ProcSys, std.sys.Net, std.sys.Unix, bc.system.Sys } fails { std.os.Errno, std.sys.IoError } {
     let (io, far) = std.sys.Unix.pair()?
     defer std.sys.Net.close_quiet(move far)
     errdefer std.sys.Net.close_quiet(move io)
@@ -296,7 +305,7 @@ pub fn writer(name: str, args: [str], env: Vec<str>, locks: [i32]) -> (
     for one in args { words.push(one.clone()) }
     let stdio = [raw(far), STDERR, STDERR].to_vec()
     for fd in locks { stdio.push(fd) }
-    (spawn(SELF, words, "/", env, stdio)?, move io)
+    (spawn(bc.system.own(), words, "/", env, stdio)?, move io)
 }
 
 /// Starts `argv` with one end of a socket pair as stdin and stdout, for whoever speaks with it as with a peer.

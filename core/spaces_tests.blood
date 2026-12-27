@@ -18,8 +18,7 @@ test "members of a space are machines, and their terminals have an address here"
         std.os.Libc,
         pty.PtySys,
         std.sys.ProcSys,
-        bc.pidfd.Sys,
-        bc.child.Linux,
+        bc.system.Sys,
     } {
         let s = Sites.two(bc.space.FULL)?
         defer Sites.close(move s)
@@ -45,8 +44,7 @@ test "a member that was put out loses its lines, and its name stays until a pers
         std.os.Libc,
         pty.PtySys,
         std.sys.ProcSys,
-        bc.pidfd.Sys,
-        bc.child.Linux,
+        bc.system.Sys,
     } {
         let s = Sites.two(bc.space.FULL)?
         defer Sites.close(move s)
@@ -71,8 +69,7 @@ test "a space whose address is lost or damaged stays closed, and the core works 
         std.os.Libc,
         pty.PtySys,
         std.sys.ProcSys,
-        bc.pidfd.Sys,
-        bc.child.Linux,
+        bc.system.Sys,
     } {
         let s = Sites.two(bc.space.FULL)?
         defer Sites.close(move s)
@@ -101,8 +98,7 @@ test "a core that comes back finds its spaces, names and lines again" {
         std.os.Libc,
         pty.PtySys,
         std.sys.ProcSys,
-        bc.pidfd.Sys,
-        bc.child.Linux,
+        bc.system.Sys,
     } {
         let s = Sites.two(bc.space.FULL)?
         defer Sites.close(move s)
@@ -118,7 +114,7 @@ test "a core that comes back finds its spaces, names and lines again" {
 }
 
 test "the first member with a name gets it, and nobody takes it from a machine that has it" {
-    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys } {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, bc.system.Sys } {
         let dir = std.r#test.TempDir.with_prefix("bc")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let l = load_links(dir.path(), dir.path(), "", [], 1, 0)?
@@ -143,7 +139,7 @@ test "the first member with a name gets it, and nobody takes it from a machine t
 }
 
 test "a list of machines from before the spaces still loads" {
-    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys } {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, bc.system.Sys } {
         let dir = std.r#test.TempDir.with_prefix("bc")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let old = "{\"id\":\"0123456789abcdef\",\"machines\":[{\"name\":\"box\",\"target\":\"me@box\"}]}"
@@ -162,8 +158,7 @@ test "an admin changes the rights of a member, and a change that makes no sense 
         std.os.Libc,
         pty.PtySys,
         std.sys.ProcSys,
-        bc.pidfd.Sys,
-        bc.child.Linux,
+        bc.system.Sys,
     } {
         let s = Sites.two(bc.space.FULL)?
         defer Sites.close(move s)
@@ -208,8 +203,7 @@ test "machines of a person and members of a space do not take each other's place
         std.os.Libc,
         pty.PtySys,
         std.sys.ProcSys,
-        bc.pidfd.Sys,
-        bc.child.Linux,
+        bc.system.Sys,
     } {
         let s = Sites.two(bc.space.FULL)?
         defer Sites.close(move s)
@@ -237,8 +231,7 @@ test "a member without a place reads that the space is full, and gets the next p
         std.os.Libc,
         pty.PtySys,
         std.sys.ProcSys,
-        bc.pidfd.Sys,
-        bc.child.Linux,
+        bc.system.Sys,
     } {
         let s = Sites.two(bc.space.FULL)?
         defer Sites.close(move s)
@@ -273,8 +266,7 @@ test "a core that was put out says why it is offline" {
         std.os.Libc,
         pty.PtySys,
         std.sys.ProcSys,
-        bc.pidfd.Sys,
-        bc.child.Linux,
+        bc.system.Sys,
     } {
         let s = Sites.two(bc.space.FULL)?
         defer Sites.close(move s)
@@ -297,8 +289,7 @@ test "a relay that no member can use is refused, and is named on the log when an
         std.os.Libc,
         pty.PtySys,
         std.sys.ProcSys,
-        bc.pidfd.Sys,
-        bc.child.Linux,
+        bc.system.Sys,
     } {
         let s = Sites.two(rights(.See, .See))?
         defer Sites.close(move s)
@@ -323,8 +314,7 @@ test "a relay with a name is looked up beside the loop, and a lookup that fails 
         std.os.Libc,
         pty.PtySys,
         std.sys.ProcSys,
-        bc.pidfd.Sys,
-        bc.child.Linux,
+        bc.system.Sys,
     } {
         let s = Sites.two(rights(.See, .See))?
         defer Sites.close(move s)

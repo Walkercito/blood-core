@@ -228,7 +228,7 @@ priv fn drop_record(mut c: Core, i: u64) needs { std.sys.Clock } {
 /// under way at a time, so a writer that hangs is only waited for.
 priv fn keep(
     mut c: Core,
-) needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Net, std.sys.Unix, std.sys.ProcSys, std.sys.Env, std.sys.Random } {
+) needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Net, std.sys.Unix, std.sys.ProcSys, std.sys.Env, std.sys.Random, bc.system.Sys } {
     let now = std.sys.Clock.now()
     if !c.shelf.dirty && !(c.shelf.save_at is .Some(at) && (at <= now || c.leave_by is .Some(_)))
         || !c.welcomed || c.shelf.batch is .Some(_) { return }
@@ -249,7 +249,7 @@ priv fn untouched(c: Core) -> bool {
 priv fn save(
     mut c: Core,
     screens: bool,
-) needs { std.sys.Clock, std.os.Libc, std.sys.Net, std.sys.Unix, std.sys.ProcSys } fails { std.sys.IoError } {
+) needs { std.sys.Clock, std.os.Libc, std.sys.Net, std.sys.Unix, std.sys.ProcSys, bc.system.Sys } fails { std.sys.IoError } {
     let finished: u64 = 0
     for t in c.terms { if !t.live() { finished += 1 } }
     while finished > MAX_FINISHED && oldest_finished(c) is .Some(i) {
@@ -356,7 +356,7 @@ priv fn encoded(c: Core) -> str {
 /// All up to the last save is on disk.
 priv fn save_worked(
     mut c: Core,
-) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Random } {
+) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Random, bc.system.Sys } {
     let .Some(done) = c.shelf.batch.take() else { return }
     c.shelf.written = c.shelf.sent
     c.shelf.saved_at = std.sys.Clock.now()
@@ -385,7 +385,7 @@ priv fn trim_soon(mut c: Core) needs { std.sys.Clock } {
 priv fn save_failed(
     mut c: Core,
     why: str,
-) needs { std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random } {
+) needs { std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, bc.system.Sys } {
     if c.shelf.retry_at is .None {
         std.os.eprint("bc: cannot save the records, will try again: ${why}\n") ?? ()
     }

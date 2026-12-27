@@ -52,7 +52,7 @@ test "what a killed writer left unfinished goes, also in the folder of a space" 
 }
 
 test "a stop that asks for no writer passes over no kill and no wish that was forgotten" {
-    provide { std.sys.Host, bc.native.Quic, std.os.Libc, std.sys.ProcSys } {
+    provide { std.sys.Host, bc.native.Quic, std.os.Libc, std.sys.ProcSys, bc.system.Sys } {
         let home = std.r#test.TempDir.new_in("/tmp", "bc")?
         defer std.r#test.TempDir.close_quiet(move home)
         let dir = "${home.path()}/own"

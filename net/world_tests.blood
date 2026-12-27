@@ -5,6 +5,9 @@ const MS: u64 = 1000000
 const START: u64 = 1700000000
 const PORT_WAIT: u64 = 20 * SECOND
 
+/// macOS brings a packet to the loopback a moment after it was sent, and the clock of a world does not wait for it.
+const DELIVERY_NS: u64 = 300000
+
 @derive(Eq, Show)
 struct Lost { at: str }
 
@@ -126,6 +129,7 @@ fn World.invite(
 fn World.turn(mut w: World, step: u64) needs { std.sys.Host, bc.native.Quic } {
     w.now += step
     w.wall += step
+    if std.os.target() is .MacOs { std.sys.Clock.sleep(std.time.nanos(DELIVERY_NS)) }
     for i in 0..w.cores.len() {
         if w.cores[i].node.is_empty() { continue }
         w.cores[i].node[0].link.readable(w.now)

@@ -266,7 +266,7 @@ priv fn patience(mut c: Core, seconds: Option<f64>) -> Option<
 
 priv fn due(
     mut c: Core,
-) needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.os.Libc, std.sys.Net, std.sys.Unix, std.sys.ProcSys, std.sys.Process, std.sys.Random, bc.native.Quic } {
+) needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.os.Libc, std.sys.Net, std.sys.Unix, std.sys.ProcSys, std.sys.Process, std.sys.Random, bc.native.Quic, bc.system.Sys } {
     let now = std.sys.Clock.now()
     lines_due(mut c, now)
     transfers_due(mut c, now)
@@ -315,7 +315,7 @@ priv fn delivers(c: Core, now: u64) -> bool {
     false
 }
 
-priv fn answer(mut c: Core) needs { std.sys.Clock, std.sys.Fs, std.os.Libc } {
+priv fn answer(mut c: Core) needs { std.sys.Clock, std.sys.Fs, std.os.Libc, bc.system.Sys } {
     let now = std.sys.Clock.now()
     hand_out(mut c)
     let i: u64 = 0
@@ -374,7 +374,7 @@ priv fn unsaved(c: Core, n: u64, now: u64) -> Option<bool> {
     if c.shelf.retry_at is .Some(_) { .Some(true) } else { .None }
 }
 
-priv fn verdict(mut c: Core, w: Wait, now: u64) -> Option<str> needs { std.sys.Fs } {
+priv fn verdict(mut c: Core, w: Wait, now: u64) -> Option<str> needs { std.sys.Fs, bc.system.Sys } {
     if w.goal is .Reached(n) {
         let .Some(m) = c.links.by_number(n) else { return .None }
         return if c.links.machines[m].state == "connecting" { .None } else {

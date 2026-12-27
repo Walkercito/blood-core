@@ -274,7 +274,7 @@ priv fn cut_member(mut c: Core, from: Origin) needs { std.sys.Net, std.sys.ProcS
 /// Takes what a line brought, a piece in a step. What stays there holds the sender back.
 priv fn hear_wires(
     mut c: Core,
-) needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Fs, std.os.Libc, std.sys.ProcSys, bc.native.Quic, std.sys.Random } {
+) needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Fs, std.os.Libc, std.sys.ProcSys, bc.native.Quic, std.sys.Random, bc.system.Sys } {
     if c.rooms.is_empty() { return }
     for i in 0..c.clients.len() {
         let .Some(wire) = c.clients[i].wire else { continue }

@@ -7,7 +7,7 @@ priv fn ask(
     mut disk: Writer,
     mut me: bc.conn.Conn,
     line: str,
-) -> str needs { std.sys.Poll, std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, pty.PtySys, bc.group.Sys, std.os.Libc, std.sys.ProcSys, bc.pidfd.Sys, bc.child.Linux, std.sys.Random, bc.native.Quic } fails { std.sys.IoError, BadHolder } {
+) -> str needs { std.sys.Poll, std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, pty.PtySys, bc.group.Sys, std.os.Libc, std.sys.ProcSys, bc.system.Sys, std.sys.Random, bc.native.Quic } fails { std.sys.IoError, BadHolder } {
     me.tx.push_bytes(std.bytes.of_str("${line}\n").view_of())
     let deadline = std.sys.Clock.now() + 5000000000
     while std.sys.Clock.now() < deadline {
@@ -56,10 +56,9 @@ test "a new core finds the programs of the one before it" {
         pty.PtySys,
         bc.group.Sys,
         std.sys.ProcSys,
-        bc.pidfd.Sys,
-        bc.child.Linux,
+        bc.system.Sys,
     } {
-        let dir = std.test.TempDir.with_prefix("bc")?
+        let dir = std.test.TempDir.new_in("/tmp", "bc")?
         defer std.test.TempDir.close_quiet(move dir)
         let hold = "${dir.path()}/holder.sock"
         let front = "${dir.path()}/core.sock"
@@ -162,10 +161,9 @@ test "a terminal that was removed stays removed, and one without a record is tak
         pty.PtySys,
         bc.group.Sys,
         std.sys.ProcSys,
-        bc.pidfd.Sys,
-        bc.child.Linux,
+        bc.system.Sys,
     } {
-        let dir = std.test.TempDir.with_prefix("bc")?
+        let dir = std.test.TempDir.new_in("/tmp", "bc")?
         defer std.test.TempDir.close_quiet(move dir)
         let hold = "${dir.path()}/holder.sock"
         let front = "${dir.path()}/core.sock"
@@ -240,10 +238,9 @@ test "a kept terminal that was lost too often in a row ends" {
         pty.PtySys,
         bc.group.Sys,
         std.sys.ProcSys,
-        bc.pidfd.Sys,
-        bc.child.Linux,
+        bc.system.Sys,
     } {
-        let dir = std.test.TempDir.with_prefix("bc")?
+        let dir = std.test.TempDir.new_in("/tmp", "bc")?
         defer std.test.TempDir.close_quiet(move dir)
         let hold = "${dir.path()}/holder.sock"
         let front = "${dir.path()}/core.sock"
@@ -335,12 +332,11 @@ test "a program that started counts, also when the connection broke before the h
         pty.PtySys,
         bc.group.Sys,
         std.sys.ProcSys,
-        bc.pidfd.Sys,
-        bc.child.Linux,
+        bc.system.Sys,
     } {
         let ways: Vec<(u64, bool, str)> = [(1, false, "cat"), (2, true, "kill -TERM $$$$")]
         for (cut, keep, line) in ways {
-            let dir = std.test.TempDir.with_prefix("bc")?
+            let dir = std.test.TempDir.new_in("/tmp", "bc")?
             defer std.test.TempDir.close_quiet(move dir)
             let state = "${dir.path()}"
             let front = "${state}/core.sock"

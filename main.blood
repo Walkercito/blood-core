@@ -1,7 +1,15 @@
 namespace bc
 
 /// What other programs of bc start. Their words go into a log, or to a core that shows them to a person.
-const PLUMBING: Vec<str> = ["core", "holder", "guard", "connect", bc.net.HELPER, bc.child.SWEEPER]
+const PLUMBING: Vec<str> = [
+    "core",
+    "holder",
+    "guard",
+    "connect",
+    bc.net.HELPER,
+    bc.child.SWEEPER,
+    bc.launchd.HELPER,
+]
 const STDERR: i32 = 2
 const DEFAULT_ACTION: u64 = 0
 
@@ -18,8 +26,7 @@ pub fn main() -> u8 {
         pty.PtySys,
         bc.group.Sys,
         std.sys.ProcSys,
-        bc.pidfd.Sys,
-        bc.child.Linux,
+        bc.system.Sys,
     } {
         let args = bc.args.settled(std.os.args())
         std.sys.Process.ignore_sigpipe()
@@ -52,6 +59,10 @@ pub fn main() -> u8 {
                 && args[0] == bc.launch.HELPER {
                 bc.launch.run(args[1], args.len() == 3)
                 return 1
+            }
+            if args.len() == 2 && args[0] == bc.launchd.HELPER {
+                bc.server.launched(args[1])?
+                return 0
             }
             if args.len() == 2 && args[0] == bc.login.HELPER {
                 bc.login.become(args[1])?
@@ -163,7 +174,7 @@ priv fn chosen(
 
 priv fn join(
     s: bc.session.Session,
-) needs { std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Poll, std.os.Libc, std.sys.Env, bc.pidfd.Sys, std.sys.ProcSys, bc.child.Linux, std.sys.Random, bc.native.Quic } fails { std.sys.IoError, bc.api.Refusal } {
+) needs { std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Poll, std.os.Libc, std.sys.Env, bc.system.Sys, std.sys.ProcSys, std.sys.Random, bc.native.Quic } fails { std.sys.IoError, bc.api.Refusal } {
     bc.join.run(bc.server.open(s)?)?
 }
 
