@@ -155,7 +155,9 @@ test "the start of a process is read behind any name" {
 test "a program that stands in front is found with its start" {
     provide { std.sys.Host, bc.system.Sys } {
         let me = std.sys.Process.pid()
-        let start = start_of(proc_line("${me}/stat"))
+        let start: Option<u64> = if std.os.target() is .MacOs {
+            if bc.system.facts_of(me) is .Some(f) { Option.Some(f.start()) } else { Option.None }
+        } else { start_of(proc_line("${me}/stat")) }
         assert start is .Some(at) && at > 0
         assert in_front(0x7ffffffe) is .None
     }

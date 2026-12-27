@@ -28,6 +28,9 @@ typedef int bq_check(X509_STORE_CTX *store, void *arg);
 
 void bq_to_sockaddr(const bq_addr *a, struct sockaddr_in6 *out);
 void bq_from_sockaddr(const struct sockaddr_in6 *in, bq_addr *out);
+/// Also takes an IPv4 address, and gives 0 for any other kind. macOS names the sender so on an IPv6 socket that is
+/// bound to an IPv4 address.
+int bq_from_any(const struct sockaddr *in, bq_addr *out);
 /// TLS 1.3 between raw keys only; `check` is the one place that accepts a peer.
 SSL_CTX *bq_tls_new(EVP_PKEY *key, bq_check *check);
 /// The key of a peer, or 0 when it is not an Ed25519 key.

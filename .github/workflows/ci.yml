@@ -58,6 +58,9 @@ jobs:
           [ -e /proc/uptime ] || exit 0
           up=$(cut -d. -f1 /proc/uptime)
           [ "$up" -gt 125 ] || sleep $((125 - up))
+      - name: Give the Mac the loopback addresses of the strangers in the tests, which Linux has by itself
+        if: matrix.system == 'macos'
+        run: for end in 0.{2..21} 1.{1..10} 2.1; do sudo ifconfig lo0 alias "127.0.$end"; done
       - run: scripts/check.sh test
 
   build:

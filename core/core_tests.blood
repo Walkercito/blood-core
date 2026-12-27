@@ -58,7 +58,7 @@ test "a new core finds the programs of the one before it" {
         std.sys.ProcSys,
         bc.system.Sys,
     } {
-        let dir = std.test.TempDir.with_prefix("bc")?
+        let dir = std.test.TempDir.new_in("/tmp", "bc")?
         defer std.test.TempDir.close_quiet(move dir)
         let hold = "${dir.path()}/holder.sock"
         let front = "${dir.path()}/core.sock"
@@ -163,7 +163,7 @@ test "a terminal that was removed stays removed, and one without a record is tak
         std.sys.ProcSys,
         bc.system.Sys,
     } {
-        let dir = std.test.TempDir.with_prefix("bc")?
+        let dir = std.test.TempDir.new_in("/tmp", "bc")?
         defer std.test.TempDir.close_quiet(move dir)
         let hold = "${dir.path()}/holder.sock"
         let front = "${dir.path()}/core.sock"
@@ -240,7 +240,7 @@ test "a kept terminal that was lost too often in a row ends" {
         std.sys.ProcSys,
         bc.system.Sys,
     } {
-        let dir = std.test.TempDir.with_prefix("bc")?
+        let dir = std.test.TempDir.new_in("/tmp", "bc")?
         defer std.test.TempDir.close_quiet(move dir)
         let hold = "${dir.path()}/holder.sock"
         let front = "${dir.path()}/core.sock"
@@ -336,7 +336,7 @@ test "a program that started counts, also when the connection broke before the h
     } {
         let ways: Vec<(u64, bool, str)> = [(1, false, "cat"), (2, true, "kill -TERM $$$$")]
         for (cut, keep, line) in ways {
-            let dir = std.test.TempDir.with_prefix("bc")?
+            let dir = std.test.TempDir.new_in("/tmp", "bc")?
             defer std.test.TempDir.close_quiet(move dir)
             let state = "${dir.path()}"
             let front = "${state}/core.sock"

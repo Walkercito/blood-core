@@ -57,7 +57,7 @@ test "programs outlive the core and the next core gets their output and exit" {
         bc.system.Sys,
         bc.group.Sys,
     } {
-        let dir = std.test.TempDir.with_prefix("bc")?
+        let dir = std.test.TempDir.new_in("/tmp", "bc")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = "${dir.path()}/holder.sock"
         let h = Holder.open(bc.local.listen(path)?)?
@@ -108,7 +108,7 @@ test "output printed just before the exit survives a core that is slow to read" 
         bc.system.Sys,
         bc.group.Sys,
     } {
-        let dir = std.test.TempDir.with_prefix("bc")?
+        let dir = std.test.TempDir.new_in("/tmp", "bc")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = "${dir.path()}/holder.sock"
         let h = Holder.open(bc.local.listen(path)?)?
@@ -169,7 +169,7 @@ test "a program that ends while another floods gives all its output, then its ex
         bc.system.Sys,
         bc.group.Sys,
     } {
-        let dir = std.test.TempDir.with_prefix("bc")?
+        let dir = std.test.TempDir.new_in("/tmp", "bc")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = "${dir.path()}/holder.sock"
         let h = Holder.open(bc.local.listen(path)?)?
@@ -203,7 +203,7 @@ test "a program has its input in the step that hears it" {
         bc.system.Sys,
         bc.group.Sys,
     } {
-        let dir = std.test.TempDir.with_prefix("bc")?
+        let dir = std.test.TempDir.new_in("/tmp", "bc")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = "${dir.path()}/holder.sock"
         let h = Holder.open(bc.local.listen(path)?)?
@@ -230,7 +230,7 @@ test "a program that outlives the first one of its terminal adds nothing after t
         bc.system.Sys,
         bc.group.Sys,
     } {
-        let dir = std.test.TempDir.with_prefix("bc")?
+        let dir = std.test.TempDir.new_in("/tmp", "bc")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = "${dir.path()}/holder.sock"
         let h = Holder.open(bc.local.listen(path)?)?
@@ -280,7 +280,7 @@ test "a core that stops reading does not hold up the next one, which gets the la
         bc.system.Sys,
         bc.group.Sys,
     } {
-        let dir = std.test.TempDir.with_prefix("bc")?
+        let dir = std.test.TempDir.new_in("/tmp", "bc")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = "${dir.path()}/holder.sock"
         let h = Holder.open(bc.local.listen(path)?)?
@@ -328,7 +328,7 @@ test "what a replaced core still says does not reach the holder" {
         bc.system.Sys,
         bc.group.Sys,
     } {
-        let dir = std.test.TempDir.with_prefix("bc")?
+        let dir = std.test.TempDir.new_in("/tmp", "bc")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = "${dir.path()}/holder.sock"
         let h = Holder.open(bc.local.listen(path)?)?
@@ -358,7 +358,7 @@ test "the next core learns how much a program printed, also when the holder has 
         bc.system.Sys,
         bc.group.Sys,
     } {
-        let dir = std.test.TempDir.with_prefix("bc")?
+        let dir = std.test.TempDir.new_in("/tmp", "bc")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = "${dir.path()}/holder.sock"
         let h = Holder.open(bc.local.listen(path)?)?
