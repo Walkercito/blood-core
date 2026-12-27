@@ -14,6 +14,8 @@ from e2e_config import config, log
 from e2e_runs import steps
 from harness import alive, BC, memory_mb, proc, until
 
+SAVE_GAP_S = 0.5
+
 
 def writers(bc):
     """It has no environment that tells its session: its state folder does."""
@@ -98,6 +100,27 @@ def a_first_message_has_no_end_before_its_program_starts(bc):
         assert asks.poll() is None
     first = json.loads(asks.communicate(timeout=5)[0])["first_message"]
     assert not first["sent"] and "never reported" in first["reason"], first
+
+
+def a_title_during_a_save_waits_for_the_next(bc):
+    """Titles are saved at most this often. One that comes while another is on its way to the disk has to wait too."""
+    c = bc.client()
+    c.ok("terminal.run", argv=["sh", "-c", r"while read x; do printf '\033]2;%s\033\\' $x; done"], name="one")
+
+    def told(title):
+        c.ok("terminal.send", terminal="one", text=title)
+        until(lambda: c.ok("terminal.get", terminal="one")["title"] == title, "the title")
+
+    told("first")
+    until(lambda: '"title":"first"' in bc.saved(), "the first title to be saved")
+    time.sleep(3 * SAVE_GAP_S)
+    with hangs(bc):
+        began = time.time()
+        told("second")
+        told("third")
+    until(lambda: '"title":"third"' in bc.saved(), "the last title to be saved")
+    took = os.stat(f"{bc.state}/state.json").st_mtime - began
+    assert took > 0.9 * SAVE_GAP_S, took
 
 
 def the_last_save_outlives_its_writer(bc):
@@ -467,6 +490,7 @@ SCENARIOS = [
     one_process_does_the_files, one_that_waits_for_work_holds_nothing, one_that_waits_for_work_holds_no_stop_up, a_slow_file_does_not_hold_the_next_up, a_hanging_file_stops_nothing_else, edits_at_once_are_all_kept, a_restart_leaves_no_file_to_change,
     clients_that_left_do_not_take_all_files, a_killed_process_costs_the_files_nothing, a_write_that_began_outlives_its_core,
     the_writer_comes_with_the_first_save, a_hanging_disk_stops_only_the_records,
+    a_title_during_a_save_waits_for_the_next,
     the_last_save_outlives_its_writer, a_killed_core_leaves_a_write_that_ends,
     a_machine_is_dialed_when_it_is_saved, a_restart_waits_for_the_disk, a_stop_does_not_wait_for_the_disk_for_ever, a_stop_of_a_core_without_news_writes_nothing, a_log_that_takes_nothing_stops_no_core,
     a_cut_record_is_set_aside, a_first_message_has_no_end_before_its_program_starts,

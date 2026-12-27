@@ -406,9 +406,12 @@ priv fn redo(mut c: Core) -> bool {
     true
 }
 
-/// Notes a change that may come often: the first is saved at once, and those right after it together.
+/// Notes a change that may come often: the first is saved at once, and those right after it together. One that comes
+/// while a save is under way counts from that save, not from the one before it, or it would be saved at once too.
 priv fn keep_soon(mut c: Core) {
-    if c.shelf.save_at is .None { c.shelf.save_at = .Some(c.shelf.saved_at + SAVE_GAP_NS) }
+    if c.shelf.save_at is .Some(_) { return }
+    let last = if c.shelf.batch is .Some(b) { b.at } else { c.shelf.saved_at }
+    c.shelf.save_at = .Some(last + SAVE_GAP_NS)
 }
 
 /// Keeps what `news` says: another word sooner than the rest.
