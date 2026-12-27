@@ -82,6 +82,8 @@ priv fn learn(
             }
         }
         c.holders[h].expected = w.terminals.clone()
+        c.holders[h].known = w.known.clone()
+        c.holders[h].first = w.first
         c.holders[h].met = true
         all_met(mut c)
         if h == 0 { for n in 1..c.holders.len() { hear(mut c, n)? } }
@@ -268,11 +270,24 @@ priv fn meet(
     let .Some(n) = next else { fail BadHolder {} }
     let .Some(held) = c.holders[h].expected.try_remove(n) else { fail BadHolder {} }
     if !c.holders[h].ids.contains(id) { return }
-    if forgotten(c, held) {
+    if forgotten(c, held, c.holders[h].first) {
         tell(mut c, id, bc.holder.RELEASE, bc.api.Done { ok: true })
         return
     }
-    if find(c, id) is .None { adopt(mut c, held) }
+    if find(c, id) is .None {
+        let known = c.holders[h].known.filter { one => one.id == id }
+        adopt(
+            mut c,
+            held,
+            known.get(0) ?? bc.holder.Known {
+                id,
+                name: .None,
+                argv: [],
+                cwd: "",
+                labels: std.Map<str, str>.new(),
+            },
+        )
+    }
     if held.ended is .None { c.shelf.unused.push(text_name(id)) }
     let .Some(i) = find(c, id) else { return }
     c.config.refresh()
@@ -303,26 +318,49 @@ priv fn meet(
 }
 
 /// A core died after it finished or removed this terminal and before the holder heard of it. A program that
-/// still runs without any record is not forgotten: losing the state file must never end a program.
-priv fn forgotten(c: Core, held: bc.holder.Held) -> bool {
+/// still runs without any record is not forgotten: losing the state file must never end a program. Nor is one of a holder
+/// that meets its `first` core: it ended before any core could know it.
+priv fn forgotten(c: Core, held: bc.holder.Held, first: bool) -> bool {
     if find(c, held.id) is .Some(i) { return !c.terms[i].live() }
-    held.ended is .Some(_) && held.id < c.next
+    !first && held.ended is .Some(_) && held.id < c.next
 }
 
-priv fn adopt(mut c: Core, held: bc.holder.Held) needs { std.sys.Clock } {
+/// Numbers for `count` terminals whose programs are still to come.
+priv fn reserve(mut c: Core, count: u32) -> bc.api.Reserved fails { bc.api.Refusal } {
+    let first = c.next
+    if first > MAX_ID || count > MAX_ID - first {
+        fail bc.api.refuse("unavailable", "all ${MAX_ID} terminal numbers are used")
+    }
+    c.next += count
+    c.shelf.dirty = true
+    bc.api.Reserved { first }
+}
+
+/// A name that this core could not give, or has given already, is left out: a program is worth more.
+priv fn free_name(c: Core, name: str) -> Option<str> {
+    let taken = c.terms.any { t => t.live() && t.info.name is .Some(n) && n == name }
+    if taken || !good_name(name) { .None } else { .Some(name.clone()) }
+}
+
+priv fn adopt(
+    mut c: Core,
+    held: bc.holder.Held,
+    known: bc.holder.Known,
+) needs { std.sys.Clock } {
+    let name: Option<str> = if known.name is .Some(n) { free_name(c, n) } else { .None }
     c.terms.push(
         bc.term.Term.new(
             held.id,
             bc.api.Terminal {
                 address: bc.term.address(held.id),
-                name: .None,
-                argv: [],
-                cwd: "",
-                labels: std.Map<str, str>.new(),
+                name,
+                argv: known.argv.clone(),
+                cwd: known.cwd.clone(),
+                labels: known.labels.clone(),
                 parent: .None,
                 state: "live",
                 reason: .None,
-                pid: .Some(held.pid),
+                pid: .None,
                 exit_code: .None,
                 signal: .None,
                 rows: held.rows,

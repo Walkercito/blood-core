@@ -1,0 +1,75 @@
+namespace bc.herdr
+
+const GIVEN: str = """
+{"version": 1, "source_version": "0.9.5", "source_protocol": 9, "snapshot": {"version": 3, "workspaces": [
+  {"custom_name": "work", "tabs": [
+    {"custom_name": null, "panes": {"12": {"cwd": "/a", "label": "Fix: the Parser"}, "3": {"cwd": "/b", "agent_name": "claude"}}}
+  ]},
+  {"custom_name": null, "tabs": [{"custom_name": "logs", "panes": {"1": {"cwd": "/c"}}}]}
+]}, "panes": [
+  {"pane_id": 1, "child_pid": 1, "rows": 24, "cols": 80, "cell_width_px": 8, "cell_height_px": 16},
+  {"pane_id": 12, "child_pid": 1, "rows": 24, "cols": 80, "keyboard_protocol_ansi": "[K]", "terminal_title": "a\\u0007b",
+   "initial_history_ansi": "one\\r\\ntwo", "input_state": {"alternate_screen": true, "application_cursor": false,
+   "bracketed_paste": true, "focus_reporting": false, "mouse_protocol_mode": "ButtonMotion", "mouse_protocol_encoding": "Sgr",
+   "mouse_alternate_scroll": true}},
+  {"pane_id": 3, "child_pid": 1, "rows": 24, "cols": 80}
+]}
+"""
+
+test "the terminals come in the order of the tabs, and have the names and labels of the panes" {
+    provide { std.sys.Host } {
+        let m = std.json.decode<Manifest>(GIVEN)?
+        assert in_order(m)? == [2u64, 1, 0].to_vec()
+        let last = record(m, m.panes[0], 9)
+        assert last.id == 9 && last.name is .None
+        assert last.labels.len() == 1 && last.labels.lookup("herdr.tab") == .Some("logs")
+        let named_one = record(m, m.panes[1], 8)
+        assert named_one.name == .Some("fix-the-parser")
+        assert named_one.labels.lookup("herdr.workspace") == .Some("work")
+        assert named_one.labels.lookup("herdr.pane") == .Some("Fix: the Parser")
+        assert record(m, m.panes[2], 7).name == .Some("claude")
+    }
+}
+
+test "a pane that the tabs do not have comes last, and one that they have twice is refused" {
+    let m = std.json.decode<Manifest>(GIVEN)?
+    let first = m.snapshot.workspaces[0].tabs[0].clone()
+    m.snapshot.workspaces[0].tabs.clear()
+    assert in_order(m)? == [0u64, 1, 2].to_vec()
+    m.snapshot.workspaces[0].tabs.push(first.clone())
+    m.snapshot.workspaces[1].tabs.push(first)
+    let refused = try {
+        let _ = in_order(m)?
+        false
+    } catch {
+        bc.api.Refusal { message, .. } => message.contains("a pane twice"),
+    }
+    assert refused
+}
+
+test "a new screen gets the modes, the title and the last lines of the old one" {
+    let m = std.json.decode<Manifest>(GIVEN)?
+    assert shown(m.panes[0]) == ""
+    assert shown(m.panes[1])
+        == "\x1b[?1049h\x1b[?2004h\x1b[?1002h\x1b[?1006h[K]\x1b]2;ab\x07one\r\ntwo"
+}
+
+test "a label becomes a name that a terminal may have" {
+    assert named("Fix: the Parser!") == "fix-the-parser"
+    assert named("  api_v1.2 ") == "api_v1.2"
+    assert named("...") == ""
+    assert named("a name that is a good deal too long to keep").len() <= MAX_NAME
+}
+
+test "only the words of Herdr start the takeover" {
+    assert called(["server", "--handoff-import", "/a.sock", "token"])
+    assert !called(["server", "--handoff-import", "/a.sock"])
+    assert !called(["server", "start", "/a.sock", "token"])
+}
+
+test "the reason of an error is what Herdr says to a person" {
+    assert reason("{\"error\":{\"code\":\"x\",\"message\":\"no server\"},\"id\":\"1\"}\n")
+        == "no server"
+    assert reason("error: no such option\n") == "error: no such option"
+    assert reason("") == "it gave no reason"
+}

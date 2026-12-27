@@ -20,6 +20,8 @@ const RIGHTS: Vec<(str, str)> = [
     ("terminal.keep", "full"),
     ("terminal.kill", "full"),
     ("terminal.rm", "full"),
+    ("terminal.reserve", ""),
+    ("terminal.adopt", ""),
     ("terminal.put", "full"),
     ("terminal.put_begin", "full"),
     ("terminal.put_chunk", "full"),

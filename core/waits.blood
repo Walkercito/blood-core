@@ -16,6 +16,9 @@ const KILLED_NS: u64 = 2000 * MS
 /// When whoever asked for a kill hears that it has not happened yet. The kill goes on.
 const KILL_ANSWER_NS: u64 = 5000 * MS
 
+/// How long a holder may take to say what it runs.
+const JOINED_NS: u64 = 5000 * MS
+
 /// How long a wait without a deadline is for a turn that may never start.
 const OWED_NS: u64 = 180000 * MS
 
@@ -55,6 +58,8 @@ enum Goal {
     Read(u64),
     /// `Machine.n` is connected, or it is known why not.
     Reached(u64),
+    /// The holder whose path is in `said` has said what it runs.
+    Joined,
 }
 
 struct Wait {
@@ -74,7 +79,7 @@ struct Wait {
     /// Whether it asked for a template, whose first message this is about, and why that was not sent.
     opens: bool,
     unsent: Option<str>,
-    /// The status when the message was typed.
+    /// The status when the message was typed, or what `Joined` waits for.
     said: Option<str>,
     /// Who sent the caller a message meanwhile, or empty.
     mail: Option<str>,
@@ -381,8 +386,11 @@ priv fn verdict(mut c: Core, w: Wait, now: u64) -> Option<str> needs { std.sys.F
             .Some(std.json.encode(c.links.machines[m].view(seats(c))))
         }
     }
-    let .Some(i) = find(c, w.term) else { return .Some(std.json.encode(bc.api.Done { ok: false })) }
     let late = if w.deadline is .Some(d) { now >= d } else { false }
+    if w.goal is .Joined {
+        return joined(c, w.said ?? "", late).map { move ok => std.json.encode(bc.api.Done { ok }) }
+    }
+    let .Some(i) = find(c, w.term) else { return .Some(std.json.encode(bc.api.Done { ok: false })) }
     let up = c.terms[i].up()
     match w.goal {
         .Started => if c.terms[i].info.pid is .Some(_) || !up || late {
@@ -421,7 +429,7 @@ priv fn verdict(mut c: Core, w: Wait, now: u64) -> Option<str> needs { std.sys.F
                 } else { std.json.encode(result) },
             )
         },
-        .Reached(_) => .None,
+        .Reached(_) | .Joined => .None,
         .Read(_) => .None,
         .Children(all) => children_verdict(c, w, all, late),
         .Stopped(reports, job) => {

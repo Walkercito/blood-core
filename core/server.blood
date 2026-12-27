@@ -18,9 +18,6 @@ pub const GAP_TRIES: u64 = 40
 /// How long a start waits for the first word of a holder of another bc, which takes less than a millisecond.
 const GREETING_TRIES: u64 = 10
 
-/// Around the process id in the name of a socket whose holder made room for one of a newer bc.
-const ASIDE: str = "older."
-const SOCKET: str = ".sock"
 const MAX_LOG: u64 = 1048576
 const LASTING: Vec<str> = ["core", "holder"]
 
@@ -126,7 +123,7 @@ priv fn set_aside(
     if bc.core.who_holds(fd) is .Some(who)
         && !(bc.core.same_program("/proc/${who.pid}/exe", bc.child.SELF) ?? true) {
         let conn = greeted(move fd)?
-        let path = "${bc.session.beside(s.core, ASIDE)}${who.pid}${SOCKET}"
+        let path = bc.session.aside(s.core, who.pid)
         let moved = path.len() <= bc.session.MAX_SOCKET
             && try {
                 std.sys.Fs.rename(s.holder, path)?
@@ -162,10 +159,10 @@ priv fn greeted(
 priv fn aside(s: bc.session.Session) -> Vec<str> needs { std.sys.Fs } {
     let paths: Vec<str> = []
     let dir = std.path.parent(s.core) ?? "/"
-    let start = bc.session.beside(s.core, ASIDE)
+    let start = bc.session.beside(s.core, bc.session.ASIDE)
     for entry in std.sys.Fs.list(dir) ?? [] {
         let path = std.path.join(dir, entry.name)
-        if path.starts_with(start) && path.ends_with(SOCKET) { paths.push(path) }
+        if path.starts_with(start) && path.ends_with(bc.session.SOCKET) { paths.push(path) }
     }
     paths
 }

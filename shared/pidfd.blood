@@ -3,6 +3,12 @@ namespace bc.pidfd
 /// `pidfd_open` has this number on every Linux architecture.
 const SYS_PIDFD_OPEN: i64 = 434
 
+/// `PIDFD_GET_INFO` for a `struct pidfd_info` of its first size, 64 bytes.
+const GET_INFO: u64 = 3225485067
+const ASK_EXIT: u64 = 8
+const MASK_AT: u64 = 0
+const EXIT_AT: u64 = 60
+
 extern service Sys {
     fn open(nr: i64, ...pid: i64, flags: i64) -> i64 fails { std.os.Errno } = "syscall"
 }
@@ -11,4 +17,19 @@ extern service Sys {
 /// may be another's by now: ask again who it is.
 pub fn open(pid: u32) -> i32 needs { Sys } fails { std.os.Errno } {
     Sys.open(SYS_PIDFD_OPEN, pid.to_i64(), 0)?.to_i32()
+}
+
+/// How a program ended that is not an own child. `status` is as `wait` gives it.
+@derive(Copy, Eq, Show)
+pub enum Fate { Told { status: u32 }, NotYet, Unknown }
+
+/// Linux tells it from 6.15 on, and only once the parent of the program has waited for it.
+pub fn fate(pidfd: std.os.Fd) -> Fate needs { std.os.Libc } {
+    let info = std.os.SockValue { bytes: [0u8; 128] }
+    std.os.SockValue.put_u64_le(mut info, MASK_AT, ASK_EXIT)
+    let _ = std.os.Libc.ioctl(pidfd.borrow().raw_fd(), GET_INFO, mut info) catch {
+        std.os.Errno { .. } => { return .Unknown },
+    }
+    if std.os.SockValue.load_u64_le(info, MASK_AT) & ASK_EXIT == 0 { return .NotYet }
+    .Told { status: std.os.SockValue.load_u32_le(info, EXIT_AT) }
 }

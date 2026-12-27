@@ -11,9 +11,9 @@ connection or the core ends. A rewrite of
 [herdr-core](https://github.com/herdrdev/herdr-core) in
 [Blood](https://github.com/anomalyco/blood).
 
-[![Version](https://img.shields.io/badge/version-v0.1.0-0f6b5f)](https://github.com/Walkercito/blood-core/tags)
+[![Version](https://img.shields.io/badge/version-v0.1.1-0f6b5f)](https://github.com/Walkercito/blood-core/tags)
 [![CI](https://github.com/Walkercito/blood-core/actions/workflows/ci.yml/badge.svg)](https://github.com/Walkercito/blood-core/actions/workflows/ci.yml)
-[![Tests](https://img.shields.io/badge/tests-436%20unit%20%2B%20455%20scenarios-2ea44f)](scripts/check.sh)
+[![Tests](https://img.shields.io/badge/tests-444%20unit%20%2B%20459%20scenarios-2ea44f)](scripts/check.sh)
 [![Blood 0.0.25](https://img.shields.io/badge/blood-0.0.25-8b1e1e)](https://github.com/anomalyco/blood/releases/tag/v0.0.25)
 [![Linux](https://img.shields.io/badge/platform-linux-555555)](docs/differences.md)
 [![License](https://img.shields.io/badge/license-Apache--2.0-3776AB)](LICENSE)
@@ -51,6 +51,32 @@ The script checks the SHA-256 of the release and puts `bc` in `~/.local/bin`. Ru
 it again to update: the terminals go on. On Windows, use it inside WSL. There is
 no build for macOS or for Windows itself.
 
+### From Herdr
+
+`bc import herdr` moves the terminals of a running [Herdr](https://github.com/herdrdev/herdr)
+to `bc`. The programs do not restart: agents, shells and servers go on where they
+are. You can type it inside a Herdr pane too. `--session NAME` takes another
+session of Herdr.
+
+```bash
+bc import herdr      # shows the terminals that moved
+bc attach t1         # or another address or name that it showed
+```
+
+- The server of Herdr ends, and its window closes. Until it lets go, a failure
+  leaves everything there. After that, `bc ls` shows the terminals.
+- The label of a pane becomes the name of its terminal: `Fix: the Parser` is
+  `fix-the-parser`. A name that is taken is left out. The labels of the terminal
+  keep the pane, the workspace and the tab as Herdr named them. Splits do not come.
+- Herdr gives up to 8 KiB of history for each pane, and none for an agent whose
+  session it knows. A full-screen program draws itself again.
+- Herdr keeps its saved panes. If you start it again, it opens them and resumes
+  the agents, which then run twice. Set `resume_agents_on_restore = false` under
+  `[session]` in the `config.toml` of Herdr to prevent that.
+
+Tested with Herdr 0.9.5 on Linux. The exit code of a program that moved needs Linux
+6.15 or later. Terminals of herdr-core (`hc`) cannot move yet.
+
 ### From source
 
 Install Blood 0.0.25 in `~/.blood/bin` or your `PATH`, and have a C compiler,
@@ -75,6 +101,7 @@ scripts/build.sh
 | `bc wait` | Wait until a program stops working or prints a text |
 | `bc exec` | Run without a terminal: exact output and exit code |
 | `bc machine`, `bc space` | Reach other machines |
+| `bc import herdr` | Move the terminals of a running Herdr here |
 
 `bc help` lists every command. `bc --skill` is the manual for an agent.
 
@@ -85,6 +112,7 @@ main.blood   # picks the client, the core or the holder
 core/        # serves clients, parses screens, keeps the records
 holder/      # owns the terminals and their programs
 client/      # command line and viewer
+import/      # takes the terminals of Herdr over
 shared/      # protocols, API records, framing
 link/        # QUIC and TCP with TLS, in C behind Blood
 space/       # signed log of members and rights

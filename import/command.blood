@@ -1,0 +1,161 @@
+namespace bc.herdr
+
+const APP: str = "herdr"
+const ELSEWHERE: str = "for another session of herdr: bc import herdr --session NAME"
+const USAGE: str = "import needs the word herdr: bc import herdr [--session NAME]"
+
+/// Herdr keeps the panes on the disk, with the sessions of the agents that it knows.
+const AFTER: str = "bc: herdr has ended. If you start it again, it opens its saved panes and resumes their agents, which then run twice\n    to prevent that, set resume_agents_on_restore = false under [session] in its config.toml\n"
+
+/// Herdr waits up to 30 seconds for each word of the other side.
+const LIMIT_NS: u64 = 120000000000
+
+/// The word of the process that took over comes some 200 ms after Herdr is done.
+const SAID_TRIES: u64 = 400
+
+/// Herdr may have let go although its command failed, so the word of that process counts then too.
+const DOUBT_TRIES: u64 = 20
+const LOOK_MS: i64 = 25
+const MAX_HEARD: u64 = 65536
+const MAX_WHY: u64 = 400
+const STDOUT: i32 = 1
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct Asked { session: Option<str> }
+
+/// `bc import herdr`: has the server of Herdr hand its programs to a process of bc, and shows them.
+pub fn run(
+    args: [str],
+    s: bc.session.Session,
+) -> u8 needs { std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Tty, std.os.Libc, std.sys.Poll, bc.pidfd.Sys, std.sys.ProcSys, bc.child.Linux, std.sys.Random, bc.native.Quic } fails { std.sys.IoError, std.json.Bad, bc.api.Refusal, bc.args.Misuse } {
+    let ask = bc.args.parse(args, "import")?
+    ask.only([])?
+    if ask.words.len() != 1 || ask.words[0] != APP { fail bc.args.misuse(USAGE) }
+    let asked = std.json.decode<Asked>(ask.params()) catch {
+        std.json.Bad { .. } => fail bc.args.misuse(USAGE),
+    }
+    let l = bc.link.Link.new(bc.server.open(s)?)
+    defer bc.link.Link.close(move l)
+    let said = handed_over(asked, s)?
+    let adopted = try {
+        std.json
+            .decode<bc.api.Done>(
+                l.call("terminal.adopt", std.json.encode(bc.ask.Adopt { pid: said.pid }))?,
+            )?
+            .ok
+    } catch {
+        bc.api.Refusal { .. } => false,
+        std.json.Bad { .. } => false,
+    }
+    if !adopted { fail unseen(s) }
+    let all = std.json.decode<bc.api.Terminals>(l.call("terminal.list", "{\"all\":true}")?)?
+    all.terminals.retain { t => said.terminals.contains(t.address) }
+    all.machines = .None
+    all.hidden_finished = 0
+    bc.cli.show_terminals(all, ask.on("--json"))?
+    if !ask.on("--json") { std.os.eprint(AFTER) ?? () }
+    0
+}
+
+/// Lets Herdr start the program in a folder of its own, and waits for what that says.
+priv fn handed_over(
+    asked: Asked,
+    s: bc.session.Session,
+) -> Said needs { std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Fs, std.os.Libc } fails { std.sys.IoError, bc.api.Refusal } {
+    let folder = bc.session.beside(s.core, "import.${std.os.current_pid()}")
+    let _ = std.sys.Fs.remove_tree(folder) ?? ()
+    std.sys.Fs.create_dir_mode(folder, bc.session.PRIVATE)?
+    defer std.sys.Fs.remove_tree(folder) ?? ()
+    std.sys.Fs.symlink(bc.server.program()?, "${folder}/${PROGRAM}")?
+    let places = std.Map<str, str>.new()
+    for name in bc.session.PLACES {
+        if std.sys.Env.var(name) is .Some(value) { places.insert(name.clone(), value) }
+    }
+    bc.session.replace_private(
+        "${folder}/${WISH}",
+        std.bytes.of_str(std.json.encode(Wish { core: s.core.clone(), places })).view_of(),
+        .None,
+    )?
+    let args: Vec<str> = []
+    if asked.session is .Some(name) {
+        args.push("--session")
+        args.push(name.clone())
+    }
+    for word in ["server", "live-handoff", "--import-exe", "${folder}/${PROGRAM}"] {
+        args.push(word.clone())
+    }
+    let done = std.sys.run_bytes(
+        std.sys.Command {
+            program: APP,
+            args,
+            cwd: "",
+            stdout: .Capture,
+            stderr: .Capture,
+            timeout_ns: LIMIT_NS,
+        },
+        MAX_HEARD,
+    ) catch {
+        std.sys.IoError { kind, path } => fail if kind == std.sys.IoKind.NotFound {
+            bc.api.advise(
+                "not_found",
+                "there is no program ${APP} in PATH",
+                "put the folder of herdr into PATH, then repeat",
+            )
+        } else { bc.api.refuse("unavailable", "herdr did not answer: ${kind}") },
+    }
+    let good = done.status == .Code { code: 0 }
+    if move heard(folder, if good { SAID_TRIES } else { DOUBT_TRIES }) is .Some(said) {
+        if said.refusal is .Some(why) { fail kept(why) }
+        return said
+    }
+    if good || !(done.status is .Code { .. }) { fail unseen(s) }
+    fail kept(
+        bc.api.advise("unavailable", reason(std.text.from_utf8_lossy(done.stderr)), ELSEWHERE),
+    )
+}
+
+@derive(std.Json)
+struct Failed { error: Reason }
+
+@derive(std.Json)
+struct Reason { message: str }
+
+/// Herdr says an error of its server as JSON, and one of its command line as text.
+priv fn reason(said: str) -> str {
+    let words = std.text.trim(said)
+    let why = try { std.json.decode<Failed>(words)?.error.message } catch {
+        std.json.Bad { .. } => words,
+    }
+    if why.is_empty() { "it gave no reason" } else { bc.api.clip(why, MAX_WHY) }
+}
+
+priv fn unseen(s: bc.session.Session) -> bc.api.Refusal {
+    bc.api.advise(
+        "unavailable",
+        "herdr may have handed over its programs, but the core does not see them yet",
+        "bc ls shows them after a few seconds; the end of ${s.log} may say more",
+    )
+}
+
+priv fn kept(why: bc.api.Refusal) -> bc.api.Refusal {
+    bc.api.Refusal {
+        message: "nothing moved, and herdr keeps its programs: ${why.message}",
+        ..why.clone(),
+    }
+}
+
+priv fn heard(folder: str, tries: u64) -> Option<Said> needs { std.sys.Fs, std.sys.Clock } {
+    let path = "${folder}/${SAID}"
+    for _ in 1..tries {
+        if std.sys.Fs.exists(path) ?? false { break }
+        std.sys.Clock.sleep(std.time.millis(LOOK_MS))
+    }
+    try {
+        let text = std.sys.Fs.read_regular_bounded_nofollow(path, MAX_NOTE)?
+        Option.Some(std.json.decode<Said>(std.text.from_utf8_lossy(text.view_of()))?)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+        std.json.Bad { .. } => Option.None,
+    }
+}

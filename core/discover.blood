@@ -55,6 +55,7 @@ const SHAPES: Vec<Shape> = [
     Shape { name: "NetworkNews", schema: bc.schema.Described.schema<bc.api.NetworkNews>() },
     Shape { name: "Removed", schema: bc.schema.Described.schema<bc.api.Removed>() },
     Shape { name: "Report", schema: bc.schema.Described.schema<bc.api.Report>() },
+    Shape { name: "Reserved", schema: bc.schema.Described.schema<bc.api.Reserved>() },
     Shape { name: "SendResult", schema: bc.schema.Described.schema<bc.api.SendResult>() },
     Shape { name: "Status", schema: bc.schema.Described.schema<bc.api.Status>() },
     Shape { name: "Stopped", schema: bc.schema.Described.schema<bc.api.Stopped>() },
