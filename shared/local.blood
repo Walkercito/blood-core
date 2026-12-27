@@ -75,7 +75,7 @@ pub fn listen(
 
 priv fn forbidden(kind: std.sys.IoKind) -> bool {
     match kind {
-        .Denied => true,
+        .Denied | .NotPermitted => true,
         .Other { code } => code == std.os.EAFNOSUPPORT || code == std.os.EPROTONOSUPPORT,
         _ => false,
     }

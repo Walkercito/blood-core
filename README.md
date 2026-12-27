@@ -14,7 +14,7 @@ connection or the core ends. A rewrite of
 [![Version](https://img.shields.io/badge/version-v0.1.0-0f6b5f)](https://github.com/Walkercito/blood-core/tags)
 [![CI](https://github.com/Walkercito/blood-core/actions/workflows/ci.yml/badge.svg)](https://github.com/Walkercito/blood-core/actions/workflows/ci.yml)
 [![Tests](https://img.shields.io/badge/tests-436%20unit%20%2B%20455%20scenarios-2ea44f)](scripts/check.sh)
-[![Blood 0.0.22](https://img.shields.io/badge/blood-0.0.22-8b1e1e)](https://github.com/anomalyco/blood/releases/tag/v0.0.22)
+[![Blood 0.0.25](https://img.shields.io/badge/blood-0.0.25-8b1e1e)](https://github.com/anomalyco/blood/releases/tag/v0.0.25)
 [![Linux](https://img.shields.io/badge/platform-linux-555555)](docs/differences.md)
 [![License](https://img.shields.io/badge/license-Apache--2.0-3776AB)](LICENSE)
 
@@ -53,7 +53,7 @@ no build for macOS or for Windows itself.
 
 ### From source
 
-Install Blood 0.0.22 in `~/.blood/bin` or your `PATH`, and have a C compiler,
+Install Blood 0.0.25 in `~/.blood/bin` or your `PATH`, and have a C compiler,
 `make`, `perl` and `curl`. The first build needs the network. With clang 23 or
 later `bc` is faster, because an older one cannot read the profile of the build.
 

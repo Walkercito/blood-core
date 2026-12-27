@@ -44,7 +44,7 @@ A directory does not change a namespace: every file in `core/` except `term`, `r
 Blood is pre-1.0 and changes often, so trust the installed toolchain over memory or its repository.
 
 - Loop: edit, `blood check`, `blood test`. Format with `dprint fmt`: `scripts/check.sh`, the last step, refuses unformatted code.
-- `blood guide <topic>` explains, `blood map --sig 'std.sys.*'` lists signatures. Package sources are in `.blood/pkgs`; they can be older than the Blood repository.
+- `blood guide <topic>` explains, `blood map --sig 'std.sys.*'` lists signatures. Package sources are in `~/.cache/blood/v1/pkgs`; they can be older than the Blood repository.
 - `linear` values are consumed on every exit, `?` included: use `defer X.close(move x)`.
 - To mutate a `Vec` of linear elements, index it (`v[i].field`). A `for x in mut v` loop is refused.
 - `$name` in a string interpolates; write `$$` for a dollar sign.

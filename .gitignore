@@ -1,4 +1,5 @@
 .blood/
+.native/
 *.exe
 *.dll
 *.pdb

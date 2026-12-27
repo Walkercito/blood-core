@@ -10,7 +10,7 @@ Transport and trust between cores: who may reach a core over the network, and wh
 
 ## Libraries
 
-OpenSSL 4.1.1 and ngtcp2 1.27.0 are linked statically. `scripts/native.sh` takes the official releases, checks them against the sha256 in the script, and builds only what is used. The first run needs the network, `curl`, `perl`, `make` and `cc`, and takes less than a minute. The next runs need no network. All files stay in `.blood/native`; the license texts are in `out/licenses` there. Without that folder the C code does not compile, so a build never takes the libraries of the system.
+OpenSSL 4.1.1 and ngtcp2 1.27.0 are linked statically. `scripts/native.sh` takes the official releases, checks them against the sha256 in the script, and builds only what is used. The first run needs the network, `curl`, `perl`, `make` and `cc`, and takes less than a minute. The next runs need no network. All files stay in `.native`; the license texts are in `out/licenses` there. Without that folder the C code does not compile, so a build never takes the libraries of the system.
 
 No update of the system reaches these copies. After a security release of one of the two, change its version and sha256 in the script and make a new release of `bc`. `link/provider.c` names what the link uses of OpenSSL, with names from inside the library: when a new version changes one, the build stops, or the first connection in `proof.sh` fails.
 

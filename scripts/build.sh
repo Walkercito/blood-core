@@ -4,7 +4,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 export PATH="$HOME/.blood/bin:$PATH"
 
-[ -d .blood/pkgs ] || blood pkg fetch
+blood pkg fetch
 scripts/native.sh
 build() { timeout 300 blood build --opt s --pgo "$1" -o "$out"; }
 out=${1:-bc}
