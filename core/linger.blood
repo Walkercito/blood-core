@@ -41,7 +41,7 @@ struct Logout {
 /// The first programs of a core: a user who lingers keeps the programs over the last logout, so it asks for that once.
 priv fn first_asks(
     manager: Option<bc.manager.Manager>,
-) -> Vec<Ask> needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+) -> Vec<Ask> needs { std.sys.Env, std.sys.Fs, std.os.Libc, bc.system.Sys } {
     if manager is .Some(m) && !m.lingers() {
         return [
             own(
@@ -58,7 +58,7 @@ priv fn own(
     request: str,
     argv: Vec<str>,
     timeout_ns: u64,
-) -> Ask needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+) -> Ask needs { std.sys.Env, std.sys.Fs, std.os.Libc, bc.system.Sys } {
     let env = inherited(std.Map<str, str>.new()).entries().map { pair => "${pair.0}=${pair.1}" }
     Ask {
         client: OWN,
@@ -72,7 +72,7 @@ priv fn own(
 /// As it is known now. It asks systemd again in the background when the last answer is old.
 priv fn outlives(
     mut c: Core,
-) -> Outlives needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Clock } {
+) -> Outlives needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Clock, bc.system.Sys } {
     let .Some(m) = c.logout.manager else { return Outlives {} }
     let lingers = m.lingers()
     let now = std.sys.Clock.now()

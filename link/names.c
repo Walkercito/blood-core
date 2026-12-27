@@ -5,10 +5,13 @@
 #include <string.h>
 #include <sys/socket.h>
 #ifdef __APPLE__
+#include <CoreFoundation/CoreFoundation.h>
+#include <dlfcn.h>
 #include <pwd.h>
 #include <stdio.h>
 #include <unistd.h>
 #include <uuid/uuid.h>
+#include <xlocale.h>
 #endif
 
 /// Blocks as long as the system waits for its name servers.
@@ -54,5 +57,31 @@ uint32_t bq_computer(uint8_t *out, size_t cap) {
     uuid_unparse_lower(id, text);
     memcpy(out, text, sizeof text);
     return sizeof text - 1;
+}
+
+/// The locale of the settings of this user, as LANG has it. 0 when there is none, or the system has no files for it.
+/// CoreFoundation is loaded only here, because it makes every start slower.
+uint32_t bq_language(uint8_t *out, size_t cap) {
+    void *lib = dlopen("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation", RTLD_LAZY);
+    if (!lib) return 0;
+    __typeof__(&CFLocaleCopyCurrent) current = dlsym(lib, "CFLocaleCopyCurrent");
+    __typeof__(&CFLocaleGetValue) value = dlsym(lib, "CFLocaleGetValue");
+    __typeof__(&CFStringGetCString) text = dlsym(lib, "CFStringGetCString");
+    __typeof__(&CFRelease) release = dlsym(lib, "CFRelease");
+    const CFLocaleKey *language = dlsym(lib, "kCFLocaleLanguageCode"), *region = dlsym(lib, "kCFLocaleCountryCode");
+    if (!current || !value || !text || !release || !language || !region) return 0;
+    CFLocaleRef locale = current();
+    if (!locale) return 0;
+    CFStringRef first = value(locale, *language), second = value(locale, *region);
+    char a[16], b[16];
+    int n = 0;
+    if (first && second && text(first, a, sizeof a, kCFStringEncodingUTF8) && text(second, b, sizeof b, kCFStringEncodingUTF8))
+        n = snprintf((char *)out, cap, "%s_%s.UTF-8", a, b);
+    release(locale);
+    if (n <= 0 || (size_t)n >= cap) return 0;
+    locale_t files = newlocale(LC_CTYPE_MASK, (char *)out, NULL);
+    if (!files) return 0;
+    freelocale(files);
+    return (uint32_t)n;
 }
 #endif

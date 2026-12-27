@@ -25,7 +25,7 @@ priv fn hello(
     mut c: Core,
     seat: u64,
     a: bc.api.HelloAsk,
-) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.ProcSys, std.os.Libc, std.sys.Env, std.sys.Random } fails { bc.api.Refusal } {
+) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.ProcSys, std.os.Libc, std.sys.Env, std.sys.Random, bc.system.Sys } fails { bc.api.Refusal } {
     let speaks = a.generation ?? bc.api.GENERATION
     if speaks != bc.api.GENERATION {
         fail bc.api.refuse(

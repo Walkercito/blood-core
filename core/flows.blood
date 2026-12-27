@@ -63,7 +63,7 @@ priv fn open_flow(
     i: u64,
     request: str,
     a: bc.ask.StreamOpen,
-) -> str needs { std.sys.Env, std.sys.Fs, std.os.Libc } fails { bc.api.Refusal } {
+) -> str needs { std.sys.Env, std.sys.Fs, std.os.Libc, bc.system.Sys } fails { bc.api.Refusal } {
     if a.on is .Some(_) || c.clients[i].side == .Local || !c.clients[i].framed {
         fail no_stream(a.on)
     }
@@ -118,7 +118,7 @@ priv fn no_stream(on: Option<str>) -> bc.api.Refusal {
 priv fn target_of(
     a: bc.ask.StreamOpen,
     desktop: std.Map<str, str>,
-) -> Target needs { std.sys.Env, std.sys.Fs, std.os.Libc } fails { bc.api.Refusal } {
+) -> Target needs { std.sys.Env, std.sys.Fs, std.os.Libc, bc.system.Sys } fails { bc.api.Refusal } {
     check_stream(a)?
     if a.port is .Some(port) { return .Port(port) }
     .Program(planned(desktop, a.argv, a.line, a.cwd, std.Map.new())?)

@@ -13,7 +13,7 @@ connection or the core ends. A rewrite of
 [![CI](https://github.com/Walkercito/blood-core/actions/workflows/ci.yml/badge.svg)](https://github.com/Walkercito/blood-core/actions/workflows/ci.yml)
 [![Tests](https://img.shields.io/badge/tests-436%20unit%20%2B%20455%20scenarios-2ea44f)](scripts/check.sh)
 [![Blood 0.0.22](https://img.shields.io/badge/blood-0.0.22-8b1e1e)](https://github.com/anomalyco/blood/releases/tag/v0.0.22)
-[![Linux](https://img.shields.io/badge/platform-linux-555555)](docs/differences.md)
+[![Linux and macOS](https://img.shields.io/badge/platform-linux%20%7C%20macos-555555)](docs/differences.md)
 [![License](https://img.shields.io/badge/license-Apache--2.0-3776AB)](LICENSE)
 
 [Differences](docs/differences.md) · [Spaces](docs/spaces.md) · [Skill](skills/blood-core/SKILL.md) · [Rules](AGENTS.md)
@@ -36,7 +36,8 @@ connection or the core ends. A rewrite of
 
 ## Start
 
-On Linux, x86_64 or arm64, with glibc 2.35 or later:
+On Linux (x86_64 or arm64, glibc 2.35 or later) or macOS (Apple silicon, 15 or
+later):
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/Walkercito/blood-core/main/install.sh | sh
@@ -46,8 +47,8 @@ bc read build
 ```
 
 The script checks the SHA-256 of the release and puts `bc` in `~/.local/bin`. Run
-it again to update: the terminals go on. On Windows, use it inside WSL. There is
-no build for macOS or for Windows itself.
+it again to update: the terminals go on. On Windows, use it inside WSL: there is
+no build for Windows itself.
 
 ### From source
 
@@ -143,8 +144,9 @@ and in `bc --version`.
 - `see` in a space shows what is on the screens. `full` is the same as a shell
   as your user.
 - The environment of a `run` is on no disk, because it can hold secrets.
-- Linux only. IPv6, home routers and other processors than x86-64 are not
-  tested yet.
+- IPv6 and home routers are not tested yet.
+- macOS does not show the environment of its own programs. When one of them
+  starts its own session, `kill` does not find it.
 
 ## License
 

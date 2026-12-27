@@ -229,7 +229,7 @@ priv fn ask_disk(mut tx: std.bytes.Bytes, kind: u8, path: str) {
 priv fn pay(
     mut c: Core,
     why: str,
-) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Random } {
+) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Random, bc.system.Sys } {
     let n: u64 = 0
     while n < c.owed.len() {
         if why.is_empty() && c.owed[n].needed > c.shelf.written {
@@ -245,7 +245,7 @@ priv fn pay(
 priv fn owed_due(
     mut c: Core,
     now: u64,
-) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Random } {
+) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Random, bc.system.Sys } {
     let n: u64 = 0
     while n < c.owed.len() {
         if c.owed[n].by > now {
@@ -263,7 +263,7 @@ priv fn pay_one(
     mut c: Core,
     move one: Owed,
     why: str,
-) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Random } {
+) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Random, bc.system.Sys } {
     let Owed { client, request, term, then, frames, .. } = move one
     let saved = why.is_empty()
     match move then {
@@ -366,7 +366,7 @@ priv fn pay_one(
 /// What the writer says. One that is gone may have done a part of its save; the next one does it again.
 priv fn hear_disk(
     mut c: Core,
-) needs { std.sys.Net, std.sys.Clock, std.os.Libc, std.sys.Poll, std.sys.Env, std.sys.Fs, std.sys.ProcSys, std.sys.Random } {
+) needs { std.sys.Net, std.sys.Clock, std.os.Libc, std.sys.Poll, std.sys.Env, std.sys.Fs, std.sys.ProcSys, std.sys.Random, bc.system.Sys } {
     if c.disk.is_empty() { return }
     let (open, answers) = answers_of(mut c.disk[0])
     for why in answers { if why.is_empty() { save_worked(mut c) } else { save_failed(mut c, why) } }
@@ -389,14 +389,14 @@ priv fn answers_of(mut d: Disk) -> (bool, Vec<str>) needs { std.sys.Net } {
 
 priv fn lose_disk(
     mut c: Core,
-) needs { std.sys.Poll, std.sys.ProcSys, std.sys.Net, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random } {
+) needs { std.sys.Poll, std.sys.ProcSys, std.sys.Net, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, bc.system.Sys } {
     drop_disk(mut c)
     if c.shelf.batch is .Some(_) { save_failed(mut c, "the process that writes ended") }
 }
 
 priv fn settle_disk(
     mut c: Core,
-) needs { std.sys.Net, std.sys.Poll, std.sys.ProcSys, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.ProcSys, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, bc.system.Sys } fails { std.sys.IoError } {
     if c.disk.is_empty() { return }
     if !c.disk[0].conn.flush() { return lose_disk(mut c) }
     let want = bc.conn.Watch { read: true, write: c.disk[0].conn.backlog() > 0, hangup: true }

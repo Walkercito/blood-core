@@ -327,7 +327,7 @@ priv fn status_data(info: bc.api.Terminal, status: Option<bc.api.Report>) -> str
 priv fn beat_due(
     mut c: Core,
     now: u64,
-) needs { std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+) needs { std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, bc.system.Sys } {
     if c.subs.all({ s => s.beat_at > now }) { return }
     let Outlives { keeps_running_after_logout, logout_linger_user } = outlives(mut c)
     let beat = note(

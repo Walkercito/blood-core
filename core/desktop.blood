@@ -26,7 +26,7 @@ struct Held { client: u64, request: str, method: str, params: Vec<u8> }
 priv fn knows_desktop(
     mut c: Core,
     now: u64,
-) -> bool needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+) -> bool needs { std.sys.Env, std.sys.Fs, std.os.Libc, bc.system.Sys } {
     let .Some(m) = c.logout.manager else { return true }
     if c.desktop.asking { return false }
     let fresh = c.desktop.answered_at is .Some(at) && now < at + SESSION_FRESH_NS
@@ -58,7 +58,7 @@ priv fn holds_back(
     request: str,
     method: str,
     p: std.json.Cursor,
-) -> bool needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Clock } fails { std.json.Bad } {
+) -> bool needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Clock, bc.system.Sys } fails { std.json.Bad } {
     if method != "terminal.run" && method != "machine.exec"
         || knows_desktop(mut c, std.sys.Clock.now()) { return false }
     let params = p.raw()?.to_vec()

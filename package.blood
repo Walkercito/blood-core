@@ -83,6 +83,7 @@ Package {
             "bq_lookup",
             "bq_account",
             "bq_computer",
+            "bq_language",
         ],
         common: Link {
             c_sources: [

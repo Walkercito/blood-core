@@ -78,6 +78,8 @@ pub extern service Sys {
     @target(os = "macos")
     fn computer(mut out: [u8]) -> u32 = "bq_computer"
     @target(os = "macos")
+    fn language(mut out: [u8]) -> u32 = "bq_language"
+    @target(os = "macos")
     fn getsockopt(
         fd: i32,
         level: i32,
@@ -373,6 +375,17 @@ pub fn computer() -> str needs { Sys, std.sys.Fs } {
     }
     let id = std.text.trim(std.text.from_utf8_lossy(found.view_of()))
     if id == "uninitialized" { "" } else { "$id" }
+}
+
+/// The `LANG` for programs when nobody gave one. An app that was started from the Finder has none on macOS, and a shell
+/// without it breaks every character beyond ASCII. Linux sets one at the login.
+pub fn language() -> Option<str> needs { Sys } {
+    if std.os.target() is .MacOs {
+        let name = std.Vec.filled(MAX_NAME, 0u8)
+        let known = text_at(name, 0, Sys.language(mut name.view_of_mut()).to_u64())
+        return .Some(if known == "" { "en_US.UTF-8" } else { known })
+    }
+    .None
 }
 
 /// Where programs are, before any startup file says more.

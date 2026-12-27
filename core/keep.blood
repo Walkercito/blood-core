@@ -199,7 +199,7 @@ priv fn revive(
     mut c: Core,
     i: u64,
     way: Option<Restart>,
-) needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Random } {
+) needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Random, bc.system.Sys } {
     let settings = c.config.last
     let argv = settings.command()
     let cwd = folder_of(c.terms[i])

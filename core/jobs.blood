@@ -67,7 +67,7 @@ priv fn exec(
     client: u64,
     request: str,
     a: bc.ask.Exec,
-) needs { std.sys.Env, std.sys.Fs, std.os.Libc } fails { bc.api.Refusal } {
+) needs { std.sys.Env, std.sys.Fs, std.os.Libc, bc.system.Sys } fails { bc.api.Refusal } {
     let own = planned(c.desktop.known, a.argv, a.line, a.cwd, a.env)?
     let input: Option<Vec<u8>> = if a.input is .Some(data) { .Some(decoded(data, MAX_IN)?) } else {
         .None
@@ -118,7 +118,7 @@ priv fn planned(
     line: Option<str>,
     cwd: Option<str>,
     more: std.Map<str, str>,
-) -> Own needs { std.sys.Env, std.sys.Fs, std.os.Libc } fails { bc.api.Refusal } {
+) -> Own needs { std.sys.Env, std.sys.Fs, std.os.Libc, bc.system.Sys } fails { bc.api.Refusal } {
     let argv = words.clone()
     if line is .Some(text) {
         if !argv.is_empty() { fail bc.api.refuse("invalid_params", "give either argv or line") }

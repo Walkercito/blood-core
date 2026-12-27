@@ -356,7 +356,7 @@ priv fn encoded(c: Core) -> str {
 /// All up to the last save is on disk.
 priv fn save_worked(
     mut c: Core,
-) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Random } {
+) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Random, bc.system.Sys } {
     let .Some(done) = c.shelf.batch.take() else { return }
     c.shelf.written = c.shelf.sent
     c.shelf.saved_at = std.sys.Clock.now()
@@ -385,7 +385,7 @@ priv fn trim_soon(mut c: Core) needs { std.sys.Clock } {
 priv fn save_failed(
     mut c: Core,
     why: str,
-) needs { std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random } {
+) needs { std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, bc.system.Sys } {
     if c.shelf.retry_at is .None {
         std.os.eprint("bc: cannot save the records, will try again: ${why}\n") ?? ()
     }

@@ -56,7 +56,7 @@
 | A line of more than 16 MiB to `connect` is `invalid_request`, and the connection ends | `parse_error` | The core does not read it, so it cannot say what is wrong inside |
 | `run` refuses a setting below zero and names the file; other commands go on with the defaults | It counts as 0 | A slip of the finger does not turn a limit off |
 | `schema` answers without a core and starts none | Asks the core | Nothing in it depends on the core |
-| Linux only | Also macOS and Windows | Out of the scope of `bc` for now. Six `machines::…windows…` and `…powershell…` tests, and `macos_distribution` |
+| Linux and macOS | Also Windows | Not done yet. Six `machines::…windows…` and `…powershell…` tests. `macos_distribution` tests an app bundle, which `bc` does not have |
 | The start as a service is off (`service = true` turns it on) | On | It was not measured on a real systemd |
 | The words of some messages | | Same kind and exit code, and the text says the same or more. Both `login_environment` tests about a profile that prints too much or never ends |
 
