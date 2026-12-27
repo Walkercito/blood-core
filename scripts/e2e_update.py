@@ -73,7 +73,7 @@ def update_keeps_programs(bc):
         os.unlink(f"{bc.env['HOME']}/.local/bin/bc")
         assert "refusing to replace it in place" in run(bc, mine, "update", "--from", mine, code=1)
         assert "/nope: " in run(bc, mine, "update", "--from", "/nope", code=1)
-        assert "not a bc" in run(bc, mine, "update", "--from", "/bin/true", code=1)
+        assert "not a bc" in run(bc, mine, "update", "--from", "/usr/bin/true", code=1)
         broken = script(f"{bc.root}/broken", '[ "$1" = --version ] && echo "blood-core 99" && exit; echo "bc: born broken" >&2; exit 1')
         failed = json.loads(run(bc, mine, "update", "--json", "--from", broken, code=1))["error"]
         assert failed["kind"] == "install_failed" and "born broken; the old bc is back" in failed["message"], failed

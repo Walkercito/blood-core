@@ -6,7 +6,7 @@ import time
 from e2e_keep import has_a_shell, kept
 from e2e_logout import systemd
 from e2e_restart import variables
-from harness import Bc, until
+from harness import Bc, linux_only, until
 
 NAMES = "SSH_AUTH_SOCK", "XDG_CURRENT_DESKTOP", "OTHER", "INVOCATION_ID"
 
@@ -99,7 +99,5 @@ def a_stop_answers_a_start_that_waits(bc):
             assert said["id"] == asked_for and said["error"]["data"]["kind"] == "unavailable", said
 
 
-SCENARIOS = [
-    a_program_gets_the_session_of_now, a_kept_terminal_gets_the_session_of_now, a_silent_systemd_holds_only_the_start,
-    a_stop_answers_a_start_that_waits,
-]
+SCENARIOS = [linux_only("it has no systemd")(one) for one in (a_program_gets_the_session_of_now, a_kept_terminal_gets_the_session_of_now, a_silent_systemd_holds_only_the_start,
+    a_stop_answers_a_start_that_waits)]

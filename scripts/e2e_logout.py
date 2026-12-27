@@ -4,7 +4,7 @@ import json
 import os
 
 from e2e_config import log
-from harness import Bc, until
+from harness import Bc, linux_only, until
 
 ME = getpass.getuser()
 
@@ -111,4 +111,4 @@ def machines_say_what_a_logout_ends(a):
     assert joined("four", "allow", PLACE="docker")[0] == ""
 
 
-SCENARIOS = [a_core_asks_once_to_outlive_the_logout, a_core_says_what_a_logout_ends, no_systemd_no_word_about_logout, machines_say_what_a_logout_ends]
+SCENARIOS = [linux_only("it has no systemd")(one) for one in (a_core_asks_once_to_outlive_the_logout, a_core_says_what_a_logout_ends, no_systemd_no_word_about_logout, machines_say_what_a_logout_ends)]

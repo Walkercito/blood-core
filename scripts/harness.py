@@ -212,8 +212,8 @@ class Framed:
 class Bc:
     def __init__(self):
         self.bin = BC
-        self.dir = tempfile.TemporaryDirectory(prefix="bc-")
-        self.root = self.dir.name
+        self.dir = tempfile.TemporaryDirectory(prefix="bc-", dir="/tmp")
+        self.root = os.path.realpath(self.dir.name)
         os.write(GUARD.stdin.fileno(), f"{self.root}\n".encode())
         self.run = f"{self.root}/run/blood-core/e2e"
         self.state = f"{self.root}/state/blood-core/e2e"
