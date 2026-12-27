@@ -2,7 +2,7 @@ Package {
     name: "blood-core",
     version: "0.1.0",
     entry: "bc.main",
-    toolchain: "0.0.22",
+    toolchain: "0.0.25",
     ffi: Ffi {
         symbols: [
             "syscall",
@@ -79,8 +79,8 @@ Package {
                 "link/provider.c",
             ],
             c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2"],
-            include_dirs: [".blood/native/out/include"],
-            lib_dirs: [".blood/native/out/lib"],
+            include_dirs: [".native/out/include"],
+            lib_dirs: [".native/out/lib"],
             libs: ["ngtcp2_crypto_ossl", "ngtcp2", "ssl", "crypto"],
         },
     },

@@ -11,13 +11,13 @@ runs:
         echo "key=$VERSION_ID-$(uname -m)" >>"$GITHUB_OUTPUT"
     - uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
       with:
-        path: .blood/native
+        path: .native
         key: native-${{ steps.system.outputs.key }}-${{ hashFiles('scripts/native.sh') }}
     - shell: bash
       env:
-        VERSION: 0.0.22
-        SHA256_x86_64: f2189452575967f00d754e8a9c67dc6a915f9d8e8110b65514dcf52547e20b7b
-        SHA256_arm64: 2a40114ff137097ea3910351f8859762712af567d5d4387ccf92ed15071da468
+        VERSION: 0.0.25
+        SHA256_x86_64: 0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84
+        SHA256_arm64: 68a0dd09f4386ee8a39c4120857e015fc94afa1830ca98341bb7a0fb294b2249
       run: |
         case "$(uname -m)" in aarch64) arch=arm64 ;; *) arch=x86_64 ;; esac
         sum=SHA256_$arch

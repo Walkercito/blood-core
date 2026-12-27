@@ -8,7 +8,7 @@ logs=$(mktemp -d)
 trap 'rm -rf "$logs"' EXIT
 
 sources() {
-    if grep -nE '(^|[[:space:]])//([^/]|$)' --include='*.blood' --include='*.c' --include='*.h' --exclude-dir=.blood -r .; then
+    if grep -nE '(^|[[:space:]])//([^/]|$)' --include='*.blood' --include='*.c' --include='*.h' --exclude-dir=.blood --exclude-dir=.native -r .; then
         echo "check: only /// docstrings are allowed" >&2
         exit 1
     fi
@@ -23,7 +23,7 @@ sources() {
 }
 # What a hostile peer may send to the C code that runs before TLS has proved who it is.
 hostile() {
-    local native=.blood/native/out
+    local native=.native/out
     timeout 120 cc -std=c11 -Wall -Wextra -Werror -g -O1 -fsanitize=address,undefined -fno-sanitize-recover=undefined \
         -I "$native/include" link/hostile_test.c link/tcp.c -o "$logs/hostile.run" \
         "$native"/lib/lib{ngtcp2_crypto_ossl,ngtcp2,ssl,crypto}.a &&

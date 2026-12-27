@@ -14,7 +14,7 @@ def bc_carries_the_licenses_of_what_it_contains(bc):
     theirs = pathlib.Path.home() / ".blood/toolchains" / f"v{toolchain}"
     libraries = re.findall(r"(\w+)=(\S+) \1_SHA256=", (here / "scripts/native.sh").read_text())
     assert len(libraries) >= 2, "native.sh names its libraries in another way"
-    native = [here / ".blood/native/out/licenses" / f"{name.lower()}-{version}" for name, version in libraries]
+    native = [here / ".native/out/licenses" / f"{name.lower()}-{version}" for name, version in libraries]
     ours = [here / "LICENSE", here / "NOTICE", *(here / "link").glob("LICENSE*")]
     for text in (*ours, *native, theirs / "LICENSE", theirs / "UNICODE-LICENSE.txt"):
         assert text.read_text().strip("\n") in whole, text

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Builds the static libraries that bc links, into .blood/native/out: scripts/native.sh. Only the first run needs the network.
+# Builds the static libraries that bc links, into .native/out: scripts/native.sh. Only the first run needs the network.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -15,7 +15,7 @@ readonly OPENSSL_WITHOUT="no-shared no-module no-dso no-autoload-config no-legac
     no-integrity-only-ciphers no-cmac no-hmac-drbg-kdf no-kbkdf no-krb5kdf no-pvkkdf no-snmpkdf no-sshkdf no-sskdf
     no-x942kdf no-x963kdf no-ikev2kdf no-srtpkdf"
 
-readonly kept=$PWD/.blood/native
+readonly kept=$PWD/.native
 readonly built=$kept/out
 recipe=$(sha256sum <scripts/native.sh)
 mkdir -p "$kept"

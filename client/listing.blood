@@ -136,7 +136,7 @@ pub fn facts(t: bc.api.Terminal, home: str) -> Vec<str> {
 priv fn place(t: bc.api.Terminal, home: str) -> str {
     let said = t.labels.lookup("where") ?? ""
     if !said.is_empty() { return said }
-    let folder = if t.foreground is .Some(f) { f.cwd ?? t.cwd } else { t.cwd.clone() }
+    let folder = if t.foreground is .Some(f) { (f.cwd ?? t.cwd).clone() } else { t.cwd.clone() }
     if folder == home { "~" } else { bc.launch.file_name(folder) }
 }
 
