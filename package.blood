@@ -1,6 +1,6 @@
 Package {
     name: "blood-core",
-    version: "0.1.0",
+    version: "0.1.1",
     entry: "bc.main",
     toolchain: "0.0.25",
     ffi: Ffi {
@@ -69,6 +69,7 @@ Package {
             "bq_close",
             "bq_dir_hold",
             "bq_lookup",
+            "bc_take_fds",
         ],
         linux: Link {
             c_sources: [
@@ -77,6 +78,7 @@ Package {
                 "link/dir.c",
                 "link/names.c",
                 "link/provider.c",
+                "import/fds.c",
             ],
             c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2"],
             include_dirs: [".native/out/include"],

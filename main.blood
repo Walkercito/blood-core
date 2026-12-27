@@ -20,6 +20,7 @@ pub fn main() -> u8 {
         std.sys.ProcSys,
         bc.pidfd.Sys,
         bc.child.Linux,
+        bc.herdr.Sys,
     } {
         let args = bc.args.settled(std.os.args())
         std.sys.Process.ignore_sigpipe()
@@ -96,10 +97,19 @@ pub fn main() -> u8 {
                 bc.server.run(bc.session.Session.open()?.at(args[1])?)?
                 return 0
             }
-            if args.len() == 3 && args[0] == "core" && args[1] == bc.server.LOGIN {
-                std.sys.Net.close_quiet(bc.server.open(bc.session.Session.open()?.at(args[2])?)?)
+            if (args.len() == 3 || args.len() == 4) && args[0] == "core"
+                && args[1] == bc.server.LOGIN {
+                let l = bc.link.Link.new(
+                    bc.server.open(bc.session.Session.open()?.at(args[2])?)?,
+                )
+                defer bc.link.Link.close(move l)
+                if args.len() == 4 {
+                    let pid = std.num.parse_u32(args[3]) ?? 0
+                    let _ = l.call("terminal.adopt", std.json.encode(bc.ask.Adopt { pid }))?
+                }
                 return 0
             }
+            if bc.herdr.called(args) { return bc.herdr.succeed(args[2], args[3]) }
             let s = chosen(bc.session.Session.open()?)?
             if args.len() == 1 && args[0] == "core" {
                 bc.server.run(s)?

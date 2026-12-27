@@ -1,0 +1,123 @@
+namespace bc.holder
+
+/// The low bits of what `wait` gives hold the signal, and the byte above them the code.
+const SIGNAL_BITS: u32 = 127
+const CODE_AT: u32 = 256
+
+/// The request of the Linux kernel, whose `struct winsize` begins with the rows and the columns, 16 bits each.
+const TIOCSWINSZ: u64 = 0x5414
+const COLS_AT: u32 = 65536
+
+/// The program of a terminal with the PTY that it prints to. One that another keeper of terminals gave up is no child
+/// of this holder, which cannot wait for it: only the system can say how it ended. Until it is `ours`, that keeper may
+/// take it back.
+linear enum Program {
+    Own { child: pty.Pty },
+    Taken { fd: std.os.Fd, pid: u32, ours: bool, eof: bool },
+}
+
+/// Reads once. What cannot be read counts as nothing.
+fn Program.read_some(
+    mut p: Program,
+    mut into: std.bytes.Bytes,
+) needs { pty.PtySys, std.os.Libc } {
+    match move p {
+        .Own { child } => {
+            child.read_some(mut into) catch { std.sys.IoError { .. } => 0 }
+            p = .Own { child }
+        },
+        .Taken { fd, pid, ours, eof } => {
+            let over = eof
+                || (into.read_from_fd(fd, std.sys.READ_SPARE) catch {
+                    std.os.Errno { code } => if code == std.os.EAGAIN || code == std.os.EINTR {
+                        1
+                    } else {
+                        0
+                    },
+                })
+                    == 0
+            p = .Taken { fd, pid, ours, eof: over }
+        },
+    }
+}
+
+/// How much of `bytes` it takes now.
+fn Program.write_some(
+    mut p: Program,
+    bytes: [u8],
+) -> u64 needs { pty.PtySys, std.os.Libc } {
+    match move p {
+        .Own { child } => {
+            let n = child.write_some(bytes) catch { std.sys.IoError { .. } => 0 }
+            p = .Own { child }
+            n
+        },
+        .Taken { fd, pid, ours, eof } => {
+            let n = std.os.Libc.write(fd.borrow().raw_fd(), bytes) catch {
+                std.os.Errno { .. } => 0,
+            }
+            p = .Taken { fd, pid, ours, eof }
+            n.to_u64()
+        },
+    }
+}
+
+fn Program.resize(p: Program, size: Size) needs { pty.PtySys, std.os.Libc } {
+    match p {
+        .Own { child } => child.resize(pty.WinSize.new(size.rows, size.cols)) ?? (),
+        .Taken { fd, .. } => {
+            let window = std.os.SockValue { bytes: [0u8; 128] }
+            std.os.SockValue.put_u32_le(
+                mut window,
+                0,
+                size.rows.to_u32() + size.cols.to_u32() * COLS_AT,
+            )
+            let _ = std.os.Libc.ioctl(fd.borrow().raw_fd(), TIOCSWINSZ, mut window) ?? 0
+        },
+    }
+}
+
+/// The keeper that started it has let go.
+fn Program.claim(mut p: Program) needs { std.os.Libc } {
+    match move p {
+        .Own { child } => { p = .Own { child } },
+        .Taken { fd, pid, eof, .. } => {
+            std.os.fcntl_nonblocking(fd.borrow().raw_fd(), true) ?? ()
+            p = .Taken { fd, pid, ours: true, eof }
+        },
+    }
+}
+
+fn Program.is_eof(p: Program) -> bool {
+    match p { .Own { child } => child.is_eof(), .Taken { eof, .. } => eof }
+}
+
+/// Whether nothing more can be learned about how it ended. `exit` is its pidfd.
+fn Program.told(p: Program, exit: std.os.Fd) -> bool needs { std.os.Libc } {
+    match p { .Own { .. } => true, .Taken { .. } => bc.pidfd.fate(exit) != .NotYet }
+}
+
+/// Frees its PTY and ends what still runs in it, unless `over` says that the program itself has ended. One that is not
+/// ours goes on where it is.
+fn Program.end(
+    move p: Program,
+    exit: std.os.Fd,
+    over: bool,
+) -> Exited needs { std.sys.Net, pty.PtySys, std.os.Libc, bc.group.Sys, std.sys.ProcSys } {
+    match move p {
+        .Own { child } => {
+            let status = pty.Pty.kill_and_close(move child)
+            Exited { code: status.code(), signal: status.signal() }
+        },
+        .Taken { fd, pid, ours, .. } => {
+            if ours && !over { bc.group.signal(pid, fd.borrow().raw_fd(), std.sys.SIGKILL) }
+            std.sys.Net.close_quiet(move fd)
+            let .Told { status } = bc.pidfd.fate(exit) else {
+                return Exited { code: .None, signal: .None }
+            }
+            let signal = status & SIGNAL_BITS
+            if signal != 0 { return Exited { code: .None, signal: .Some(signal) } }
+            Exited { code: .Some(status / CODE_AT % CODE_AT), signal: .None }
+        },
+    }
+}

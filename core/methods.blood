@@ -10,7 +10,7 @@ const TYPING_NS: u64 = 10000 * MS
 
 /// Bytes; a name is in each list and each note.
 const MAX_NAME: u64 = 200
-const MAX_SIDE: u16 = 4096
+pub const MAX_SIDE: u16 = 4096
 
 /// What a framed connection can ask for beyond the first frames.
 const FEATURES: Vec<str> = [
@@ -67,6 +67,11 @@ priv fn hello(
             logout_linger_user,
         },
     )
+}
+
+/// Only `bc import` on this machine leaves programs beside this core.
+priv fn from_here(side: Side) fails { bc.api.Refusal } {
+    if side != .Local { fail bc.api.refuse("denied", "only this machine may bring programs") }
 }
 
 /// Does one request. Every method reads all of its params before it changes anything, so a refused request
@@ -247,6 +252,16 @@ priv fn dispatch(mut c: Core, seat: u64, id: str, method: str, p: std.json.Curso
         "terminal.label" => {
             let i = label(mut c, p.decode<bc.ask.Label>()?)?
             recorded(mut c, client, id, std.json.encode(c.terms[i].info))
+        },
+        "terminal.reserve" => {
+            from_here(c.clients[seat].side)?
+            let json = std.json.encode(reserve(mut c, p.decode<bc.ask.Reserve>()?.count)?)
+            recorded(mut c, client, id, json)
+        },
+        "terminal.adopt" => {
+            from_here(c.clients[seat].side)?
+            meet_holder(mut c, client, id, p.decode<bc.ask.Adopt>()?.pid)?
+            .None
         },
         "terminal.kill" => {
             end_and_wait(mut c, client, id, p.decode<bc.ask.Kill>()?)?

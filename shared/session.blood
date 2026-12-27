@@ -35,6 +35,10 @@ const CORE: str = "core.sock"
 pub const HOLDER: str = "holder.sock"
 const LOCK: str = "core.lock"
 
+/// How the sockets begin and end where the holders of an older bc still listen.
+pub const ASIDE: str = "older."
+pub const SOCKET: str = ".sock"
+
 /// Only the owner may enter: whoever reaches a socket can run programs.
 pub const PRIVATE: u32 = 448
 
@@ -173,8 +177,11 @@ priv fn placed(move s: Session, socket: str) -> Session fails { BadSession } {
 /// The file `name` that belongs to the core at `socket`. Two sockets with other names can share a folder.
 pub fn beside(socket: str, name: str) -> str {
     if socket.ends_with("/${CORE}") { return "${std.text.strip_suffix(socket, CORE) ?? ""}${name}" }
-    "${std.text.strip_suffix(socket, ".sock") ?? socket}.${name}"
+    "${std.text.strip_suffix(socket, SOCKET) ?? socket}.${name}"
 }
+
+/// Where the holder `pid` listens that takes no new programs, beside the core at `socket`.
+pub fn aside(socket: str, pid: u32) -> str { "${beside(socket, ASIDE)}${pid}${SOCKET}" }
 
 /// The file of the template `name`, or `.None` if none can have that name.
 pub fn template(config: str, name: str) -> Option<str> {

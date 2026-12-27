@@ -130,6 +130,13 @@ pub const USAGE: str = "bc - run programs in terminals that stay alive
                              one is V or later. --force: also take an older one.
                              It names other sessions that still run an old
                              program; --all-sessions restarts them too
+  import herdr [--session NAME]
+                             move the terminals of the app Herdr here. Its
+                             programs go on, and its server ends. The label of
+                             a pane becomes a name, such as fix-the-parser, if
+                             that is free. Up to 8 KiB of history come, and no
+                             splits. Until Herdr lets go, a failure changes
+                             nothing there; after that, bc ls shows them
   connect [--session S]      join this input and output to the core: what a
                              machine line runs on the other side
   call <method> [params]     one raw API call

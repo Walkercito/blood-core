@@ -41,6 +41,16 @@ pub fn hold(
         std.os.Libc.fcntl(STDIN, F_SETFD, std.os.FD_CLOEXEC) ?? 0
         h.greet(bc.conn.Conn.new(std.os.from_raw(STDIN)))
     }
+    tend(mut h, if own is .Some(s) && s.holder == socket { own } else { .None }, false)?
+}
+
+/// Serves until the holder is told to go or nobody needs it. When the programs have no core it starts the one of `own`,
+/// if that is given. `aside`: the holder stands beside the one of the session, and a core that runs may not know of it.
+pub fn tend(
+    mut h: bc.holder.Holder,
+    own: Option<bc.session.Session>,
+    aside: bool,
+) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, pty.PtySys, std.os.Libc, bc.pidfd.Sys, bc.group.Sys, bc.child.Linux, std.sys.ProcSys, bc.native.Quic } fails { std.sys.IoError } {
     let grace = bc.core.setting(GRACE_VAR, GRACE_NS)
     let alone: Option<u64> = .None
     let starts: Vec<u64> = []
@@ -48,7 +58,7 @@ pub fn hold(
     let running = true
     while running {
         let wait: Option<u64> = .None
-        if own is .Some(s) && s.holder == socket && h.alone() {
+        if own is .Some(s) && h.alone() {
             let now = std.sys.Clock.now()
             starts.retain { at => at + COUNTED_NS > now }
             let since = alone ?? now
@@ -58,7 +68,7 @@ pub fn hold(
                 if h.idle() { break }
                 starts.push(now)
                 since = now
-                if bring_core(s) is .Some(pid) { helpers.push(pid) }
+                if bring_core(s, aside) is .Some(pid) { helpers.push(pid) }
             }
             alone = .Some(since)
             wait = .Some(std.num.max(due, now) - now)
@@ -69,12 +79,16 @@ pub fn hold(
     }
 }
 
-/// It asks a login shell for the environment first, which takes time, so another process does all of it.
+/// It asks a login shell for the environment first, which takes time, so another process does all of it. For a holder
+/// that stands `aside` it also tells the core where that is.
 priv fn bring_core(
     s: bc.session.Session,
+    aside: bool,
 ) -> Option<i32> needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.os.Libc } {
     std.os.eprint("bc: the programs have no core; starting one\n") ?? ()
-    let child = launch(["core", LOGIN, s.core.clone()], s.log, inherited(), .Null) catch {
+    let args: Vec<str> = ["core", LOGIN, s.core.clone()]
+    if aside { args.push("${std.os.current_pid()}") }
+    let child = launch(args, s.log, inherited(), .Null) catch {
         std.sys.IoError { kind, .. } => {
             std.os.eprint("bc: cannot start a core: ${kind}\n") ?? ()
             return .None

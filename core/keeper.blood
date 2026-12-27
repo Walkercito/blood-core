@@ -43,6 +43,10 @@ linear struct Link {
     met: bool,
     /// Terminals of its `WELCOME` whose `TAIL` is still to come.
     expected: Vec<bc.holder.Held>,
+    /// What it knows of programs that no core started.
+    known: Vec<bc.holder.Known>,
+    /// This is the first core that it meets.
+    first: bool,
     /// It has nothing left and was told to go.
     done: bool,
 }
@@ -94,6 +98,8 @@ fn Link.new(
         ids: [],
         met: false,
         expected: [],
+        known: [],
+        first: false,
         done: false,
     }
 }
@@ -249,6 +255,41 @@ priv fn all_met(mut c: Core) needs { std.sys.Clock, std.os.Libc, std.sys.Fs, std
         say_lost(was, "stopped_by_restart", lost, UNEXPECTED)
     }
     lose_others(mut c, "stopped_by_restart")
+}
+
+/// Goes to the holder `pid`, which came beside the one that takes new programs. The answer to `request` waits until that
+/// has said what it runs, so whoever asked sees its terminals.
+priv fn meet_holder(
+    mut c: Core,
+    client: u64,
+    request: str,
+    pid: u32,
+) needs { bc.native.Quic, std.sys.Clock, std.os.Libc, std.sys.Fs, std.sys.Net } fails { bc.api.Refusal } {
+    let path = bc.session.aside(c.socket, pid)
+    if !(c.holders.any { one => one.path == path }) {
+        let fd = bc.local.reconnect(path) catch {
+            std.sys.IoError { kind, .. } => fail bc.api.refuse(
+                "unavailable",
+                "nobody answers at ${path}: ${kind}",
+            ),
+        }
+        let token = std.sys.Token { raw: c.next_client }
+        c.next_client += 1
+        c.holders.push(Link.new(token, path, bc.conn.Conn.new(move fd), std.sys.Clock.now()))
+    }
+    let wait = Wait.new(client, request, 0, .Joined, .Some(std.sys.Clock.now() + JOINED_NS))
+    wait.said = .Some(path)
+    c.waits.push(wait)
+}
+
+/// Whether the holder at `path` has said all that it runs, or never will. `.None` while that is open.
+priv fn joined(c: Core, path: str, late: bool) -> Option<bool> {
+    for one in c.holders {
+        if one.path != path { continue }
+        if one.met && one.expected.is_empty() { return .Some(true) }
+        return if late { .Some(false) } else { .None }
+    }
+    .Some(false)
 }
 
 priv fn relinked(
@@ -410,7 +451,8 @@ priv fn settle_holder(
     let stuffed = c.behind && c.terms.any { t => t.coming.len() > TOO_MUCH }
     for h in 0..c.holders.len() {
         if c.holders[h].who is .None { continue }
-        if h > 0 && c.welcomed && !c.holders[h].done && c.holders[h].ids.is_empty() {
+        if h > 0 && c.welcomed && c.holders[h].met && !c.holders[h].done
+            && c.holders[h].ids.is_empty() {
             c.holders[h].done = true
             say_bye(mut c.holders[h])
         }

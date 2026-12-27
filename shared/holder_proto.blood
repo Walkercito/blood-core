@@ -70,6 +70,21 @@ pub struct Welcome {
     pid: Option<u32>,
     /// Every terminal the holder still has; a `TAIL` for each follows.
     terminals: Vec<Held>,
+    /// What a core has to know of those that no core started. An older holder has none.
+    known: Vec<Known> = [],
+    /// No core has met this holder before, so none can have forgotten what has ended here.
+    first: bool = false,
+}
+
+/// The record of a program that another keeper of terminals started, for a core that has none of it.
+@derive(std.Json)
+pub struct Known {
+    id: u32,
+    /// Left out when the core cannot give it.
+    name: Option<str>,
+    argv: Vec<str>,
+    cwd: str,
+    labels: std.Map<str, str>,
 }
 
 @derive(std.Json, Copy)

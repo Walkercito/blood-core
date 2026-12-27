@@ -30,7 +30,7 @@ priv fn rights(gets: bc.space.Level, gives: bc.space.Level) -> bc.space.Rights {
 /// Two cores in the space `work`: `one`, its admin, and `two`, a member with `has`.
 fn Sites.two(
     has: bc.space.Rights,
-) -> Sites needs { std.sys.Host, bc.native.Quic, std.os.Libc, std.sys.ProcSys, pty.PtySys } fails { std.sys.IoError, bc.space.Refusal, Late, std.os.Errno } {
+) -> Sites needs { std.sys.Host, bc.native.Quic, std.os.Libc, std.sys.ProcSys, pty.PtySys, bc.group.Sys } fails { std.sys.IoError, bc.space.Refusal, Late, std.os.Errno } {
     let home = std.r#test.TempDir.new_in(SHORT, "bc")?
     errdefer std.r#test.TempDir.close_quiet(move home)
     let dirs = ["${home.path()}/one", "${home.path()}/two"]
@@ -47,7 +47,7 @@ fn Sites.two(
 
 fn Sites.close(
     move s: Sites,
-) needs { std.sys.Host, bc.native.Quic, std.os.Libc, std.sys.ProcSys, pty.PtySys } {
+) needs { std.sys.Host, bc.native.Quic, std.os.Libc, std.sys.ProcSys, pty.PtySys, bc.group.Sys } {
     let Sites { home, all } = move s
     all.drain_with({ move one => Site.close(move one) })
     std.r#test.TempDir.close_quiet(move home)
@@ -55,7 +55,7 @@ fn Sites.close(
 
 fn Site.open(
     dir: str,
-) -> Site needs { std.sys.Host, bc.native.Quic, std.os.Libc, std.sys.ProcSys, pty.PtySys } fails { std.sys.IoError, std.os.Errno } {
+) -> Site needs { std.sys.Host, bc.native.Quic, std.os.Libc, std.sys.ProcSys, pty.PtySys, bc.group.Sys } fails { std.sys.IoError, std.os.Errno } {
     let hold = bc.holder.Holder.open(bc.local.listen("${dir}/h")?)?
     errdefer bc.holder.Holder.close(move hold)
     let core = Core.open(
@@ -78,7 +78,7 @@ fn Site.open(
 
 fn Site.close(
     move s: Site,
-) needs { std.sys.Host, bc.native.Quic, std.os.Libc, std.sys.ProcSys, pty.PtySys } {
+) needs { std.sys.Host, bc.native.Quic, std.os.Libc, std.sys.ProcSys, pty.PtySys, bc.group.Sys } {
     let Site { hold, core, disk, me } = move s
     bc.conn.Conn.close(move me)
     Writer.close(move disk)

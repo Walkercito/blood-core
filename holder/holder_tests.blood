@@ -1,5 +1,8 @@
 namespace bc.holder
 
+/// Of `fcntl`: a copy that a program does not inherit.
+const F_DUPFD_CLOEXEC: i32 = 1030
+
 priv struct Seen { kind: u8, id: u32, payload: Vec<u8> }
 
 priv fn until(mut h: Holder, mut core: bc.conn.Conn, id: u32, kind: u8) -> Vec<
@@ -127,6 +130,18 @@ test "output printed just before the exit survives a core that is slow to read" 
         let deadline = std.sys.Clock.now() + 2 * EXIT_DRAIN_NS
         while std.sys.Clock.now() < deadline { h.step(.Some(20000000))? }
         assert text(until(mut h, mut core, 1, EXITED)?, OUTPUT).contains("LAST")
+    }
+}
+
+/// Reads until `what` has been printed.
+priv fn prints(
+    mut h: Holder,
+    mut core: bc.conn.Conn,
+    what: str,
+) needs { bc.native.Quic, std.sys.Poll, std.sys.Net, std.sys.Clock, pty.PtySys, std.os.Libc, bc.pidfd.Sys, bc.group.Sys, std.sys.ProcSys } fails { std.sys.IoError, bc.frame.TooLong } {
+    let out = ""
+    while !out.contains(what) {
+        out = "${out}${text(until(mut h, mut core, 5, OUTPUT)?, OUTPUT)}"
     }
 }
 
@@ -378,5 +393,125 @@ test "the next core learns how much a program printed, also when the holder has 
         defer bc.conn.Conn.close(move next)
         let (kept, printed) = output_of(until(mut h, mut next, 1, TAIL)?)
         assert kept.len() == TAIL_KEPT && printed == total
+    }
+}
+
+test "a program of another keeper goes on here, and its end is told once that is known" {
+    provide {
+        std.sys.Host,
+        std.sys.ProcSys,
+        bc.native.Quic,
+        std.os.Libc,
+        pty.PtySys,
+        bc.pidfd.Sys,
+        bc.group.Sys,
+    } {
+        let dir = std.test.TempDir.with_prefix("bc")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = "${dir.path()}/holder.sock"
+        let h = Holder.open(bc.local.listen(path)?)?
+        defer Holder.close(move h)
+        let script = "trap 'stty size' WINCH; echo up; until read -t 0.05 a; do :; done; echo got $$a; exit 7"
+        let others: Vec<pty.Pty> = [
+            pty.Pty.spawn(
+                "/bin/bash",
+                ["-c", script],
+                pty.SpawnOptions { cwd: "/", size: pty.WinSize.new(24, 80) },
+            )?,
+        ]
+        defer { for one in move others { pty.Pty.kill_and_close(move one) } }
+        let pid = others[0].process_id().raw()
+        let seen = std.bytes.Bytes.new()
+        while !std.text.from_utf8_lossy(seen.view_of()).contains("up") {
+            others[0].read_some(mut seen)?
+        }
+        let known = Known {
+            id: 5,
+            name: .Some("agent"),
+            argv: ["agent"],
+            cwd: "/",
+            labels: std.Map<str, str>.new(),
+        }
+        let size = Size { rows: 24, cols: 80 }
+        let ours = std.os.from_raw(
+            std.os.Libc.fcntl(others[0].wait_handle().as_raw_fd() ?? -1, F_DUPFD_CLOEXEC, 0)?,
+        )
+        h.adopt(known, pid, size, std.bytes.of_str("before ").view_of(), move ours)?
+        h.take_over()
+        let core = bc.conn.Conn.new(std.sys.Unix.connect(path)?)
+        defer bc.conn.Conn.close(move core)
+        let seen = until(mut h, mut core, 5, TAIL)?
+        let welcome = std.json.decode<Welcome>(text(seen, WELCOME))?
+        assert welcome.first && welcome.known.len() == 1 && welcome.known[0].name == .Some("agent")
+        assert other_height(24) == 23 && other_height(1) == 2
+        assert text(seen, TAIL).contains("before ")
+        prints(mut h, mut core, "23 80")?
+        h.fit()
+        prints(mut h, mut core, "24 80")?
+
+        let exit = std.os.from_raw(bc.pidfd.open(pid)?)
+        defer std.sys.Net.close_quiet(move exit)
+        bc.frame.push(mut core.tx, 5, INPUT, std.bytes.of_str("there\n").view_of())
+        prints(mut h, mut core, "got there")?
+        rest(mut h, mut core, 2 * EXIT_DRAIN_NS)?
+        let late = bc.pidfd.fate(exit) == .NotYet
+        assert late == !h.live.is_empty()
+        if others.try_pop() is .Some(one) { pty.Pty.kill_and_close(move one) }
+        if late { rest(mut h, mut core, 2 * EXIT_DRAIN_NS)? }
+        let code: Option<u32> = if late { .Some(7) } else { .None }
+        assert h.ended.len() == 1
+        assert h.ended[0].held.ended == .Some(Exited { code, signal: .None })
+        send(mut core.tx, 5, RELEASE, "{}")
+        core.flush()
+        rest(mut h, mut core, EXIT_DRAIN_NS)?
+        assert h.idle() && h.known.is_empty()
+    }
+}
+
+test "a holder that fails before it takes over leaves the programs of the other keeper alone" {
+    provide {
+        std.sys.Host,
+        std.sys.ProcSys,
+        bc.native.Quic,
+        std.os.Libc,
+        pty.PtySys,
+        bc.pidfd.Sys,
+        bc.group.Sys,
+    } {
+        let dir = std.test.TempDir.with_prefix("bc")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let h = Holder.open(bc.local.listen("${dir.path()}/holder.sock")?)?
+        let there = pty.Pty.spawn(
+            "/bin/sh",
+            ["-c", "read a; echo got $$a"],
+            pty.SpawnOptions { cwd: "/", size: pty.WinSize.new(24, 80) },
+        ) catch {
+            e => {
+                Holder.close(move h)
+                fail e
+            },
+        }
+        let known = Known {
+            id: 1,
+            name: .None,
+            argv: [],
+            cwd: "/",
+            labels: std.Map<str, str>.new(),
+        }
+        let ours = std.os.Libc.fcntl(
+            there.wait_handle().as_raw_fd() ?? -1,
+            F_DUPFD_CLOEXEC,
+            0,
+        ) ?? -1
+        let size = Size { rows: 24, cols: 80 }
+        h.adopt(known, there.process_id().raw(), size, [], move std.os.from_raw(ours)) ?? ()
+        let taken = h.live.len()
+        Holder.close(move h)
+        there.write_all(std.bytes.of_str("word\n").view_of()) ?? ()
+        let seen = std.bytes.Bytes.new()
+        while (there.read_some(mut seen) ?? 0) > 0 {}
+        pty.Pty.kill_and_close(move there)
+        assert taken == 1
+        assert std.text.from_utf8_lossy(seen.view_of()).contains("got word")
     }
 }

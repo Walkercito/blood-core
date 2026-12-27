@@ -162,6 +162,17 @@ pub struct Keep { terminal: str, keep: bool }
 
 @derive(std.Json, bc.schema.Described)
 @std.Json(deny_unknown_fields)
+pub struct Reserve { count: u32 }
+
+@derive(std.Json, bc.schema.Described)
+@std.Json(deny_unknown_fields)
+pub struct Adopt {
+    /// The process that holds them.
+    pid: u32,
+}
+
+@derive(std.Json, bc.schema.Described)
+@std.Json(deny_unknown_fields)
 pub struct Attach {
     terminal: str,
     rows: u16,

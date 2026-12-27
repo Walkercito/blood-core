@@ -91,6 +91,7 @@ priv fn carry_out(
     }
     let cmd = if bare { "attach" } else { args[0].clone() }
     if cmd == "machine" { return bc.machine.run(args[1..args.len()], s)? }
+    if cmd == "import" { return bc.herdr.run(args[1..args.len()], s)? }
     if cmd == "space" { return bc.spaces.run(args[1..args.len()], s)? }
     let from: u64 = if bare { 0 } else if cmd == "file" && args.len() > 1 { 2 } else { 1 }
     let ask = bc.args.parse(args[from..args.len()], cmd)?
@@ -290,15 +291,7 @@ priv fn show(
         ) ?? ()
     }
     if cmd == "ls" && (ask.on("--table") || std.sys.Stdio.is_tty(STDOUT)) {
-        write(
-            bc.listing.table(
-                doc.decode<bc.api.Terminals>()?,
-                if std.sys.Stdio.is_tty(STDOUT) { bc.attach.window().cols.to_u64() } else {
-                    MAX_LINE
-                },
-                std.sys.Env.var("HOME") ?? "",
-            ),
-        )?
+        tabled(doc.decode<bc.api.Terminals>()?)?
         return 0
     }
     if cmd == "get" && std.sys.Stdio.is_tty(STDOUT) {
@@ -315,6 +308,25 @@ priv fn show(
         _ => print_json(brief(cmd, ask, result)?)?,
     }
     0
+}
+
+priv fn tabled(
+    all: bc.api.Terminals,
+) needs { std.sys.Stdio, std.os.Libc, std.sys.Tty, std.sys.Env } fails { std.sys.IoError } {
+    let width = if std.sys.Stdio.is_tty(STDOUT) { bc.attach.window().cols.to_u64() } else {
+        MAX_LINE
+    }
+    write(bc.listing.table(all, width, std.sys.Env.var("HOME") ?? ""))?
+}
+
+/// The answer of `ls`, for a command that has it from elsewhere.
+pub fn show_terminals(
+    all: bc.api.Terminals,
+    raw: bool,
+) needs { std.sys.Stdio, std.os.Libc, std.sys.Tty, std.sys.Env } fails { std.sys.IoError } {
+    if raw || !std.sys.Stdio.is_tty(STDOUT) { print_json(bc.listing.brief_list(all))? } else {
+        tabled(all)?
+    }
 }
 
 priv fn show_file(

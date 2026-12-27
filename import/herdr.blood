@@ -1,0 +1,316 @@
+/// The app Herdr replaces its server while its programs go on: the old one starts the new one with a socket and a token,
+/// and passes it the PTY of every pane. bc takes the place of the new one. What the two say is that of herdr 0.9, and
+/// only this folder knows it.
+namespace bc.herdr
+
+/// What Herdr calls `HANDOFF_VERSION`.
+const VERSION: u32 = 1
+
+/// Its own limits: for the manifest, for the PTYs in one message, and for each wait.
+const MAX_MANIFEST: u64 = 16777216
+const FDS: u64 = 64
+const PATIENCE_NS: u64 = 30000000000
+
+const VALIDATED: str = "validated"
+const RESTORED: str = "restored"
+const READY: str = "ready"
+const COMMITTED: str = "committed"
+const OWNED: str = "owned"
+
+const FROM_HERDR: std.sys.Token = std.sys.Token { raw: 0 }
+
+/// What a list shows of a command line.
+const MAX_WORDS: u64 = 4096
+const MAX_LABEL: u64 = 200
+const MAX_NAME: u64 = 32
+
+/// The modes of a terminal by the names that Herdr has for them.
+const MOUSE: Vec<(str, u32)> = [
+    ("Press", 9),
+    ("PressRelease", 1000),
+    ("ButtonMotion", 1002),
+    ("AnyMotion", 1003),
+]
+const MOUSE_CODING: Vec<(str, u32)> = [("Utf8", 1005), ("Sgr", 1006), ("SgrPixels", 1016)]
+
+pub extern service Sys {
+    fn take(socket: i32, mut out: [i32]) -> i32 fails { std.os.Errno } = "bc_take_fds"
+}
+
+@derive(std.Json)
+struct Manifest { version: u32, snapshot: Snapshot, panes: Vec<Pane> }
+
+@derive(std.Json)
+struct Snapshot { workspaces: Vec<Workspace> }
+
+@derive(std.Json)
+struct Workspace { custom_name: Option<str>, tabs: Vec<Tab> }
+
+/// The panes by their number.
+@derive(std.Json)
+struct Tab { custom_name: Option<str>, panes: std.Map<str, Place> }
+
+@derive(std.Json)
+struct Place { label: Option<str>, agent_name: Option<str> }
+
+@derive(std.Json)
+struct Pane {
+    pane_id: u32,
+    child_pid: u32,
+    rows: u16,
+    cols: u16,
+    keyboard_protocol_ansi: Option<str>,
+    input_state: Option<Modes>,
+    terminal_title: Option<str>,
+    /// Its last 8 KiB at most, and nothing for a full screen or an agent that Herdr could start again.
+    initial_history_ansi: Option<str>,
+}
+
+@derive(std.Json)
+struct Modes {
+    alternate_screen: bool = false,
+    application_cursor: bool = false,
+    bracketed_paste: bool = false,
+    focus_reporting: bool = false,
+    mouse_protocol_mode: str = "",
+    mouse_protocol_encoding: str = "",
+}
+
+/// The connection to the server that gives its programs away.
+linear struct Offer {
+    conn: bc.conn.Conn,
+    poller: std.sys.Poller,
+    events: Vec<std.sys.PollEvent>,
+}
+
+fn Offer.open(
+    socket: str,
+    token: str,
+) -> Offer from {} needs { std.sys.Unix, std.sys.Net, std.sys.Poll } fails { std.sys.IoError, bc.api.Refusal } {
+    let conn = bc.conn.Conn.new(std.sys.Unix.connect(socket)?)
+    let poller = std.sys.Poll.open() catch {
+        e => {
+            bc.conn.Conn.close(move conn)
+            fail e
+        },
+    }
+    let offer = Offer { conn, poller, events: [] }
+    offer.greet(token) catch {
+        e => {
+            offer.close()
+            fail e
+        },
+    }
+    offer
+}
+
+priv fn Offer.greet(
+    mut o: Offer,
+    token: str,
+) needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError, bc.api.Refusal } {
+    let have = bc.conn.IDLE
+    let want = bc.conn.Watch { read: true, write: false, hangup: true }
+    o.conn.watch(mut o.poller, FROM_HERDR, mut have, want)?
+    o.say(token)?
+}
+
+fn Offer.close(move o: Offer) needs { std.sys.Net, std.sys.Poll } {
+    let Offer { conn, poller, .. } = move o
+    bc.conn.Conn.close(move conn)
+    std.sys.Poll.close(mut poller) ?? ()
+}
+
+/// Every word is short, so the socket takes it whole.
+fn Offer.say(mut o: Offer, word: str) needs { std.sys.Net } fails { bc.api.Refusal } {
+    o.conn.tx.push_str("${word}\n")
+    if !o.conn.flush() || o.conn.backlog() > 0 { fail gone() }
+}
+
+fn Offer.hear(
+    mut o: Offer,
+    word: str,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { bc.api.Refusal } {
+    let said = o.line()?
+    if said != word {
+        fail bc.api.refuse(
+            "unavailable",
+            "herdr said ${bc.api.clip(bc.api.clean(said), MAX_LABEL)}, not ${word}",
+        )
+    }
+}
+
+fn Offer.manifest(
+    mut o: Offer,
+) -> Manifest needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { bc.api.Refusal } {
+    let line = o.line()?
+    let m = std.json.decode<Manifest>(line) catch {
+        std.json.Bad { field, .. } => fail unknown_way("its field ${field} is not what bc expects"),
+    }
+    if m.version != VERSION {
+        fail unknown_way("its version is ${m.version}, and bc knows ${VERSION}")
+    }
+    m
+}
+
+/// The PTYs, in the order of the panes.
+fn Offer.terminals(
+    mut o: Offer,
+    count: u64,
+) -> Vec<
+    std.os.Fd,
+> from {} needs { std.sys.Net, std.sys.Poll, std.sys.Clock, Sys } fails { bc.api.Refusal } {
+    let all = Vec.new_linear<std.os.Fd>()
+    errdefer drop_all(move all)
+    let by = std.sys.Clock.now() + PATIENCE_NS
+    while all.len() < count {
+        o.wait(by)?
+        let .Some(fd) = o.conn.fd else { fail gone() }
+        let some = Vec.filled(FDS, 0i32)
+        let n = Sys.take(fd.borrow().raw_fd(), mut some.view_of_mut()) catch {
+            std.os.Errno { code } => {
+                if code == std.os.EAGAIN { continue }
+                fail bc.api.refuse("unavailable", "the terminals did not arrive: error ${code}")
+            },
+        }
+        if n == 0 { fail gone() }
+        for i in 0..n.to_u64() { all.push_linear(std.os.from_raw(some[i])) }
+    }
+    if all.len() != count { fail unknown_way("it gave ${all.len()} terminals for ${count}") }
+    all
+}
+
+priv fn drop_all(move all: Vec<std.os.Fd>) needs { std.sys.Net } {
+    for one in move all { std.sys.Net.close_quiet(move one) }
+}
+
+priv fn Offer.line(
+    mut o: Offer,
+) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { bc.api.Refusal } {
+    let by = std.sys.Clock.now() + PATIENCE_NS
+    let from: u64 = 0
+    loop {
+        let end = std.bytes.find_byte(o.conn.rx.view_of(), from, o.conn.rx.len(), '\n')
+        if end < o.conn.rx.len() {
+            let line = std.text.from_utf8_lossy(o.conn.rx.view_range(0, end))
+            o.conn.rx.consume(end + 1)
+            return line
+        }
+        from = o.conn.rx.len()
+        if from > MAX_MANIFEST { fail unknown_way("it is longer than ${MAX_MANIFEST} bytes") }
+        o.wait(by)?
+        if !o.conn.fill() { fail gone() }
+    }
+}
+
+priv fn Offer.wait(
+    mut o: Offer,
+    by: u64,
+) needs { std.sys.Poll, std.sys.Clock } fails { bc.api.Refusal } {
+    let now = std.sys.Clock.now()
+    if now >= by { fail bc.api.refuse("unavailable", "herdr did not answer in time") }
+    let _ = std.sys.Poll.wait(mut o.poller, mut o.events, .Some(by - now)) catch {
+        std.sys.IoError { .. } => fail gone(),
+    }
+}
+
+priv fn gone() -> bc.api.Refusal {
+    bc.api.refuse("unavailable", "herdr ended the connection")
+}
+
+priv fn unknown_way(why: str) -> bc.api.Refusal {
+    bc.api.advise(
+        "unavailable",
+        "this herdr hands over its programs in a way that bc does not know: ${why}",
+        "bc knows that of herdr 0.9; a newer bc may know this one",
+    )
+}
+
+/// What puts a new screen in the state of the one that Herdr had, as far as it tells: the modes, the title and the last
+/// lines. A program with a full screen draws the rest itself.
+fn shown(p: Pane) -> str {
+    let out = ""
+    if p.input_state is .Some(m) {
+        let on: Vec<u32> = []
+        if m.alternate_screen { on.push(1049) }
+        if m.application_cursor { on.push(1) }
+        if m.bracketed_paste { on.push(2004) }
+        if m.focus_reporting { on.push(1004) }
+        for (name, mode) in MOUSE { if name == m.mouse_protocol_mode { on.push(mode) } }
+        for (name, mode) in MOUSE_CODING { if name == m.mouse_protocol_encoding { on.push(mode) } }
+        for mode in on { out = "${out}\x1b[?${mode}h" }
+    }
+    let title = if p.terminal_title is .Some(t) { "\x1b]2;${bc.api.clean(t)}\x07" } else { "" }
+    "${out}${p.keyboard_protocol_ansi ?? ""}${title}${p.initial_history_ansi ?? ""}"
+}
+
+/// The places of the panes in the manifest, in the order in which a person knows them: by workspace and tab. The manifest
+/// itself has them in any order.
+fn in_order(m: Manifest) -> Vec<u64> fails { bc.api.Refusal } {
+    let given = m.panes.map { p => p.pane_id }
+    let out: Vec<u64> = []
+    for space in m.snapshot.workspaces {
+        for tab in space.tabs {
+            let here: Vec<u32> = []
+            for (key, _) in tab.panes.entries() { here.push(std.num.parse_u32(key) ?? 0) }
+            here.sort()
+            for number in here {
+                out.push(given.index_of(number) catch { std.NotFound { .. } => continue })
+            }
+        }
+    }
+    for at in 0..given.len() { if !out.contains(at) { out.push(at) } }
+    let once = out.clone()
+    once.sort()
+    once.dedup()
+    if once.len() != out.len() { fail unknown_way("it has a pane twice") }
+    out
+}
+
+/// What bc shall know of the program in `p`.
+fn record(m: Manifest, p: Pane, id: u32) -> bc.holder.Known needs { std.sys.Fs } {
+    let labels = std.Map<str, str>.new()
+    let name: Option<str> = .None
+    for space in m.snapshot.workspaces {
+        for tab in space.tabs {
+            let .Some(place) = tab.panes.lookup("${p.pane_id}") else { continue }
+            mark(mut labels, "herdr.workspace", space.custom_name)
+            mark(mut labels, "herdr.tab", tab.custom_name)
+            mark(mut labels, "herdr.pane", place.label)
+            name = if place.label is .Some(_) { place.label.clone() } else {
+                place.agent_name.clone()
+            }
+        }
+    }
+    bc.holder.Known {
+        id,
+        name: name.map({ move label => named(label) }),
+        argv: words_of(p.child_pid),
+        cwd: std.sys.Fs.read_link("/proc/${p.child_pid}/cwd") ?? "/",
+        labels,
+    }
+}
+
+priv fn mark(mut labels: std.Map<str, str>, key: str, value: Option<str>) {
+    if value is .Some(text) && !text.is_empty() {
+        labels.insert(key.clone(), bc.api.clip(bc.api.clean(text), MAX_LABEL))
+    }
+}
+
+/// Herdr takes any text as a label, and a name of bc is short and plain: `Fix: the parser` becomes `fix-the-parser`.
+priv fn named(label: str) -> str {
+    let out = ""
+    for ch in std.text.ascii_lower_str(label).chars() {
+        if out.len() == MAX_NAME { break }
+        let plain = ch >= 'a' && ch <= 'z' || ch >= '0' && ch <= '9'
+        if plain || !out.is_empty() && (ch == '_' || ch == '.') {
+            std.text.push_scalar(mut out, ch)
+        } else if !out.is_empty() && !out.ends_with("-") { out = "${out}-" }
+    }
+    std.text.trim_matches(out, "-")
+}
+
+priv fn words_of(pid: u32) -> Vec<str> needs { std.sys.Fs } {
+    let all: Vec<u8> = std.sys.Fs.read("/proc/${pid}/cmdline") ?? []
+    let text = bc.api.clip(std.text.from_utf8_lossy(all), MAX_WORDS)
+    std.text.split(std.text.strip_suffix(text, "\0") ?? text, "\0")
+}
