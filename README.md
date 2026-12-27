@@ -1,5 +1,7 @@
 <div align="center">
 
+<img src="docs/images/icon.svg" alt="blood-core icon" width="128">
+
 # blood-core
 
 `bc` keeps terminals alive behind a small API.
