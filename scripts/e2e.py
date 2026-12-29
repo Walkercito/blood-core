@@ -20,6 +20,7 @@ import e2e_faults
 import e2e_harness
 import e2e_holder
 import e2e_import
+import e2e_import_hc
 import e2e_silent
 import e2e_records
 import e2e_two_holders
@@ -92,7 +93,7 @@ def programs_and_restarts(bc):
 
 
 SCENARIOS = [
-    *e2e_disk.SCENARIOS, *e2e_config.SCENARIOS, *e2e_display.SCENARIOS, *e2e_drafts.SCENARIOS, *e2e_families.SCENARIOS, *e2e_keep.SCENARIOS, *e2e_faults.SCENARIOS, *e2e_holder.SCENARIOS, *e2e_silent.SCENARIOS, *e2e_two_holders.SCENARIOS, *e2e_import.SCENARIOS, *e2e_records.SCENARIOS, *e2e_limits.SCENARIOS,
+    *e2e_disk.SCENARIOS, *e2e_config.SCENARIOS, *e2e_display.SCENARIOS, *e2e_drafts.SCENARIOS, *e2e_families.SCENARIOS, *e2e_keep.SCENARIOS, *e2e_faults.SCENARIOS, *e2e_holder.SCENARIOS, *e2e_silent.SCENARIOS, *e2e_two_holders.SCENARIOS, *e2e_import.SCENARIOS, *e2e_import_hc.SCENARIOS, *e2e_records.SCENARIOS, *e2e_limits.SCENARIOS,
     *e2e_resume.SCENARIOS, *e2e_login.SCENARIOS, *e2e_machines.SCENARIOS, *e2e_far.SCENARIOS, *e2e_puts.SCENARIOS, *e2e_local.SCENARIOS, *e2e_kin.SCENARIOS, programs_and_restarts, *e2e_work.SCENARIOS, *e2e_viewers.SCENARIOS, *e2e_events.SCENARIOS, *e2e_docs.SCENARIOS, *e2e_schema.SCENARIOS, *e2e_restart.SCENARIOS, *e2e_stitch.SCENARIOS,
     *e2e_runs.SCENARIOS, *e2e_places.SCENARIOS, *e2e_logout.SCENARIOS, *e2e_desktop.SCENARIOS, *e2e_service.SCENARIOS,
     *e2e_update.SCENARIOS, *e2e_space.SCENARIOS, *e2e_streams.SCENARIOS, *e2e_harness.SCENARIOS, *e2e_seen.SCENARIOS,

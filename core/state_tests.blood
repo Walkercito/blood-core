@@ -28,6 +28,33 @@ test "a state from before has no kill, and an absurd one is bounded" {
     assert (odd[0].losses, odd[0].started_ms) == (PAUSES_MS.len(), MAX_PRINTED)
 }
 
+test "a program that comes with a record of another core lives here from now on" {
+    let info = bc.term.sample().info.clone()
+    info.name = .Some("there")
+    info.state = "finished"
+    info.reason = .Some("exited")
+    info.finished_ms = .Some(9)
+    info.turn = 3
+    let held = bc.holder.Held { id: 40, pid: 5, rows: 30, cols: 100, unread: 0, ended: .None }
+    let known = bc.holder.Known {
+        id: 40,
+        name: .Some("here"),
+        argv: [],
+        cwd: "/",
+        labels: std.Map<str, str>.new(),
+        saved: .Some(std.json.encode(Kept { info, seen: 12, news: 4 })),
+    }
+    let .Some(t) = brought(known, held) else { fail std.NotFound {} }
+    assert t.id == 40 && t.live() && t.info.address == "t40" && t.info.name == .Some("here")
+    assert t.info.reason is .None && t.info.finished_ms is .None && t.info.pid is .None
+    assert t.info.rows == 30 && t.info.cols == 100
+    assert t.info.turn == 3 && t.seen == 12 && t.news == 4
+    for wrong in [Option<str>.None, .Some(""), .Some("{}"), .Some("[1]")] {
+        known.saved = wrong.clone()
+        assert brought(known, held) is .None
+    }
+}
+
 test "what programs ask for leaves room for the records and can always be read again" {
     assert has_room(0, MAX_WISHED) && !has_room(1, MAX_WISHED) && !has_room(MAX_WISHED, 1)
     assert MAX_WISHED + MAX_RECORDS < MAX_STATE

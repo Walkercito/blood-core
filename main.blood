@@ -110,6 +110,7 @@ pub fn main() -> u8 {
                 return 0
             }
             if bc.herdr.called(args) { return bc.herdr.succeed(args[2], args[3]) }
+            if bc.hc.called(args) { return bc.hc.serve(args) }
             let s = chosen(bc.session.Session.open()?)?
             if args.len() == 1 && args[0] == "core" {
                 bc.server.run(s)?

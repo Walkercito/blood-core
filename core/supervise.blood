@@ -51,32 +51,66 @@ pub fn tend(
     own: Option<bc.session.Session>,
     aside: bool,
 ) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, pty.PtySys, std.os.Libc, bc.pidfd.Sys, bc.group.Sys, bc.child.Linux, std.sys.ProcSys, bc.native.Quic } fails { std.sys.IoError } {
-    let grace = bc.core.setting(GRACE_VAR, GRACE_NS)
-    let alone: Option<u64> = .None
-    let starts: Vec<u64> = []
-    let helpers: Vec<i32> = []
-    let running = true
-    while running {
-        let wait: Option<u64> = .None
-        if own is .Some(s) && h.alone() {
-            let now = std.sys.Clock.now()
-            starts.retain { at => at + COUNTED_NS > now }
-            let since = alone ?? now
-            let doubled = std.num.min(starts.len(), MAX_DOUBLED)
-            let due = since + std.num.min(grace << doubled, MAX_PAUSE_NS)
-            if now >= due {
-                if h.idle() { break }
-                starts.push(now)
-                since = now
-                if bring_core(s, aside) is .Some(pid) { helpers.push(pid) }
-            }
-            alone = .Some(since)
-            wait = .Some(std.num.max(due, now) - now)
-        } else { alone = .None }
-        if !helpers.is_empty() { wait = bc.conn.sooner(wait, REAP_NS) }
-        running = h.step(wait)?
-        helpers.retain { pid => !bc.child.reaped(pid) }
+    let minder = Minder.new(own, aside)
+    while minder.look(Ward { alone: h.alone(), idle: h.idle() }) is .Stay { at_most } {
+        if !h.step(at_most)? { break }
     }
+}
+
+/// Sees to it that programs do not stay without a core.
+pub struct Minder {
+    priv own: Option<bc.session.Session>,
+    priv aside: bool,
+    priv grace: u64,
+    /// Since when there is no core, or since the last start of one.
+    priv alone: Option<u64>,
+    priv starts: Vec<u64>,
+    priv helpers: Vec<i32>,
+}
+
+/// What a `Minder` looks at. `alone`: no core is connected. `idle`: there is nothing that a core may still want.
+@derive(Copy)
+pub struct Ward { alone: bool, idle: bool }
+
+@derive(Copy)
+pub enum Order { Go, Stay { at_most: Option<u64> } }
+
+/// `own` and `aside` are those of `tend`.
+pub fn Minder.new(own: Option<bc.session.Session>, aside: bool) -> Minder needs { std.sys.Env } {
+    Minder {
+        own: own.clone(),
+        aside,
+        grace: bc.core.setting(GRACE_VAR, GRACE_NS),
+        alone: .None,
+        starts: [],
+        helpers: [],
+    }
+}
+
+/// To be asked before each step of whoever has the programs.
+pub fn Minder.look(
+    mut m: Minder,
+    ward: Ward,
+) -> Order needs { std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Env, std.os.Libc, std.sys.ProcSys } {
+    m.helpers.retain { pid => !bc.child.reaped(pid) }
+    let wait: Option<u64> = .None
+    if m.own is .Some(s) && ward.alone {
+        let now = std.sys.Clock.now()
+        m.starts.retain { at => at + COUNTED_NS > now }
+        let since = m.alone ?? now
+        let doubled = std.num.min(m.starts.len(), MAX_DOUBLED)
+        let due = since + std.num.min(m.grace << doubled, MAX_PAUSE_NS)
+        if now >= due {
+            if ward.idle { return .Go }
+            m.starts.push(now)
+            since = now
+            if bring_core(s, m.aside) is .Some(pid) { m.helpers.push(pid) }
+        }
+        m.alone = .Some(since)
+        wait = .Some(std.num.max(due, now) - now)
+    } else { m.alone = .None }
+    if !m.helpers.is_empty() { wait = bc.conn.sooner(wait, REAP_NS) }
+    .Stay { at_most: wait }
 }
 
 /// It asks a login shell for the environment first, which takes time, so another process does all of it. For a holder

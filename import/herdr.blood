@@ -19,8 +19,6 @@ const OWNED: str = "owned"
 
 const FROM_HERDR: std.sys.Token = std.sys.Token { raw: 0 }
 
-/// What a list shows of a command line.
-const MAX_WORDS: u64 = 4096
 const MAX_LABEL: u64 = 200
 const MAX_NAME: u64 = 32
 
@@ -284,8 +282,8 @@ fn record(m: Manifest, p: Pane, id: u32) -> bc.holder.Known needs { std.sys.Fs }
     bc.holder.Known {
         id,
         name: name.map({ move label => named(label) }),
-        argv: words_of(p.child_pid),
-        cwd: std.sys.Fs.read_link("/proc/${p.child_pid}/cwd") ?? "/",
+        argv: bc.import.words_of(p.child_pid),
+        cwd: bc.import.folder_of(p.child_pid),
         labels,
     }
 }
@@ -307,10 +305,4 @@ priv fn named(label: str) -> str {
         } else if !out.is_empty() && !out.ends_with("-") { out = "${out}-" }
     }
     std.text.trim_matches(out, "-")
-}
-
-priv fn words_of(pid: u32) -> Vec<str> needs { std.sys.Fs } {
-    let all: Vec<u8> = std.sys.Fs.read("/proc/${pid}/cmdline") ?? []
-    let text = bc.api.clip(std.text.from_utf8_lossy(all), MAX_WORDS)
-    std.text.split(std.text.strip_suffix(text, "\0") ?? text, "\0")
 }

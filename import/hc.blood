@@ -1,0 +1,358 @@
+/// herdr-core, whose program is `hc`, has a core and a holder as bc has. Its holder is the parent of the programs and
+/// cannot give them away. So it goes on, and a process of bc takes the place of its core. What the two say to each other
+/// is version 1 of their protocol, which every `hc` from 0.1.0 to 0.1.23 speaks, and only this folder knows it.
+namespace bc.hc
+
+pub const APP: str = "hc"
+const VERSION: u32 = 1
+
+/// Kinds below 100 go to the holder of `hc`, the rest come back. Some have the number of another word of bc.
+const HELLO: u8 = 1
+const INPUT: u8 = 3
+const RESIZE: u8 = 4
+const SIGNAL: u8 = 5
+const RELEASE: u8 = 6
+const GOODBYE: u8 = 7
+
+/// Take no new terminals, and go after the last one.
+const DRAIN: u8 = 9
+const WELCOME: u8 = 101
+
+/// What a terminal printed last, as it was. One comes for each terminal of the `WELCOME`.
+const TAIL: u8 = 102
+const OUTPUT: u8 = 103
+const EXITED: u8 = 106
+
+/// The payload of the `GOODBYE` that ends every program and the holder.
+const SHUTDOWN: str = "\"shutdown\""
+
+/// What the holder says in its `WELCOME` when the core before was told to go, and so saved all that it knew.
+const HANDED_OVER: str = "handover"
+
+const DEFAULT: str = "default"
+const SOCKET: str = ".sock"
+const LIVE: str = "live"
+
+/// An address counts in base 30 after its first digit, which is not 0: `t19` is 19, and `t1b` is 20.
+const SYMBOLS: str = "0123456789bcdfghjkmnpqrstvwxyz"
+const FIRST_DIGITS: u64 = 9
+const MAX_SYMBOLS: u64 = 7
+
+/// The label with the address that a terminal had in `hc`, when it has another one here.
+const WAS: str = "hc.address"
+
+@derive(std.Json, Copy)
+struct Hello { version: u32, tail_offsets: bool }
+
+@derive(std.Json)
+struct Welcome { version: u32, previous: str = "", terminals: Vec<Held> }
+
+@derive(std.Json, Copy)
+struct Held {
+    id: u32,
+    pid: u32,
+    rows: u16,
+    cols: u16,
+    exit: Option<bc.holder.Exited>,
+    /// How much of the output came before the `TAIL`. An older `hc` does not say it.
+    raw_offset: u64 = 0,
+    /// How much of it the core knew that was told to go.
+    saved_offset: u64 = 0,
+}
+
+@derive(std.Json, Copy)
+struct SignalTo { signal: i32 }
+
+/// `terminals.json` in the folder of a session.
+@derive(std.Json)
+struct Registry { terminals: std.Map<str, Record> }
+
+/// What `hc` knows of a terminal, as far as bc knows the same. A field with a default is newer than `hc` 0.1.0.
+@derive(std.Json)
+struct Record {
+    address: str,
+    name: Option<str>,
+    argv: Vec<str>,
+    cwd: str,
+    labels: std.Map<str, str> = std.Map<str, str>.new(),
+    parent: Option<str>,
+    die_with_parent: bool = false,
+    notify: bool = false,
+    keep: bool = false,
+    rm: bool = false,
+    template: Option<str>,
+    state: str,
+    title: str = "",
+    status: Option<bc.api.Report>,
+    records: std.Map<str, bc.api.Report> = std.Map<str, bc.api.Report>.new(),
+    status_ms: Option<u64>,
+    reported: bool = false,
+    turn: u64 = 0,
+    identity: str = "",
+    created_ms: u64,
+    program_started_ms: Option<u64>,
+    sized: bool = true,
+    /// What its parent should hear of so far, and how much of that it saw or was told.
+    news: u64 = 0,
+    seen: u64 = 0,
+    noted: u64 = 0,
+    submit: Option<str>,
+    stop: Option<str>,
+    paste_gap_ms: Option<u64>,
+    foreground: Option<bc.api.Foreground>,
+    resume: Option<Resume>,
+}
+
+/// What its programs asked for with OSC 7577.
+@derive(std.Json)
+struct Resume {
+    token: str,
+    root: Option<bc.resume.Being>,
+    words: std.Map<str, Word>,
+    rearmed: bool = false,
+}
+
+@derive(std.Json)
+struct Word { time: u64, offset: u64, record: Option<Wanted> }
+
+@derive(std.Json)
+struct Wanted {
+    owner: bc.resume.Being,
+    ancestors: Vec<bc.resume.Being>,
+    argv: Vec<str>,
+    reported_cwd: Option<str>,
+    owner_cwd: Option<str>,
+    gone_since: Option<u64>,
+}
+
+/// Where a session of `hc` has its files.
+struct Places { socket: str, state: str }
+
+/// By the rules of `hc`, so that it is the session which the same words name there.
+fn Places.of(
+    session: Option<str>,
+) -> Places needs { std.sys.Env, std.sys.Fs, std.os.Libc } fails { bc.api.Refusal } {
+    let name = std.text.trim(session ?? std.sys.Env.var_non_empty("HC_SESSION") ?? "")
+    if name.is_empty() { name = DEFAULT }
+    if name == "." || name == ".." || name.contains("/") || name.contains("\0") {
+        fail bc.api.refuse("usage", "${bc.api.clean(name)} cannot be a session of hc")
+    }
+    let state = "${bc.session.state_home()}/herdr-core/${name}"
+    let config = std.sys.Env.var_non_empty("XDG_CONFIG_HOME") ?? {
+        "${std.sys.Env.var_non_empty("HOME") ?? "/"}/.config"
+    }
+    let socket = std.sys.Env.var_non_empty("HC_SOCKET") ?? bc.core.socket_of(
+        "${config}/herdr-core",
+    ) ?? "${sockets(state)}/${name}${SOCKET}"
+    Places { socket, state }
+}
+
+priv fn sockets(state: str) -> str needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    if std.sys.Env.var_non_empty("XDG_RUNTIME_DIR") is .Some(run) { return "${run}/herdr-core" }
+    let run = "/run/user/${std.os.current_euid() ?? 0}"
+    if std.sys.Fs.exists(run) ?? false { "${run}/herdr-core" } else { state.clone() }
+}
+
+/// The sockets of its holders. After an update of `hc` there can be one for each version that still runs something.
+fn Places.holders(p: Places) -> Vec<str> needs { std.sys.Fs } {
+    let folder = std.path.parent(p.socket) ?? "/"
+    let file = std.path.file_name(p.socket) ?? ""
+    let stem = (std.text.rsplit_once(file, ".") catch {
+        std.NotFound { .. } => std.text.Pair { before: file.clone(), after: "" },
+    }).before
+    let start = "${if stem.is_empty() { file } else { stem }}.holder"
+    let all: Vec<str> = []
+    for one in std.sys.Fs.list(folder) ?? [] {
+        if one.name == "${start}${SOCKET}"
+            || one.name.starts_with("${start}.") && one.name.ends_with(SOCKET) {
+            all.push("${folder}/${one.name}")
+        }
+    }
+    all.sort()
+    all
+}
+
+fn Places.registry(p: Places) -> str { "${p.state}/terminals.json" }
+
+/// The number of a terminal, which bc writes in decimal.
+fn number(address: str) -> Option<u32> {
+    let symbols = std.text.strip_prefix(address, "t") catch {
+        std.NotFound { .. } => return .None,
+    }
+    if symbols.is_empty() || symbols.len() > MAX_SYMBOLS || symbols.byte(0) == '0'
+        || !std.text.is_ascii_digit(symbols.byte(0)) { return .None }
+    let at = (symbols.byte(0) - '1').to_u64()
+    let (before, size) = (0u64, FIRST_DIGITS)
+    for i in 1..symbols.len() {
+        let digit = std.bytes.find_byte(
+            std.bytes.of_str(SYMBOLS).view_of(),
+            0,
+            SYMBOLS.len(),
+            symbols.byte(i),
+        )
+        if digit == SYMBOLS.len() { return .None }
+        at = at * SYMBOLS.len() + digit
+        before += size
+        size *= SYMBOLS.len()
+    }
+    let n = before + at + 1
+    if n > bc.core.MAX_ID.to_u64() { .None } else { .Some(n.to_u32()) }
+}
+
+/// What a core of bc saves of the terminal that is number `id` there and `id + shift` here. `seen`: how much of its output
+/// the record knows.
+fn Record.kept(r: Record, id: u32, shift: u32, held: Held, seen: u64) -> bc.core.Kept {
+    let parent: Option<str> = if number(r.parent ?? "") is .Some(p) {
+        .Some(bc.term.address(p + shift))
+    } else { .None }
+    let records = std.Map<str, bc.api.Report>.new()
+    for (part, said) in r.records.entries() { records.insert(part.clone(), spoken(said)) }
+    bc.core.Kept {
+        info: bc.api.Terminal {
+            address: bc.term.address(id + shift),
+            name: r.name.clone(),
+            argv: r.argv.clone(),
+            cwd: r.cwd.clone(),
+            labels: r.marked(id + shift),
+            parent: parent.clone(),
+            die_with_parent: parent is .Some(_) && r.die_with_parent,
+            notify: r.notify,
+            keep: r.keep,
+            rm: r.rm,
+            template: r.template.clone(),
+            state: LIVE.clone(),
+            reason: .None,
+            pid: .None,
+            foreground: r.foreground.clone(),
+            exit_code: .None,
+            signal: .None,
+            rows: held.rows,
+            cols: held.cols,
+            title: r.title.clone(),
+            status: if r.status is .Some(said) { .Some(spoken(said)) } else { .None },
+            records,
+            status_ms: r.status_ms,
+            reported: r.reported,
+            turn: r.turn,
+            screen: "inexact",
+            identity: if r.identity.is_empty() { "ghostty" } else { r.identity.clone() },
+            created_ms: r.created_ms,
+            finished_ms: .None,
+            submit: r.submit.clone(),
+            stop: r.stop.clone(),
+            paste_gap_ms: r.paste_gap_ms,
+        },
+        seen,
+        unheard: parent is .Some(_) && r.news > std.num.max(r.seen, r.noted),
+        news: r.news,
+        folder: if r.foreground is .Some(front) { front.cwd.clone() } else { .None },
+        sized: r.sized,
+        started_ms: r.program_started_ms ?? r.created_ms,
+        resume: if r.resume is .Some(asked) { .Some(asked.translated()) } else { .None },
+    }
+}
+
+/// Its labels, with the address that it had when that is another one now.
+fn Record.marked(r: Record, id: u32) -> std.Map<str, str> {
+    let labels = r.labels.clone()
+    if r.address != bc.term.address(id) { labels.insert(WAS.clone(), r.address.clone()) }
+    labels
+}
+
+priv fn spoken(said: bc.api.Report) -> bc.api.Report {
+    bc.api.Report {
+        state: said.state.clone(),
+        title: written(said.title),
+        msg: written(said.msg),
+        app: written(said.app),
+        kind: written(said.kind),
+        progress: said.progress,
+    }
+}
+
+/// The first `hc` wrote an empty text where a later one writes nothing.
+priv fn written(text: Option<str>) -> Option<str> {
+    if text is .Some(words) && !words.is_empty() { .Some(words.clone()) } else { .None }
+}
+
+/// Both keep the same facts under other names. The file with which a core of `hc` starts a program again is of no use.
+priv fn Resume.translated(r: Resume) -> bc.resume.Resume {
+    let words: Vec<bc.resume.Word> = []
+    for (pid, w) in r.words.entries() {
+        let wanted: Option<bc.resume.Wanted> = if w.record is .Some(asked) {
+            .Some(
+                bc.resume.Wanted {
+                    owner: asked.owner,
+                    ancestors: asked.ancestors.clone(),
+                    argv: asked.argv.clone(),
+                    cwd: asked.reported_cwd.clone(),
+                    owner_cwd: asked.owner_cwd.clone(),
+                    gone_ms: asked.gone_since,
+                },
+            )
+        } else { .None }
+        words.push(
+            bc.resume.Word {
+                pid: std.num.parse_u32(pid) ?? 0,
+                time: w.time,
+                at: w.offset,
+                wanted,
+            },
+        )
+    }
+    bc.resume.Resume {
+        token: r.token.clone(),
+        root: r.root,
+        words,
+        rearmed: r.rearmed,
+        launch: .None,
+    }
+}
+
+/// `registry` without what would have `hc` start the programs of `moved` again when they end here, or look for what they
+/// left. The records themselves have to stay: should bc lose its connection, `hc` takes the programs back, and it ends
+/// each one that it has no record of.
+fn disarmed(registry: [u8], moved: [u32]) -> str fails { std.json.Bad } {
+    edited<std.json.Bad>(
+        std.json.Cursor.new(registry),
+        |field, all| {
+            if field != "terminals" { return raw(all)? }
+            edited<std.json.Bad>(
+                all,
+                |id, one| {
+                    let n = std.num.parse_u32(id) ?? 0
+                    if !moved.any(|one| one == n) { return raw(one)? }
+                    edited<std.json.Bad>(
+                        one,
+                        |what, was| match what {
+                            "keep" => "false",
+                            "resume" | "scope" => "null",
+                            _ => raw(was)?,
+                        },
+                    )?
+                },
+            )?
+        },
+    )?
+}
+
+priv fn raw(value: std.json.Cursor) -> str fails { std.json.Bad } {
+    std.text.from_utf8_lossy(value.raw()?)
+}
+
+/// The object with what `change` makes of each value.
+priv fn edited<E>(
+    object: std.json.Cursor,
+    change: |str, std.json.Cursor| -> str fails E,
+) -> str fails { E, std.json.Bad } {
+    let out = "{"
+    let left = object
+    while left.next_field()? is .Some(field) {
+        if out.len() > 1 { out.push(",") }
+        out.push(std.json.encode(std.json.key_str(field.key_raw)?))
+        out.push(":")
+        out.push(change(std.json.key_str(field.key_raw)?, field.value)?)
+    }
+    out.push("}")
+    out
+}

@@ -11,9 +11,9 @@ connection or the core ends. A rewrite of
 [herdr-core](https://github.com/herdrdev/herdr-core) in
 [Blood](https://github.com/anomalyco/blood).
 
-[![Version](https://img.shields.io/badge/version-v0.1.1-0f6b5f)](https://github.com/Walkercito/blood-core/tags)
+[![Version](https://img.shields.io/badge/version-v0.1.2-0f6b5f)](https://github.com/Walkercito/blood-core/tags)
 [![CI](https://github.com/Walkercito/blood-core/actions/workflows/ci.yml/badge.svg)](https://github.com/Walkercito/blood-core/actions/workflows/ci.yml)
-[![Tests](https://img.shields.io/badge/tests-444%20unit%20%2B%20459%20scenarios-2ea44f)](scripts/check.sh)
+[![Tests](https://img.shields.io/badge/tests-453%20unit%20%2B%20463%20scenarios-2ea44f)](scripts/check.sh)
 [![Blood 0.0.25](https://img.shields.io/badge/blood-0.0.25-8b1e1e)](https://github.com/anomalyco/blood/releases/tag/v0.0.25)
 [![Linux](https://img.shields.io/badge/platform-linux-555555)](docs/differences.md)
 [![License](https://img.shields.io/badge/license-Apache--2.0-3776AB)](LICENSE)
@@ -75,7 +75,32 @@ bc attach t1         # or another address or name that it showed
   `[session]` in the `config.toml` of Herdr to prevent that.
 
 Tested with Herdr 0.9.5 on Linux. The exit code of a program that moved needs Linux
-6.15 or later. Terminals of herdr-core (`hc`) cannot move yet.
+6.15 or later.
+
+### From herdr-core
+
+`bc import hc` moves the terminals of a running
+[herdr-core](https://github.com/herdrdev/herdr-core) (`hc`) to `bc`. The programs do
+not restart, and you can type it inside one of its terminals too. `--session NAME`
+takes another session of `hc`.
+
+```bash
+bc import hc         # shows the terminals that moved
+bc attach t1         # or another address or name that it showed
+```
+
+- Names, labels, folders, parents, turns and states come along, and so does the
+  last output. When `bc` has no terminals yet, the numbers stay the same. `hc`
+  writes them in another way after `t19`: its `t1b` is `t20`. The label
+  `hc.address` keeps an address that changed.
+- `hc` ends only its core. Its holder stays the parent of the programs until the
+  last one ends, and a process of `bc` speaks to it. `hc` does not answer in that
+  time. If that process dies, `hc` starts again and has its programs back.
+- A program that moved does not know that it is in `bc` now. The terminals that it
+  starts have no parent, unless it says `bc run --parent`.
+- What had finished in `hc` stays there, and so do its documents and machines.
+
+Tested with nine releases of `hc`, from 0.1.0 to 0.1.23, on Linux.
 
 ### From source
 
@@ -101,7 +126,7 @@ scripts/build.sh
 | `bc wait` | Wait until a program stops working or prints a text |
 | `bc exec` | Run without a terminal: exact output and exit code |
 | `bc machine`, `bc space` | Reach other machines |
-| `bc import herdr` | Move the terminals of a running Herdr here |
+| `bc import herdr`, `bc import hc` | Move the terminals of a running Herdr or herdr-core here |
 
 `bc help` lists every command. `bc --skill` is the manual for an agent.
 
@@ -112,7 +137,7 @@ main.blood   # picks the client, the core or the holder
 core/        # serves clients, parses screens, keeps the records
 holder/      # owns the terminals and their programs
 client/      # command line and viewer
-import/      # takes the terminals of Herdr over
+import/      # takes the terminals of Herdr and herdr-core over
 shared/      # protocols, API records, framing
 link/        # QUIC and TCP with TLS, in C behind Blood
 space/       # signed log of members and rights

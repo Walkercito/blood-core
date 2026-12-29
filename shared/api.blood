@@ -1,6 +1,6 @@
 namespace bc.api
 
-pub const VERSION: str = "0.1.1"
+pub const VERSION: str = "0.1.2"
 
 /// The command that installs the newest release, or updates to it.
 pub const INSTALL: str = "curl -fsSL https://raw.githubusercontent.com/Walkercito/blood-core/main/install.sh | sh"

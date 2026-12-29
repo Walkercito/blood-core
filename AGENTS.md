@@ -4,7 +4,7 @@
 
 ## Rules
 
-- Everything is Blood. `bc` never runs, links or calls the Rust `hc`; herdr-core is a reference for behavior, not a source to copy. The one exception to running another program of that family is `import/`: `bc import herdr` runs the app `herdr` once, when the user asks, to take its terminals over.
+- Everything is Blood. `bc` never runs, links or calls the Rust `hc`; herdr-core is a reference for behavior, not a source to copy. The one exception for programs of that family is `import/`, and only when the user asks: `bc import herdr` runs the app `herdr` once to take its terminals over, and `bc import hc` ends the core of a running `hc` and speaks to its holder in its place.
 - Only `///` docstrings, never `//` comments. If code needs a remark, rename or split it, or put the why in the docstring.
 - Write a docstring only for what the code cannot show: a reason, a limit, a unit, a trap. Never restate a name or a signature.
 - Two processes from one binary. The holder owns PTYs and is the parent of every program; the core parses, serves clients and may crash or restart. Keep parsing out of the holder, because a parser bug there kills the programs.
@@ -20,7 +20,7 @@ A directory does not change a namespace: every file in `core/` except `term`, `r
 - `core/`: serves clients, parses screens, keeps the records, holds the lines to other machines. `table.blood` has each method once: add one there, with its record in `shared/ask.blood`, and the schema follows. Its `guest` column is all that a machine may ask of this core.
 - `holder/`: owns the PTYs and the programs, and knows nothing else.
 - `client/`: the command line and the viewer.
-- `import/` (`bc.herdr`): takes the place of the next server of the app Herdr, which then passes its PTYs, and goes on as a holder beside the usual one. Only this folder knows Herdr. `import/fds.c` receives the descriptors, because the standard library cannot.
+- `import/`: only this folder knows other programs. `command.blood` and `shared.blood` (`bc.import`) are the command and what each source needs. `bc.herdr` (`herdr`, `handoff`, `successor`) takes the place of the next server of the app Herdr, which then passes its PTYs, and goes on as a holder beside the usual one; `fds.c` receives the descriptors, because the standard library cannot. `bc.hc` (`hc`, `takeover`, `bridge`) takes the place of the core of `hc`, whose holder cannot give its programs away: for a core of `bc` it is a holder, and it keeps the lock of `hc` as long as one of them runs.
 - `shared/`: the protocols, the records of the API, framing, connections and session paths. Only `reach.blood` knows ssh.
 - `link/` (`bc.quic`), `space/`, `net/`: other machines without ssh. QUIC with its C code, the signed log of members and rights, and one node for each space; `net/README.md` has the decisions and limits. Only `core/spaces.blood` and `client/relay.blood` run nodes; `network.blood`, `invites.blood` and `admin.blood` hold their methods, `rights.blood` asks what a member may do, and `lookups.blood` looks up names beside the loop. `space/` has no sockets.
 - `lab/`: the program of the proofs (`bc.lab`), not part of `bc`.

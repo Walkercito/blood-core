@@ -1,0 +1,103 @@
+namespace bc.import
+
+const SAID: str = "said"
+const MAX_NOTE: u64 = 65536
+
+/// What a list shows of a command line.
+const MAX_WORDS: u64 = 4096
+
+/// What became of a move, from the process that has the programs now. Without a refusal that is `pid`.
+@derive(std.Json)
+struct Said { pid: u32, terminals: Vec<str>, refusal: Option<bc.api.Refusal> }
+
+/// An empty folder for what `bc import` and that process tell each other.
+fn note_folder(
+    s: bc.session.Session,
+) -> str needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let folder = bc.session.beside(s.core, "import.${std.os.current_pid()}")
+    let _ = std.sys.Fs.remove_tree(folder) ?? ()
+    std.sys.Fs.create_dir_mode(folder, bc.session.PRIVATE)?
+    folder
+}
+
+/// The command may be gone, and its folder with it.
+fn tell(folder: str, said: Said) needs { std.sys.Fs } {
+    bc.session.replace_private(
+        "${folder}/${SAID}",
+        std.bytes.of_str(std.json.encode(said)).view_of(),
+        .None,
+    ) ?? ()
+}
+
+fn refuse(folder: str, why: bc.api.Refusal) -> u8 needs { std.sys.Fs } {
+    tell(folder, Said { pid: 0, terminals: [], refusal: .Some(why.clone()) })
+    1
+}
+
+fn heard(folder: str) -> Option<Said> needs { std.sys.Fs } {
+    try {
+        let text = std.sys.Fs.read_regular_bounded_nofollow("${folder}/${SAID}", MAX_NOTE)?
+        Option.Some(std.json.decode<Said>(std.text.from_utf8_lossy(text.view_of()))?)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+        std.json.Bad { .. } => Option.None,
+    }
+}
+
+/// Listens where the core looks for a holder that stands beside its own: this process, `pid`.
+fn stand_aside(
+    s: bc.session.Session,
+    pid: u32,
+) -> bc.local.Door from {} needs { std.sys.Net, std.sys.Env, std.sys.Fs, std.sys.Unix, bc.native.Quic } fails { std.sys.IoError, bc.api.Refusal } {
+    let path = bc.session.aside(s.core, pid)
+    if path.len() > bc.session.MAX_SOCKET {
+        fail bc.api.advise(
+            "usage",
+            "the socket path beside session ${s.name} is too long here: ${path.len()} bytes, and this system allows ${bc.session.MAX_SOCKET}",
+            "use a shorter BC_SESSION, or set BC_SOCKET to a shorter path",
+        )
+    }
+    bc.local.listen(path)?
+}
+
+/// The first of `count` addresses that the core sets aside.
+fn reserve(
+    s: bc.session.Session,
+    count: u32,
+) -> u32 needs { std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Fs, bc.native.Quic, std.os.Libc } fails { bc.api.Refusal } {
+    let .Some(fd) = bc.server.knock_for(s.core, bc.server.GAP_TRIES) else {
+        fail bc.api.refuse("unavailable", "no core answers at ${s.core}")
+    }
+    let l = bc.link.Link.new(move fd)
+    defer bc.link.Link.close(move l)
+    try {
+        std.json
+            .decode<bc.api.Reserved>(
+                l.call("terminal.reserve", std.json.encode(bc.ask.Reserve { count }))?,
+            )?
+            .first
+    } catch {
+        std.json.Bad { .. } => fail bc.api.refuse("unavailable", "the core gave no addresses"),
+        bc.api.Refusal { kind, message, hint } => fail if kind == "unknown_method" {
+            too_old("cannot take programs in")
+        } else { bc.api.Refusal { kind, message, hint } },
+    }
+}
+
+fn too_old(why: str) -> bc.api.Refusal {
+    bc.api.advise(
+        "needs_update",
+        "the core that runs is of another bc and ${why}",
+        "after an update of bc: bc server restart, and its programs go on; then repeat",
+    )
+}
+
+fn words_of(pid: u32) -> Vec<str> needs { std.sys.Fs } {
+    let all: Vec<u8> = std.sys.Fs.read("/proc/${pid}/cmdline") ?? []
+    let text = bc.api.clip(std.text.from_utf8_lossy(all), MAX_WORDS)
+    std.text.split(std.text.strip_suffix(text, "\0") ?? text, "\0")
+}
+
+fn folder_of(pid: u32) -> str needs { std.sys.Fs } {
+    std.sys.Fs.read_link("/proc/${pid}/cwd") ?? "/"
+}

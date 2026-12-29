@@ -1,0 +1,513 @@
+namespace bc.hc
+
+/// The word that starts the process which takes the place of the core of `hc`.
+pub const BRIDGE: str = "hc-bridge"
+
+const ELSEWHERE: str = "for another session of hc: bc import hc --session NAME"
+const AFTER: str = "hc does not answer until the last of these terminals has ended: use bc, also where an agent has learned hc.\n    What had finished in hc, its documents and its machines stay there"
+
+/// What a program of `hc` has in its environment. A core of `hc` that comes later ends whatever has the mark of a
+/// program that it lost, so nothing that bc starts here may have it.
+const MARKS: str = "HC_"
+const TOKEN: str = "OSC7577_TOKEN"
+
+/// The first `hc` whose holder still knows what the programs printed after its core was told to go. An older one is
+/// not told: it finds its core gone, and then it knows.
+const REMEMBERS: (u32, u32, u32) = (0, 1, 23)
+
+const MAX_REGISTRY: u64 = 268435456
+
+/// What may wait to be read before a whole answer or frame is there.
+const MAX_WAITING: u64 = 33554432
+
+/// A holder of `hc` keeps so much of the output of a program. When it has that much, the start is gone, and one before
+/// 0.1.23 does not say so.
+const TAIL_BYTES: u64 = 1048576
+
+/// How long a core of `hc` may take for an answer, a holder for its first words, and a core to go.
+const ANSWER_NS: u64 = 5000000000
+const GO_NS: u64 = 15000000000
+const LOOK_MS: i64 = 5
+
+/// So long the command waits for the word of that process: longer than all that it may wait for.
+const SAID_TRIES: u64 = 6000
+
+/// A program looks at its size when it has time, and sees no change when it has the old size again by then.
+const SHORT_MS: i64 = 200
+
+/// Has a process of its own take the programs of `session` over, and waits for what that says. `l` leads to the core that
+/// shall have them.
+fn hand_over(
+    session: Option<str>,
+    s: bc.session.Session,
+    mut l: bc.link.Link,
+) -> bc.import.Said needs { std.sys.Clock, std.sys.Process, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Net, std.os.Libc } fails { std.sys.IoError, std.json.Bad, bc.api.Refusal } {
+    if std.json.decode<bc.api.Status>(l.call("server.status", "{}")?)?.version != bc.api.VERSION {
+        fail bc.import.too_old("cannot take all in that hc knows")
+    }
+    let p = Places.of(session)?
+    if p.taken() is .Some(core) {
+        fail bc.api.advise(
+            "busy",
+            "the bc at ${bc.api.clean(core)} has taken the programs of this hc already",
+            "bc ls shows them; hc does not answer until the last of them has ended",
+        )
+    }
+    if p.holders().is_empty() { fail bc.import.kept(APP, nothing()) }
+    let folder = bc.import.note_folder(s)?
+    defer std.sys.Fs.remove_tree(folder) ?? ()
+    let env = bc.server.inherited()
+    env.retain { one => !one.starts_with(MARKS) && !one.starts_with("${TOKEN}=") }
+    let args: Vec<str> = [BRIDGE, s.core.clone(), folder.clone(), p.socket.clone(), p.state.clone()]
+    let pid = bc.server.leave(bc.server.launch(args, s.log, env, .Null)?).to_i32()
+    for _ in 0..SAID_TRIES {
+        let gone = pid == 0 || bc.child.reaped(pid)
+        if bc.import.heard(folder) is .Some(said) {
+            if said.refusal is .Some(why) { fail bc.import.kept(APP, why) }
+            return said
+        }
+        if gone { break }
+        std.sys.Clock.sleep(std.time.millis(LOOK_MS))
+    }
+    fail bc.import.unseen(APP, s)
+}
+
+/// The core for which another process stands in the place of the core of this `hc` now.
+priv fn Places.taken(p: Places) -> Option<str> needs { std.sys.Fs } {
+    for one in std.sys.Fs.list("/proc") ?? [] {
+        let words = bc.import.words_of(std.num.parse_u32(one.name) ?? 0)
+        if words.len() == 6 && words[1] == BRIDGE && words[5] == p.state {
+            return .Some(words[2].clone())
+        }
+    }
+    .None
+}
+
+priv fn nothing() -> bc.api.Refusal {
+    bc.api.advise("not_found", "it has no terminals that run", ELSEWHERE)
+}
+
+/// The words with which `bc import hc` starts this program.
+pub fn called(args: [str]) -> bool { args.len() == 5 && args[0] == BRIDGE }
+
+/// Takes the place of the core of `hc` and serves its programs to the core of bc at `args[1]`, until the last of them has
+/// ended. If this process dies before, the holders of `hc` miss their core and start another after three seconds.
+pub fn serve(
+    args: [str],
+) -> u8 needs { std.sys.Poll, std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.os.Libc, bc.child.Linux, bc.native.Quic } {
+    let folder = args[2].clone()
+    let p = Places { socket: args[3].clone(), state: args[4].clone() }
+    try {
+        bc.child.raise_files()
+        bc.child.use_own_pages()
+        stand_in(bc.session.Session.open()?.at(args[1])?, p, folder)?
+        0
+    } catch {
+        bc.api.Refusal { kind, message, hint } => bc.import.refuse(
+            folder,
+            bc.api.Refusal { kind, message, hint },
+        ),
+        bc.session.BadSession { why, next } => bc.import.refuse(
+            folder,
+            bc.api.advise("usage", why, next),
+        ),
+        std.sys.IoError { kind, path } => bc.import.refuse(
+            folder,
+            bc.api.refuse("io", "${path}: ${kind}"),
+        ),
+        std.json.Bad { field, .. } => bc.import.refuse(
+            folder,
+            bc.api.refuse("unavailable", "bc does not know the way it writes ${field}"),
+        ),
+    }
+}
+
+/// Until the holders of `hc` have heard from this process nothing has changed there but the core, and they start that again
+/// when they do not hear from it any more.
+priv fn stand_in(
+    s: bc.session.Session,
+    p: Places,
+    folder: str,
+) needs { std.sys.Poll, std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.os.Libc, bc.child.Linux, bc.native.Quic } fails { std.sys.IoError, std.json.Bad, bc.api.Refusal } {
+    let _ = p.records()?
+    let pid = std.os.current_pid()
+    let b = Bridge.open(bc.import.stand_aside(s, pid)?)?
+    defer b.close()
+    let lock = std.sys.Fs.open("${p.state}/core.lock", .ReadWriteCreate)?
+    defer std.sys.Fs.close_quiet(move lock)
+    let late = p.end_core(lock)?
+    let records = p.records()?
+    for (id, now) in late.entries() {
+        let one = if records.lookup(id) is .Some(was) { was.renewed(now) } else { now.clone() }
+        records.insert(id, one)
+    }
+    let came = b.meet(p)?
+    if came.is_empty() { fail nothing() }
+    b.take_in(came, records, s)?
+    b.draw_again()
+    p.disarm(b.all.map { one => one.there })
+    bc.import.tell(
+        folder,
+        bc.import.Said {
+            pid,
+            terminals: b.all.map { one => bc.term.address(one.held.id) },
+            refusal: .None,
+        },
+    )
+    let minder = bc.server.Minder.new(.Some(s.clone()), true)
+    while minder.look(b.ward()) is .Stay { at_most } { if !b.step(at_most)? { break } }
+}
+
+/// What `hc` knows of its terminals, by their numbers.
+priv fn Places.records(
+    p: Places,
+) -> std.Map<
+    u32,
+    Record,
+> needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, bc.api.Refusal } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(p.registry(), MAX_REGISTRY) catch {
+        e => {
+            if e.kind == .NotFound { fail nothing() }
+            fail e
+        },
+    }
+    let out = std.Map<u32, Record>.new()
+    for (id, one) in std.json.decode_bytes<Registry>(bytes.view_of())?.terminals.entries() {
+        let n = std.num.parse_u32(id) ?? 0
+        if n > 0 && n <= bc.core.MAX_ID { out.insert(n, one.clone()) }
+    }
+    if !(out.values_view().to_vec().any { one => one.state == LIVE }) { fail nothing() }
+    out
+}
+
+/// Takes back from `hc` what would start the programs of `moved` once more. Without that they only may run twice later, so
+/// a failure does not stop the move.
+priv fn Places.disarm(p: Places, moved: Vec<u32>) needs { std.sys.Fs, std.os.Libc } {
+    let why = try {
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(p.registry(), MAX_REGISTRY)?
+        let text = disarmed(bytes.view_of(), moved)?
+        bc.session.replace_private(p.registry(), std.bytes.of_str(text).view_of(), .Some(.Stable))?
+        ""
+    } catch {
+        std.sys.IoError { kind, .. } => "${kind}",
+        std.json.Bad { field, .. } => "it is wrong at ${field}",
+    }
+    if why.is_empty() { return }
+    std.os.eprint(
+        "bc: ${p.registry()} cannot be changed, so a later hc may start kept programs again: ${why}\n",
+    ) ?? ()
+}
+
+/// A core of `hc` that runs.
+struct Running {
+    pid: u32,
+    /// Its holders know what the programs printed also after it was told to go.
+    lasting: bool,
+    list: Vec<Record>,
+}
+
+@derive(std.Json)
+struct Status { version: str, holders: Vec<Serves> }
+
+/// `current`: of the same version as the core.
+@derive(std.Json, Copy)
+struct Serves { current: bool }
+
+@derive(std.Json)
+struct Listed { terminals: Vec<Record> }
+
+/// Ends the core of `hc` and takes its lock, which keeps any other one away as long as this process has it. A command of
+/// `hc` may start the next core at any moment, so that one is ended too. Gives what a core that had no time to save its
+/// last words said of its terminals.
+priv fn Places.end_core(
+    p: Places,
+    lock: std.os.Fd,
+) -> std.Map<
+    u32,
+    Record,
+> needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.ProcSys, std.os.Libc, bc.native.Quic } fails { bc.api.Refusal } {
+    let late = std.Map<u32, Record>.new()
+    let told: Vec<u32> = []
+    let by = std.sys.Clock.now() + GO_NS
+    loop {
+        let got = try {
+            std.sys.Fs.lock(lock, .ExclusiveNonBlocking)?
+            true
+        } catch { std.sys.IoError { .. } => false }
+        if got { return late }
+        if std.sys.Clock.now() >= by {
+            fail bc.api.advise(
+                "unavailable",
+                if told.is_empty() {
+                    "whoever holds ${p.state}/core.lock does not answer"
+                } else { "its core, process ${told[told.len() - 1]}, does not end" },
+                "end that process yourself, but not with hc server stop, which ends the programs too; then repeat",
+            )
+        }
+        if who_runs(p.socket) is .Some(core) && !told.contains(core.pid) {
+            told.push(core.pid)
+            if !core.lasting {
+                for one in core.list {
+                    if number(one.address) is .Some(id) { late.insert(id, one.clone()) }
+                }
+            }
+            let signal = if core.lasting { std.os.SIGTERM } else { std.sys.SIGKILL }
+            let _ = std.sys.ProcSys.kill(core.pid.to_i32(), signal)
+        }
+        std.sys.Clock.sleep(std.time.millis(LOOK_MS))
+    }
+}
+
+/// `.None` when nobody at `socket` says who it is.
+priv fn who_runs(
+    socket: str,
+) -> Option<Running> needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.os.Libc, bc.native.Quic } {
+    let fd = bc.local.reconnect(socket) catch { std.sys.IoError { .. } => return .None }
+    let who = bc.core.who_holds(fd)
+    let conn = bc.conn.Conn.new(move fd)
+    defer bc.conn.Conn.close(move conn)
+    let .Some(who) = who else { return .None }
+    let by = std.sys.Clock.now() + ANSWER_NS
+    for method in ["server.status", "terminal.list"] {
+        conn.tx.push_str("${bc.link.request(method, "{}")}\n")
+    }
+    try {
+        let status = std.json.decode<Status>(answer(mut conn, by)?)?
+        let list = std.json.decode<Listed>(answer(mut conn, by)?)?
+        .Some(
+            Running {
+                pid: who.pid,
+                lasting: remembers(status.version) && status.holders.all(|one| one.current),
+                list: list.terminals,
+            },
+        )
+    } catch {
+        std.json.Bad { .. } => .None,
+        bc.api.Refusal { .. } => .None,
+    }
+}
+
+priv fn answer(
+    mut conn: bc.conn.Conn,
+    by: u64,
+) -> str needs { std.sys.Net, std.sys.Clock, std.os.Libc } fails { std.json.Bad, bc.api.Refusal } {
+    let from: u64 = 0
+    loop {
+        let end = std.bytes.find_byte(conn.rx.view_of(), from, conn.rx.len(), '\n')
+        if end < conn.rx.len() {
+            let line = conn.rx.view_range(0, end).to_vec()
+            conn.rx.consume(end + 1)
+            return bc.link.unwrap(line)?
+        }
+        from = conn.rx.len()
+        more(mut conn, by)?
+    }
+}
+
+/// Waits until more has come, but not for longer than `by`.
+priv fn more(
+    mut conn: bc.conn.Conn,
+    by: u64,
+) needs { std.sys.Net, std.sys.Clock } fails { bc.api.Refusal } {
+    let had = conn.rx.len()
+    loop {
+        if !conn.flush() || !conn.fill() {
+            fail bc.api.refuse("unavailable", "it ended the connection")
+        }
+        if conn.rx.len() > MAX_WAITING { fail bc.api.refuse("unavailable", "it says too much") }
+        if conn.rx.len() > had { return }
+        if std.sys.Clock.now() >= by {
+            fail bc.api.refuse("unavailable", "it did not answer in time")
+        }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+}
+
+priv fn remembers(version: str) -> bool {
+    let parts = std.text.split(version, ".").map { one => std.num.parse_u32(one) ?? 0 }
+    if parts.len() != 3 { return false }
+    let (a, b, c) = REMEMBERS
+    parts >= [a, b, c].to_vec()
+}
+
+/// What a core says now of a terminal whose record on the disk is `was`.
+priv fn Record.renewed(was: Record, now: Record) -> Record {
+    let out = was.clone()
+    out.title = now.title.clone()
+    out.status = now.status.clone()
+    out.records = now.records.clone()
+    out.status_ms = now.status_ms
+    out.reported = now.reported
+    out.turn = now.turn
+    out
+}
+
+/// A program that a holder of `hc` has: with its last output, and how much of all that it printed `hc` knew.
+struct Came { line: u64, held: Held, tail: std.bytes.Bytes, seen: u64 }
+
+/// Becomes the core of every holder of `hc` and hears what they have. They listen to the newest core alone, so nobody may
+/// call this while another one lives: that one would take the programs for lost and end what is left of them.
+priv fn Bridge.meet(
+    mut b: Bridge,
+    p: Places,
+) -> Vec<
+    Came,
+> needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.os.Libc, bc.native.Quic } fails { std.json.Bad, bc.api.Refusal } {
+    let all: Vec<Came> = []
+    for path in p.holders() {
+        let fd = bc.local.reconnect(path) catch { std.sys.IoError { .. } => continue }
+        let l = Line.new(move fd)
+        let came = l.greet(b.lines.len()) catch {
+            e => {
+                l.close()
+                fail e
+            },
+        }
+        b.lines.push(move l)
+        for one in move came { all.push(one) }
+    }
+    all.sort_by_key { one => one.held.id }
+    all
+}
+
+priv fn Line.greet(
+    mut l: Line,
+    place: u64,
+) -> Vec<
+    Came,
+> needs { std.sys.Net, std.sys.Clock } fails { std.json.Bad, bc.api.Refusal } {
+    let by = std.sys.Clock.now() + ANSWER_NS
+    l.tell(0, HELLO, Hello { version: VERSION, tail_offsets: true })
+    let first = l.frame(WELCOME, by)?
+    let w = std.json.decode_bytes<Welcome>(first.1.view_of())?
+    if w.version != VERSION {
+        fail bc.api.refuse(
+            "unavailable",
+            "its holder speaks version ${w.version} of the protocol, and bc knows ${VERSION}",
+        )
+    }
+    let out: Vec<Came> = []
+    for _ in w.terminals {
+        let (id, tail) = l.frame(TAIL, by)?
+        for held in w.terminals {
+            if held.id != id { continue }
+            let one = held
+            if tail.len() >= TAIL_BYTES { one.raw_offset = std.num.max(one.raw_offset, 1) }
+            let printed = one.raw_offset + tail.len()
+            let seen = if w.previous == HANDED_OVER { held.saved_offset } else { printed }
+            out.push(Came { line: place, held: one, tail: tail.clone(), seen })
+        }
+    }
+    out
+}
+
+/// The next frame, which has to be a `kind`: the terminal and the payload.
+priv fn Line.frame(
+    mut l: Line,
+    kind: u8,
+    by: u64,
+) -> (
+    u32,
+    std.bytes.Bytes,
+) needs { std.sys.Net, std.sys.Clock } fails { bc.api.Refusal } {
+    loop {
+        let found = next(l.conn.rx, 0) catch { bc.frame.TooLong { .. } => fail unlike() }
+        if found is .Some(head) {
+            if head.kind != kind { fail unlike() }
+            let payload = std.bytes.Bytes.new()
+            payload.push_bytes(l.conn.rx.view_range(head.from, head.to))
+            l.conn.rx.consume(head.to)
+            return (head.channel, payload)
+        }
+        more(mut l.conn, by)?
+    }
+}
+
+priv fn unlike() -> bc.api.Refusal {
+    bc.api.advise(
+        "unavailable",
+        "its holder says what bc does not know",
+        "bc knows hc 0.1; a newer bc may know this one",
+    )
+}
+
+/// Gives every program of `came` an address of the core of `s`. When that core has none yet, they are the old ones.
+priv fn Bridge.take_in(
+    mut b: Bridge,
+    came: Vec<Came>,
+    records: std.Map<u32, Record>,
+    s: bc.session.Session,
+) needs { std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Fs, std.sys.Poll, std.os.Libc, bc.native.Quic } fails { bc.api.Refusal } {
+    let shift = bc.import.reserve(s, came[came.len() - 1].held.id)? - 1
+    for one in came {
+        let held = one.held
+        let id = held.id + shift
+        let record = records.lookup(held.id)
+        if record is .Some(r) && r.state != LIVE {
+            b.lines[one.line].say(held.id, RELEASE, [])
+            continue
+        }
+        b.known.push(
+            if record is .Some(r) {
+                bc.holder.Known {
+                    id,
+                    name: r.name.clone(),
+                    argv: r.argv.clone(),
+                    cwd: r.cwd.clone(),
+                    labels: r.marked(id),
+                    saved: .Some(std.json.encode(r.kept(held.id, shift, held, one.seen))),
+                }
+            } else {
+                bc.holder.Known {
+                    id,
+                    name: .None,
+                    argv: bc.import.words_of(held.pid),
+                    cwd: bc.import.folder_of(held.pid),
+                    labels: std.Map<str, str>.new(),
+                }
+            },
+        )
+        b.all.push(
+            Moved {
+                held: bc.holder.Held {
+                    id,
+                    pid: held.pid,
+                    rows: held.rows,
+                    cols: held.cols,
+                    unread: 0,
+                    ended: held.exit,
+                },
+                there: held.id,
+                line: one.line,
+                tail: one.tail.clone(),
+                printed: held.raw_offset + one.tail.len(),
+            },
+        )
+    }
+    for i in 0..b.lines.len() {
+        b.lines[i].say(0, DRAIN, [])
+        b.read_line(i, true)
+    }
+}
+
+/// A screen that is made again from a part of the output may lack something, so its program has to draw it once more. It
+/// does that when its size changes.
+priv fn Bridge.draw_again(mut b: Bridge) needs { std.sys.Net, std.sys.Clock } {
+    let part = b.all.filter { one => one.printed > one.tail.len() && one.held.ended is .None }
+    if part.is_empty() { return }
+    for one in part {
+        let size = bc.holder.Size {
+            rows: bc.holder.other_height(one.held.rows),
+            cols: one.held.cols,
+        }
+        b.lines[one.line].tell(one.there, RESIZE, size)
+    }
+    for i in 0..b.lines.len() {
+        let _ = b.lines[i].conn.flush()
+    }
+    std.sys.Clock.sleep(std.time.millis(SHORT_MS))
+    for one in part {
+        let size = bc.holder.Size { rows: one.held.rows, cols: one.held.cols }
+        b.lines[one.line].tell(one.there, RESIZE, size)
+    }
+}

@@ -137,6 +137,12 @@ pub const USAGE: str = "bc - run programs in terminals that stay alive
                              that is free. Up to 8 KiB of history come, and no
                              splits. Until Herdr lets go, a failure changes
                              nothing there; after that, bc ls shows them
+  import hc [--session NAME]
+                             move the terminals of herdr-core here, with their
+                             names, labels, states and last output. The label
+                             hc.address keeps an address that changed. Its
+                             programs go on below its holder, and hc does not
+                             answer until the last of them has ended
   connect [--session S]      join this input and output to the core: what a
                              machine line runs on the other side
   call <method> [params]     one raw API call

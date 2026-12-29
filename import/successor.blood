@@ -3,9 +3,8 @@ namespace bc.herdr
 /// What `bc import` leaves for the process that Herdr starts, in the folder of the program that it names to Herdr:
 /// Herdr gives that process its own environment and no other word of ours.
 const WISH: str = "wish"
-const SAID: str = "said"
 const PROGRAM: str = "bc"
-const MAX_NOTE: u64 = 65536
+const MAX_WISH: u64 = 65536
 
 /// A program looks at its size when it has time, and sees no change when it has the old size again by then.
 const SHORT_MS: i64 = 200
@@ -16,10 +15,6 @@ struct Wish {
     /// What the session needs of the environment of the person.
     places: std.Map<str, str>,
 }
-
-/// What became of it. Without a refusal the programs are held by the process `pid`.
-@derive(std.Json)
-struct Said { pid: u32, terminals: Vec<str>, refusal: Option<bc.api.Refusal> }
 
 /// The words with which Herdr starts the program that shall take its place.
 pub fn called(args: [str]) -> bool {
@@ -39,7 +34,7 @@ pub fn succeed(
             std.text
                 .from_utf8_lossy(
                     std.sys.Fs
-                        .read_regular_bounded_nofollow("${folder}/${WISH}", MAX_NOTE)?
+                        .read_regular_bounded_nofollow("${folder}/${WISH}", MAX_WISH)?
                         .view_of(),
                 ),
         )?
@@ -47,23 +42,23 @@ pub fn succeed(
             take(bc.session.Session.open()?.at(wish.core)?, folder, socket, token)?
         }
     } catch {
-        bc.api.Refusal { kind, message, hint } => refuse(
+        bc.api.Refusal { kind, message, hint } => bc.import.refuse(
             folder,
             bc.api.Refusal { kind, message, hint },
         ),
-        bc.session.BadSession { why, next } => refuse(
+        bc.session.BadSession { why, next } => bc.import.refuse(
             folder,
             bc.api.advise("usage", why, next),
         ),
-        std.sys.IoError { kind, path } => refuse(
+        std.sys.IoError { kind, path } => bc.import.refuse(
             folder,
             bc.api.refuse("io", "${path}: ${kind}"),
         ),
-        std.json.Bad { field, .. } => refuse(
+        std.json.Bad { field, .. } => bc.import.refuse(
             folder,
             bc.api.refuse("io", "${folder}/${WISH} is wrong at ${field}"),
         ),
-        std.Malformed { .. } => refuse(
+        std.Malformed { .. } => bc.import.refuse(
             folder,
             bc.api.refuse("io", "${folder}/${WISH} names a variable that cannot be"),
         ),
@@ -76,21 +71,7 @@ priv fn surroundings(wish: Wish) -> std.sys.EnvPatch fails { std.Malformed } {
     patch
 }
 
-priv fn refuse(folder: str, why: bc.api.Refusal) -> u8 needs { std.sys.Fs } {
-    tell(folder, Said { pid: 0, terminals: [], refusal: .Some(why.clone()) })
-    1
-}
-
-/// The command may be gone, and its folder with it. Herdr ends this process as soon as the offer is closed, so a refusal
-/// goes first.
-priv fn tell(folder: str, said: Said) needs { std.sys.Fs } {
-    bc.session.replace_private(
-        "${folder}/${SAID}",
-        std.bytes.of_str(std.json.encode(said)).view_of(),
-        .None,
-    ) ?? ()
-}
-
+/// Herdr ends this process as soon as the offer is closed, so a refusal goes first.
 priv fn take(
     s: bc.session.Session,
     folder: str,
@@ -100,20 +81,12 @@ priv fn take(
     bc.child.raise_files()
     bc.child.use_own_pages()
     let pid = std.os.current_pid()
-    let path = bc.session.aside(s.core, pid)
-    if path.len() > bc.session.MAX_SOCKET {
-        fail bc.api.advise(
-            "usage",
-            "the socket path beside session ${s.name} is too long here: ${path.len()} bytes, and this system allows ${bc.session.MAX_SOCKET}",
-            "use a shorter BC_SESSION, or set BC_SOCKET to a shorter path",
-        )
-    }
-    let h = bc.holder.Holder.open(bc.local.listen(path)?)?
+    let h = bc.holder.Holder.open(bc.import.stand_aside(s, pid)?)?
     defer bc.holder.Holder.close(move h)
     let offer = Offer.open(socket, token)?
     let all = try { offer.move_into(mut h, s)? } catch {
         bc.api.Refusal { kind, message, hint } => {
-            let code = refuse(folder, bc.api.Refusal { kind, message, hint })
+            let code = bc.import.refuse(folder, bc.api.Refusal { kind, message, hint })
             offer.close()
             return code
         },
@@ -123,7 +96,7 @@ priv fn take(
     offer.close()
     std.sys.Clock.sleep(std.time.millis(SHORT_MS))
     h.fit()
-    tell(folder, Said { pid, terminals: all, refusal: .None })
+    bc.import.tell(folder, bc.import.Said { pid, terminals: all, refusal: .None })
     bc.server.tend(mut h, .Some(s.clone()), true)?
     0
 }
@@ -141,7 +114,7 @@ priv fn Offer.move_into(
         fail bc.api.advise("not_found", "this herdr has no terminals", ELSEWHERE)
     }
     let order = in_order(m)?
-    let first = reserve(s, order.len())?
+    let first = bc.import.reserve(s, order.len().to_u32())?
     o.say(VALIDATED)?
     let fds = o.terminals(order.len())?
     defer drop_all(move fds)
@@ -165,35 +138,4 @@ priv fn Offer.move_into(
     let all: Vec<str> = []
     for i in 0..order.len() { all.push(bc.term.address(first + i.to_u32())) }
     all
-}
-
-/// The first of `count` addresses that the core sets aside.
-priv fn reserve(
-    s: bc.session.Session,
-    count: u64,
-) -> u32 needs { std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Fs, bc.native.Quic, std.os.Libc } fails { bc.api.Refusal } {
-    let .Some(fd) = bc.server.knock_for(s.core, bc.server.GAP_TRIES) else {
-        fail bc.api.refuse("unavailable", "no core answers at ${s.core}")
-    }
-    let l = bc.link.Link.new(move fd)
-    defer bc.link.Link.close(move l)
-    try {
-        std.json
-            .decode<bc.api.Reserved>(
-                l.call(
-                    "terminal.reserve",
-                    std.json.encode(bc.ask.Reserve { count: count.to_u32() }),
-                )?,
-            )?
-            .first
-    } catch {
-        std.json.Bad { .. } => fail bc.api.refuse("unavailable", "the core gave no addresses"),
-        bc.api.Refusal { kind, message, hint } => fail if kind == "unknown_method" {
-            bc.api.advise(
-                "needs_update",
-                "the core that runs is of an older bc and cannot take programs in",
-                "bc server restart puts this bc in its place, and its programs go on; then repeat",
-            )
-        } else { bc.api.Refusal { kind, message, hint } },
-    }
 }

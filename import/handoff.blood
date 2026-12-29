@@ -1,0 +1,100 @@
+namespace bc.herdr
+
+pub const APP: str = "herdr"
+const ELSEWHERE: str = "for another session of herdr: bc import herdr --session NAME"
+
+/// Herdr keeps the panes on the disk, with the sessions of the agents that it knows.
+const AFTER: str = "herdr has ended. If you start it again, it opens its saved panes and resumes their agents, which then run twice\n    to prevent that, set resume_agents_on_restore = false under [session] in its config.toml"
+
+/// Herdr waits up to 30 seconds for each word of the other side.
+const LIMIT_NS: u64 = 120000000000
+
+/// The word of the process that took over comes some 200 ms after Herdr is done.
+const SAID_TRIES: u64 = 400
+
+/// Herdr may have let go although its command failed, so the word of that process counts then too.
+const DOUBT_TRIES: u64 = 20
+const LOOK_MS: i64 = 25
+const MAX_HEARD: u64 = 65536
+const MAX_WHY: u64 = 400
+
+/// Lets the server of `session` start the program in a folder of its own, and waits for what that says.
+fn hand_over(
+    session: Option<str>,
+    s: bc.session.Session,
+) -> bc.import.Said needs { std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Fs, std.os.Libc } fails { std.sys.IoError, bc.api.Refusal } {
+    let folder = bc.import.note_folder(s)?
+    defer std.sys.Fs.remove_tree(folder) ?? ()
+    std.sys.Fs.symlink(bc.server.program()?, "${folder}/${PROGRAM}")?
+    let places = std.Map<str, str>.new()
+    for name in bc.session.PLACES {
+        if std.sys.Env.var(name) is .Some(value) { places.insert(name.clone(), value) }
+    }
+    bc.session.replace_private(
+        "${folder}/${WISH}",
+        std.bytes.of_str(std.json.encode(Wish { core: s.core.clone(), places })).view_of(),
+        .None,
+    )?
+    let args: Vec<str> = []
+    if session is .Some(name) {
+        args.push("--session")
+        args.push(name.clone())
+    }
+    for word in ["server", "live-handoff", "--import-exe", "${folder}/${PROGRAM}"] {
+        args.push(word.clone())
+    }
+    let done = std.sys.run_bytes(
+        std.sys.Command {
+            program: APP,
+            args,
+            cwd: "",
+            stdout: .Capture,
+            stderr: .Capture,
+            timeout_ns: LIMIT_NS,
+        },
+        MAX_HEARD,
+    ) catch {
+        std.sys.IoError { kind, path } => fail if kind == std.sys.IoKind.NotFound {
+            bc.api.advise(
+                "not_found",
+                "there is no program ${APP} in PATH",
+                "put the folder of herdr into PATH, then repeat",
+            )
+        } else { bc.api.refuse("unavailable", "herdr did not answer: ${kind}") },
+    }
+    let good = done.status == .Code { code: 0 }
+    if move awaited(folder, if good { SAID_TRIES } else { DOUBT_TRIES }) is .Some(said) {
+        if said.refusal is .Some(why) { fail bc.import.kept(APP, why) }
+        return said
+    }
+    if good || !(done.status is .Code { .. }) { fail bc.import.unseen(APP, s) }
+    fail bc.import.kept(
+        APP,
+        bc.api.advise("unavailable", reason(std.text.from_utf8_lossy(done.stderr)), ELSEWHERE),
+    )
+}
+
+@derive(std.Json)
+struct Failed { error: Reason }
+
+@derive(std.Json)
+struct Reason { message: str }
+
+/// Herdr says an error of its server as JSON, and one of its command line as text.
+priv fn reason(said: str) -> str {
+    let words = std.text.trim(said)
+    let why = try { std.json.decode<Failed>(words)?.error.message } catch {
+        std.json.Bad { .. } => words,
+    }
+    if why.is_empty() { "it gave no reason" } else { bc.api.clip(why, MAX_WHY) }
+}
+
+priv fn awaited(folder: str, tries: u64) -> Option<
+    bc.import.Said,
+> needs { std.sys.Fs, std.sys.Clock } {
+    for _ in 1..tries {
+        if bc.import.heard(folder) is .Some(said) { return .Some(said) }
+        std.sys.Clock.sleep(std.time.millis(LOOK_MS))
+    }
+    bc.import.heard(folder)
+}

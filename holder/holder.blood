@@ -172,7 +172,8 @@ pub fn Holder.greet(
     h.core.push(move core)
 }
 
-priv fn tail(mut tx: std.bytes.Bytes, id: u32, kept: std.bytes.Bytes, printed: u64) {
+/// `kept` may be longer than what goes.
+fn tail(mut tx: std.bytes.Bytes, id: u32, kept: std.bytes.Bytes, printed: u64) {
     let from = if kept.len() > TAIL_KEPT { kept.len() - TAIL_KEPT } else { 0 }
     let payload = std.bytes.Bytes.new()
     payload.push_u64_le(printed)
@@ -288,7 +289,7 @@ priv fn find(live: [Live], id: u32) -> Option<u64> {
     .None
 }
 
-priv fn native(s: Signal) -> i32 {
+fn native(s: Signal) -> i32 {
     match s {
         .Hangup => std.os.SIGHUP,
         .Terminate => std.os.SIGTERM,
@@ -417,7 +418,7 @@ pub fn Holder.take_over(mut h: Holder) needs { pty.PtySys, std.os.Libc } {
     }
 }
 
-priv fn other_height(rows: u16) -> u16 { if rows > 1 { rows - 1 } else { 2 } }
+fn other_height(rows: u16) -> u16 { if rows > 1 { rows - 1 } else { 2 } }
 
 /// Gives every program the size that its terminal has.
 pub fn Holder.fit(h: Holder) needs { pty.PtySys, std.os.Libc } {

@@ -1,0 +1,124 @@
+namespace bc.hc
+
+/// As `hc` 0.1.23 writes it, with one thing that bc does not know.
+const GIVEN: str = """
+{"terminals": {
+  "7": {"address": "t7", "name": "agent", "argv": ["claude"], "cwd": "/a", "labels": {"a": "b"}, "parent": "t2", "die_with_parent": true,
+    "notify": true, "keep": true, "rm": false, "template": "review", "state": "live", "reason": null, "pid": 5, "rows": 24, "cols": 80,
+    "title": "title", "status": {"state": "waiting", "title": "", "msg": "a question"}, "records": {"x": {"state": "working"}},
+    "status_ms": 9, "reported": true, "turn": 3, "identity": "", "created_ms": 1, "program_started_ms": 2, "sized": false, "news": 4,
+    "seen": 3, "noted": 2, "submit": "enter", "stop": "ctrl-c", "paste_gap_ms": 50,
+    "foreground": {"pid": 5, "name": "claude", "argv": ["claude"], "cwd": "/b"},
+    "resume": {"token": "0123456789abcdef0123456789abcdef", "user": "1", "root": {"pid": 5, "start": 6}, "launch": "a.json",
+      "rearmed": true, "words": {"5": {"time": 7, "offset": 8, "record": {"owner": {"pid": 5, "start": 6}, "ancestors": [],
+      "argv": ["claude", "--resume"], "reported_cwd": null, "owner_cwd": "/b", "gone_since": null}}}},
+    "scope": "6-aa", "restart_env": {"K": "v\\n\\u00e9"}},
+  "9": {"address": "t9", "name": null, "argv": ["sh"], "cwd": "/", "state": "live", "created_ms": 1, "keep": true}
+}, "holder": "x", "next_id": 10}
+"""
+
+const HELD: Held = Held {
+    id: 7,
+    pid: 5,
+    rows: 30,
+    cols: 100,
+    exit: .None,
+    raw_offset: 0,
+    saved_offset: 0,
+}
+
+priv fn given(id: str) -> Record fails { std.json.Bad, std.NotFound } {
+    std.json.decode<Registry>(GIVEN)?.terminals.get_str(id)?
+}
+
+test "an address counts in base 30 after its first digit" {
+    let cases = [
+        ("t1", 1u32),
+        ("t9", 9),
+        ("t10", 10),
+        ("t19", 19),
+        ("t1b", 20),
+        ("t1z", 39),
+        ("t20", 40),
+    ]
+    for (address, id) in cases { assert number(address) == .Some(id) }
+    assert number("t100") == .Some(280)
+    for wrong in ["", "t", "t0", "7", "t1a", "t1é", "tb", "t99999999", "t9zzzzzz"] {
+        assert number(wrong) is .None
+    }
+}
+
+test "a record says here what it said there" {
+    let k = given("7")?.kept(7, 10, HELD, 99)
+    assert k.info.address == "t17" && k.info.parent == .Some("t12") && k.info.die_with_parent
+    assert k.info.name == .Some("agent") && k.info.keep && k.info.template == .Some("review")
+    assert k.info.labels.lookup("a") == .Some("b") && k.info.labels.lookup(WAS) == .Some("t7")
+    assert k.info.rows == 30 && k.info.cols == 100 && !k.sized
+    assert k.info.status is .Some(said) && said.state == "waiting" && said.title is .None
+        && said.msg == .Some("a question")
+    assert k.info.records.len() == 1 && k.info.turn == 3 && k.info.reported
+    assert k.info.identity == "ghostty"
+    assert k.seen == 99 && k.news == 4 && k.unheard && k.started_ms == 2
+    assert k.folder == .Some("/b")
+    assert k.info.submit == .Some("enter") && k.info.stop == .Some("ctrl-c")
+        && k.info.paste_gap_ms == .Some(50)
+}
+
+test "what a program asked to be started with again comes along, but not the file for it" {
+    let .Some(r) = given("7")?.kept(7, 0, HELD, 0).resume else { fail std.NotFound {} }
+    assert r.launch is .None && r.rearmed && r.root is .Some(root) && root.start == 6
+    assert r.words.len() == 1 && r.words[0].pid == 5 && r.words[0].at == 8
+    let .Some(asked) = r.words[0].wanted else { fail std.NotFound {} }
+    assert asked.argv == ["claude", "--resume"].to_vec()
+    assert asked.owner_cwd == .Some("/b") && asked.cwd is .None
+}
+
+test "a record of the first hc has less, and a terminal with its old number no label for it" {
+    let k = given("9")?.kept(9, 0, HELD, 0)
+    assert k.info.labels.is_empty() && k.info.parent is .None && !k.unheard && k.sized
+    assert k.started_ms == 1 && k.resume is .None && k.info.status is .None
+}
+
+test "a moved record stays, but nothing in it starts its program again" {
+    let text = disarmed(std.bytes.of_str(GIVEN).view_of(), [7])?
+    let all = std.json.decode<Registry>(text)?.terminals
+    assert all.len() == 2
+    let moved = all.get_str("7")?
+    assert !moved.keep && moved.resume is .None && moved.state == LIVE && moved.turn == 3
+    assert text.contains("\"scope\":null") && !text.contains("6-aa")
+    assert text.contains("{\"K\": \"v\\n\\u00e9\"}") && text.contains("\"next_id\":10")
+    assert all.get_str("9")?.keep
+}
+
+test "a frame waits until all of it is there, and one that is too long is refused" {
+    let l = std.bytes.Bytes.new()
+    push(mut l, 258, OUTPUT, [1u8, 2, 3])
+    assert l.byte(0) == OUTPUT
+    for n in 0..l.len() {
+        let part = std.bytes.Bytes.new()
+        part.push_bytes(l.view_range(0, n))
+        assert next(part, 0)? is .None
+    }
+    let .Some(head) = next(l, 0)? else { fail std.NotFound {} }
+    assert head.kind == OUTPUT && head.channel == 258
+    assert l.view_range(head.from, head.to) == [1u8, 2, 3]
+    let long = std.bytes.Bytes.new()
+    long.push_byte(OUTPUT)
+    long.push_u32_le(1)
+    long.push_u32_le(bc.frame.MAX_PAYLOAD.to_u32() + 1)
+    let refused = try {
+        let _ = next(long, 0)?
+        false
+    } catch { bc.frame.TooLong { .. } => true }
+    assert refused
+}
+
+test "only an hc whose holder remembers the output is told to go" {
+    assert remembers("0.1.23") && remembers("0.2.0") && remembers("1.0.0")
+    for old in ["0.1.22", "0.1.0", "", "x", "0.1", "0.1.x"] { assert !remembers(old) }
+}
+
+test "only the words of bc import start the bridge" {
+    assert called([BRIDGE, "/core.sock", "/folder", "/hc.sock", "/state"])
+    assert !called([BRIDGE, "/core.sock"]) && !called(["core", "a", "b", "c", "d"])
+}

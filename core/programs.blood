@@ -347,35 +347,36 @@ priv fn adopt(
     held: bc.holder.Held,
     known: bc.holder.Known,
 ) needs { std.sys.Clock } {
-    let name: Option<str> = if known.name is .Some(n) { free_name(c, n) } else { .None }
-    c.terms.push(
-        bc.term.Term.new(
-            held.id,
-            bc.api.Terminal {
-                address: bc.term.address(held.id),
-                name,
-                argv: known.argv.clone(),
-                cwd: known.cwd.clone(),
-                labels: known.labels.clone(),
-                parent: .None,
-                state: "live",
-                reason: .None,
-                pid: .None,
-                exit_code: .None,
-                signal: .None,
-                rows: held.rows,
-                cols: held.cols,
-                title: "",
-                status: .None,
-                reported: false,
-                turn: 0,
-                screen: "inexact",
-                created_ms: wall_ms(),
-                finished_ms: .None,
-            },
-            0,
-        ),
+    let one = known.clone()
+    if known.name is .Some(n) { one.name = free_name(c, n) }
+    let t = brought(one, held) ?? bc.term.Term.new(
+        held.id,
+        bc.api.Terminal {
+            address: bc.term.address(held.id),
+            name: one.name.clone(),
+            argv: one.argv.clone(),
+            cwd: one.cwd.clone(),
+            labels: one.labels.clone(),
+            parent: .None,
+            state: "live",
+            reason: .None,
+            pid: .None,
+            exit_code: .None,
+            signal: .None,
+            rows: held.rows,
+            cols: held.cols,
+            title: "",
+            status: .None,
+            reported: false,
+            turn: 0,
+            screen: "inexact",
+            created_ms: wall_ms(),
+            finished_ms: .None,
+        },
+        0,
     )
+    if !c.shelf.resumes { t.resume = .None }
+    c.terms.push(t)
     c.next = std.num.max(c.next, held.id + 1)
     c.shelf.dirty = true
 }

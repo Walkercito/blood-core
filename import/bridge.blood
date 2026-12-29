@@ -1,0 +1,368 @@
+namespace bc.hc
+
+/// Bytes before a payload: `[kind u8][terminal u32 LE][len u32 LE]`. The parts are those of `bc.frame` in another order.
+const HEADER: u64 = 9
+
+/// How long the holders may take to end their programs and go.
+const END_NS: u64 = 5000000000
+
+const LISTENER: std.sys.Token = std.sys.Token { raw: 0 }
+const CORE: std.sys.Token = std.sys.Token { raw: 1 }
+
+/// The token of the first line. Those of the others follow.
+const LINES: u64 = 2
+
+/// A connection on which this process is the core of a holder of `hc`.
+linear struct Line {
+    conn: bc.conn.Conn,
+    watch: bc.conn.Watch,
+    /// The holder has ended. The line stays, because each of the others is known by its place.
+    gone: bool,
+}
+
+fn Line.new(move fd: std.os.Fd) -> Line needs { std.sys.Net } {
+    Line { conn: bc.conn.Conn.new(move fd), watch: bc.conn.IDLE, gone: false }
+}
+
+fn Line.close(move l: Line) needs { std.sys.Net } {
+    let Line { conn, .. } = move l
+    bc.conn.Conn.close(move conn)
+}
+
+fn Line.say(mut l: Line, id: u32, kind: u8, payload: [u8]) {
+    if !l.gone { push(mut l.conn.tx, id, kind, payload) }
+}
+
+fn Line.tell<T: std.Json>(mut l: Line, id: u32, kind: u8, what: T) {
+    l.say(id, kind, std.bytes.of_str(std.json.encode(what)).view_of())
+}
+
+fn push(mut tx: std.bytes.Bytes, id: u32, kind: u8, payload: [u8]) {
+    tx.push_byte(kind)
+    tx.push_u32_le(id)
+    tx.push_u32_le(payload.len().to_u32())
+    tx.push_bytes(payload)
+}
+
+/// The frame that starts at `at`, or `.None` until all of it has arrived.
+fn next(rx: std.bytes.Bytes, at: u64) -> Option<bc.frame.Head> fails { bc.frame.TooLong } {
+    if rx.len() - at < HEADER { return .None }
+    let len = std.bytes.load_u32_le(rx.view_of(), at + 5).to_u64()
+    if len > bc.frame.MAX_PAYLOAD { fail bc.frame.TooLong { len } }
+    let from = at + HEADER
+    if rx.len() - from < len { return .None }
+    .Some(
+        bc.frame.Head {
+            channel: std.bytes.load_u32_le(rx.view_of(), at + 1),
+            kind: rx.byte(at),
+            from,
+            to: from + len,
+        },
+    )
+}
+
+/// A terminal whose program a holder of `hc` runs, or whose end no core has heard of yet.
+struct Moved {
+    /// As a core of bc knows it.
+    held: bc.holder.Held,
+    /// Its number in `hc`, and the place of its holder in `Bridge.lines`.
+    there: u32,
+    line: u64,
+    tail: std.bytes.Bytes,
+    printed: u64,
+}
+
+/// Stands between the holders of `hc` and a core of bc: for them it is the core, for that one it is a holder. It reads no
+/// output of a program, as a holder does not.
+linear struct Bridge {
+    door: bc.local.Door,
+    poller: std.sys.Poller,
+    events: Vec<std.sys.PollEvent>,
+    core: Vec<bc.conn.Conn>,
+    core_watch: bc.conn.Watch,
+    lines: Vec<Line>,
+    all: Vec<Moved>,
+    known: Vec<bc.holder.Known>,
+    /// Some core has met it.
+    met: bool,
+    /// A core has told all to end: when to wait for that no longer.
+    end_by: Option<u64>,
+}
+
+fn Bridge.open(
+    move door: bc.local.Door,
+) -> Bridge needs { std.sys.Poll, std.sys.Net, std.sys.Fs } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open() catch {
+        e => {
+            bc.local.Door.close(move door)
+            fail e
+        },
+    }
+    Bridge {
+        door,
+        poller,
+        events: [],
+        core: [],
+        core_watch: bc.conn.IDLE,
+        lines: Vec.new_linear<Line>(),
+        all: [],
+        known: [],
+        met: false,
+        end_by: .None,
+    }
+}
+
+/// The core goes last, as in a holder.
+fn Bridge.close(move b: Bridge) needs { std.sys.Poll, std.sys.Net, std.sys.Fs } {
+    let Bridge { door, poller, core, lines, .. } = move b
+    bc.local.Door.close(move door)
+    for l in move lines { l.close() }
+    for c in move core { bc.conn.Conn.close(move c) }
+    std.sys.Poll.close(mut poller) ?? ()
+}
+
+fn Bridge.ward(b: Bridge) -> bc.server.Ward {
+    bc.server.Ward { alone: b.core.is_empty(), idle: b.all.is_empty() }
+}
+
+/// Handles whatever is ready, waiting up to `timeout_ns` for it. `false` once a core has told all to end and it has.
+fn Bridge.step(
+    mut b: Bridge,
+    timeout_ns: Option<u64>,
+) -> bool needs { std.sys.Poll, std.sys.Net, std.sys.Clock, bc.native.Quic, std.os.Libc } fails { std.sys.IoError } {
+    b.settle()?
+    let now = std.sys.Clock.now()
+    if b.end_by is .Some(at) && (now >= at || b.lines.view_of().all(|l| l.gone)) { return false }
+    let at = b.door.wakes()
+    if b.end_by is .Some(end) { at = bc.conn.sooner(at, end) }
+    if timeout_ns is .Some(t) { at = bc.conn.sooner(at, now + t) }
+    std.sys.Poll.wait(mut b.poller, mut b.events, bc.conn.left(at, now))?
+    for i in 0..b.events.len() {
+        let token = b.events[i].token
+        if token == LISTENER { b.accept() } else if token == CORE { b.hear_core() } else {
+            b.hear_line(token.raw - LINES)
+        }
+    }
+    true
+}
+
+priv fn Bridge.settle(
+    mut b: Bridge,
+) needs { std.sys.Poll, std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    if !b.core.is_empty() && !b.core[0].flush() { b.drop_core() }
+    let room = b.core.is_empty() || b.core[0].backlog() < bc.holder.CORE_BACKLOG
+    b.door.settle(mut b.poller, LISTENER, std.sys.Clock.now())?
+    for i in 0..b.lines.len() {
+        if b.lines[i].gone { continue }
+        if !b.lines[i].conn.flush() {
+            b.lose(i)
+            continue
+        }
+        let want = bc.conn.Watch {
+            read: room,
+            write: b.lines[i].conn.backlog() > 0,
+            hangup: true,
+        }
+        b.watch_line(i, want)?
+    }
+    for c in b.core {
+        c.watch(
+            mut b.poller,
+            CORE,
+            mut b.core_watch,
+            bc.conn.Watch { read: true, write: c.backlog() > 0, hangup: true },
+        )?
+    }
+}
+
+priv fn Bridge.watch_line(
+    mut b: Bridge,
+    i: u64,
+    want: bc.conn.Watch,
+) needs { std.sys.Poll } fails { std.sys.IoError } {
+    let have = b.lines[i].watch
+    b.lines[i].conn.watch(mut b.poller, std.sys.Token { raw: LINES + i }, mut have, want)?
+    b.lines[i].watch = have
+}
+
+/// A new core takes over from the one before it, which is dead or being replaced.
+priv fn Bridge.accept(
+    mut b: Bridge,
+) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, bc.native.Quic, std.os.Libc } {
+    let .Some(core) = b.door.accept(mut b.poller) else { return }
+    b.drop_core()
+    let welcome = std.json.encode(
+        bc.holder.Welcome {
+            version: bc.holder.VERSION,
+            pid: .Some(std.os.current_pid()),
+            terminals: b.all.map { one => one.held },
+            known: b.known.clone(),
+            first: !b.met,
+        },
+    )
+    bc.frame.push(mut core.tx, 0, bc.holder.WELCOME, std.bytes.of_str(welcome).view_of())
+    for one in b.all { bc.holder.tail(mut core.tx, one.held.id, one.tail, one.printed) }
+    b.met = true
+    b.core.push(move core)
+}
+
+priv fn Bridge.drop_core(mut b: Bridge) needs { std.sys.Poll, std.sys.Net } {
+    if b.core.try_pop() is .Some(old) {
+        old.watch(mut b.poller, CORE, mut b.core_watch, bc.conn.IDLE) ?? ()
+        b.core_watch = bc.conn.IDLE
+        bc.conn.Conn.close(move old)
+        b.door.ease()
+    }
+}
+
+/// Reads and obeys the frames of the core. One that breaks the protocol is dropped, not trusted further.
+priv fn Bridge.hear_core(mut b: Bridge) needs { std.sys.Poll, std.sys.Net, std.sys.Clock } {
+    if b.core.is_empty() { return }
+    let open = b.core[0].fill()
+    let rx = std.bytes.Bytes.new()
+    std.mem.swap(mut rx, mut b.core[0].rx)
+    let at: u64 = 0
+    let sane = try {
+        while bc.frame.next(rx, at)? is .Some(head) {
+            b.obey(head.channel, head.kind, rx.view_range(head.from, head.to))?
+            at = head.to
+        }
+        true
+    } catch {
+        bc.frame.TooLong { .. } => false,
+        std.json.Bad { .. } => false,
+    }
+    rx.consume(at)
+    std.mem.swap(mut rx, mut b.core[0].rx)
+    if !open || !sane { b.drop_core() }
+}
+
+/// The holder of `hc` does not say what a program took of its input, so all of it counts as taken. It has no word for
+/// `bc.holder.HOLD` either: a core that gets too much stops the whole line.
+priv fn Bridge.obey(
+    mut b: Bridge,
+    id: u32,
+    kind: u8,
+    payload: [u8],
+) needs { std.sys.Clock } fails { std.json.Bad } {
+    if kind == bc.holder.GOODBYE {
+        if std.json.decode_bytes<bc.holder.Goodbye>(payload)?.shutdown { b.end_all() }
+        return
+    }
+    let .Some(i) = b.place(id) else { return }
+    let there = b.all[i].there
+    let line = b.all[i].line
+    let ended = b.all[i].held.ended is .Some(_)
+    match kind {
+        bc.holder.INPUT => {
+            b.lines[line].say(there, INPUT, payload)
+            let taken = std.bytes.Bytes.new()
+            taken.push_u32_le(payload.len().to_u32())
+            bc.frame.push(mut b.core[0].tx, id, bc.holder.TAKEN, taken.view_of())
+        },
+        bc.holder.RESIZE => {
+            let size = std.json.decode_bytes<bc.holder.Size>(payload)?
+            b.all[i].held.rows = size.rows
+            b.all[i].held.cols = size.cols
+            b.lines[line].tell(there, RESIZE, size)
+        },
+        bc.holder.SIGNAL => {
+            let ask = std.json.decode_bytes<bc.holder.SignalTo>(payload)?
+            b.lines[line].tell(there, SIGNAL, SignalTo { signal: bc.holder.native(ask.signal) })
+        },
+        bc.holder.RELEASE => {
+            if !ended { b.lines[line].tell(there, SIGNAL, SignalTo { signal: std.sys.SIGKILL }) }
+            b.lines[line].say(there, RELEASE, [])
+            b.all.try_remove(i)
+            b.known.retain { one => one.id != id }
+        },
+        _ => {},
+    }
+}
+
+priv fn Bridge.place(b: Bridge, id: u32) -> Option<u64> {
+    for i in 0..b.all.len() { if b.all[i].held.id == id { return .Some(i) } }
+    .None
+}
+
+priv fn Bridge.end_all(mut b: Bridge) needs { std.sys.Clock } {
+    for i in 0..b.lines.len() {
+        b.lines[i].say(0, GOODBYE, std.bytes.of_str(SHUTDOWN).view_of())
+    }
+    b.end_by = .Some(std.sys.Clock.now() + END_NS)
+}
+
+priv fn Bridge.hear_line(mut b: Bridge, i: u64) needs { std.sys.Poll, std.sys.Net } {
+    if b.lines[i].gone { return }
+    let open = b.lines[i].conn.fill()
+    b.read_line(i, open)
+}
+
+/// Goes through what has arrived. `open`: the holder may say more.
+fn Bridge.read_line(mut b: Bridge, i: u64, open: bool) needs { std.sys.Poll } {
+    let rx = std.bytes.Bytes.new()
+    std.mem.swap(mut rx, mut b.lines[i].conn.rx)
+    let at: u64 = 0
+    let sane = try {
+        while next(rx, at)? is .Some(head) {
+            b.pass(i, head.channel, head.kind, rx.view_range(head.from, head.to))?
+            at = head.to
+        }
+        true
+    } catch {
+        bc.frame.TooLong { .. } => false,
+        std.json.Bad { .. } => false,
+    }
+    rx.consume(at)
+    std.mem.swap(mut rx, mut b.lines[i].conn.rx)
+    if !open || !sane { b.lose(i) }
+}
+
+/// Keeps what a holder of `hc` said of a program, and tells it to the core if there is one.
+priv fn Bridge.pass(
+    mut b: Bridge,
+    line: u64,
+    there: u32,
+    kind: u8,
+    payload: [u8],
+) fails { std.json.Bad } {
+    let place: Option<u64> = .None
+    for i in 0..b.all.len() {
+        if b.all[i].there == there && b.all[i].line == line { place = .Some(i) }
+    }
+    let .Some(i) = place else { return }
+    if kind == OUTPUT {
+        b.all[i].tail.push_bytes(payload)
+        b.all[i].printed += payload.len()
+        let has = b.all[i].tail.len()
+        if has > bc.holder.TAIL_KEPT + bc.holder.TAIL_SLACK {
+            b.all[i].tail.consume(has - bc.holder.TAIL_KEPT)
+        }
+        if !b.core.is_empty() {
+            bc.frame.push(mut b.core[0].tx, b.all[i].held.id, bc.holder.OUTPUT, payload)
+        }
+    } else if kind == EXITED {
+        b.ended(i, std.json.decode_bytes<bc.holder.Exited>(payload)?)
+    }
+}
+
+priv fn Bridge.ended(mut b: Bridge, i: u64, how: bc.holder.Exited) {
+    b.all[i].held.ended = .Some(how)
+    if b.core.is_empty() { return }
+    let json = std.bytes.of_str(std.json.encode(how))
+    bc.frame.push(mut b.core[0].tx, b.all[i].held.id, bc.holder.EXITED, json.view_of())
+}
+
+/// A holder of `hc` is gone. With it the kernel hangs up on every program that it still had.
+priv fn Bridge.lose(mut b: Bridge, line: u64) needs { std.sys.Poll } {
+    b.watch_line(line, bc.conn.IDLE) ?? ()
+    b.lines[line].gone = true
+    for i in 0..b.all.len() {
+        if b.all[i].line == line && b.all[i].held.ended is .None {
+            b.ended(
+                i,
+                bc.holder.Exited { code: .None, signal: .Some(bc.holder.native(.Hangup).to_u32()) },
+            )
+        }
+    }
+}

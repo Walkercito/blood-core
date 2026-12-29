@@ -85,6 +85,9 @@ pub struct Known {
     argv: Vec<str>,
     cwd: str,
     labels: std.Map<str, str>,
+    /// All that its core knew of it, when that was one like ours: what a core saves of a terminal, in JSON. The holder
+    /// only passes it on.
+    saved: Option<str> = .None,
 }
 
 @derive(std.Json, Copy)

@@ -305,7 +305,7 @@ priv fn outside_capture() needs { std.sys.Env, std.sys.Fs } fails { bc.api.Refus
 }
 
 /// The environment of this process, without the token of the terminal that it may be in and the mark of a capture.
-priv fn inherited() -> Vec<str> needs { std.sys.Env } {
+fn inherited() -> Vec<str> needs { std.sys.Env } {
     let all: Vec<str> = []
     for (k, v) in std.sys.Env.vars() {
         if k != bc.core.TOKEN && k != bc.login.SELF && k != bc.child.SCOPE { all.push("${k}=${v}") }
@@ -367,7 +367,7 @@ priv fn served(
 }
 
 /// Starts this program apart from the one that asks. A log that cannot be written does not stop it.
-priv fn launch(
+fn launch(
     args: [str],
     log: str,
     env: Vec<str>,
@@ -401,7 +401,7 @@ priv fn launch(
 }
 
 /// Gives its process id, or 0.
-priv fn leave(move child: std.sys.IoChild) -> u32 needs { std.sys.Process } {
+fn leave(move child: std.sys.IoChild) -> u32 needs { std.sys.Process } {
     match std.sys.IoChild.detach(move child) {
         .Ok(pid) => pid,
         .Err(e) => {

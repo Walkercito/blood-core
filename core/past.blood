@@ -227,45 +227,63 @@ priv fn repair(saved: Saved) -> (u32, Vec<bc.term.Term>) {
         let taken = false
         for t in terms { if t.id == id { taken = true } }
         if taken { continue }
-        let info = k.info.clone()
-        info.address = bc.term.address(id)
-        info.rows = std.num.clamp(info.rows, 1, MAX_SIDE)
-        info.cols = std.num.clamp(info.cols, 1, MAX_SIDE)
-        info.turn = std.num.min(info.turn, MAX_PRINTED)
-        let t = bc.term.Term.new(id, info, std.num.min(k.seen, MAX_PRINTED))
-        t.follows = k.follows
-        t.unheard = k.unheard
-        t.news = std.num.min(k.news, MAX_PRINTED)
-        t.folder = k.folder.clone()
-        t.killed = k.killed
-        t.reporter = k.reporter
-        t.front = k.reporter
-        if k.scope is .Some(scope) && is_scope(scope) { t.scope = .Some(scope.clone()) }
-        t.sized = k.sized
-        for (who, turn) in k.owed.entries() {
-            if t.owed.len() < MAX_OWED { t.owed.push((who.clone(), turn)) }
-        }
-        t.losses = std.num.min(k.losses, PAUSES_MS.len())
-        if k.first is .Some(first) {
-            t.first = .Some(
-                First {
-                    text: first.text.clone(),
-                    quiet: first.quiet,
-                    by: NOT_MET,
-                    from: if first.member { .Some(LOST_ORIGIN) } else { .None },
-                },
-            )
-        }
-        t.started_ms = std.num.min(k.started_ms, MAX_PRINTED)
-        t.heard_ms = std.num.min(k.heard_ms, MAX_PRINTED)
-        if k.resume is .Some(r) && t.live() { t.resume = r.repaired() }
-        if k.display.good() {
-            let _ = t.fit(t.info.rows, t.info.cols, k.display, false)
-        }
-        terms.push(move t)
+        terms.push(k.restored(id))
         next = std.num.max(next, id + 1)
     }
     (next, terms)
+}
+
+priv fn Kept.restored(k: Kept, id: u32) -> bc.term.Term {
+    let info = k.info.clone()
+    info.address = bc.term.address(id)
+    info.rows = std.num.clamp(info.rows, 1, MAX_SIDE)
+    info.cols = std.num.clamp(info.cols, 1, MAX_SIDE)
+    info.turn = std.num.min(info.turn, MAX_PRINTED)
+    let t = bc.term.Term.new(id, info, std.num.min(k.seen, MAX_PRINTED))
+    t.follows = k.follows
+    t.unheard = k.unheard
+    t.news = std.num.min(k.news, MAX_PRINTED)
+    t.folder = k.folder.clone()
+    t.killed = k.killed
+    t.reporter = k.reporter
+    t.front = k.reporter
+    if k.scope is .Some(scope) && is_scope(scope) { t.scope = .Some(scope.clone()) }
+    t.sized = k.sized
+    for (who, turn) in k.owed.entries() {
+        if t.owed.len() < MAX_OWED { t.owed.push((who.clone(), turn)) }
+    }
+    t.losses = std.num.min(k.losses, PAUSES_MS.len())
+    if k.first is .Some(first) {
+        t.first = .Some(
+            First {
+                text: first.text.clone(),
+                quiet: first.quiet,
+                by: NOT_MET,
+                from: if first.member { .Some(LOST_ORIGIN) } else { .None },
+            },
+        )
+    }
+    t.started_ms = std.num.min(k.started_ms, MAX_PRINTED)
+    t.heard_ms = std.num.min(k.heard_ms, MAX_PRINTED)
+    if k.resume is .Some(r) && t.live() { t.resume = r.repaired() }
+    if k.display.good() {
+        let _ = t.fit(t.info.rows, t.info.cols, k.display, false)
+    }
+    t
+}
+
+/// The terminal of a program that comes with what another core knew of it. It lives here from now on, whatever that one
+/// said of its end. `.None` when the record is not one of ours.
+priv fn brought(known: bc.holder.Known, held: bc.holder.Held) -> Option<bc.term.Term> {
+    let k = std.json.decode<Kept>(known.saved ?? "") catch { std.json.Bad { .. } => return .None }
+    k.info.name = known.name.clone()
+    k.info.state = "live"
+    k.info.reason = .None
+    k.info.pid = .None
+    k.info.finished_ms = .None
+    k.info.rows = held.rows
+    k.info.cols = held.cols
+    .Some(k.restored(held.id))
 }
 
 priv fn number(address: str) -> Option<u32> {
